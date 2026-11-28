@@ -1,0 +1,18 @@
+# Models whose review counts for the `ai-review` check (rust/racit-lift ai-review-status).
+# One pattern per line, `*` matches anything, case doesn't matter. Use the model id the
+# agent reports. Add newer models of the same or higher tier in a PR, and keep small
+# models (Haiku, Luna, Flash, mini and so on) off the list.
+
+# Anthropic
+claude-opus-*
+claude-fable-*
+
+# OpenAI
+gpt-*-sol
+gpt-*-astra
+
+# Google
+gemini-*neon*
+
+# DeepSeek
+deepseek-*

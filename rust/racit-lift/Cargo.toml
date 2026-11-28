@@ -32,6 +32,10 @@ path = "src/bin/check-repo.rs"
 name = "lift-stamp"
 path = "src/bin/lift-stamp.rs"
 
+[[bin]]
+name = "ai-review-status"
+path = "src/bin/ai-review-status.rs"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
