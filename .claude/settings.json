@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push * main)",
+      "Bash(git push *:main)",
+      "Bash(git push *:main *)",
+      "Bash(git push *refs/heads/main*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f *)",
+      "Bash(git push * -f)",
+      "Bash(git push --delete*)",
+      "Bash(git push * --delete*)",
+      "Bash(git push *:refs/tags/*)",
+      "Bash(*--no-verify*)",
+      "Bash(*core.hooksPath*)",
+      "Bash(gh pr merge *--admin*)",
+      "Bash(gh api *rulesets*)",
+      "Bash(gh api *branches/main/protection*)",
+      "Bash(gh api *git/refs/heads/main*)",
+      "Bash(gh repo edit*)"
+    ]
+  }
+}

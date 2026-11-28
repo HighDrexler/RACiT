@@ -1,0 +1,24 @@
+#!/bin/sh
+# Refuses pushes that skip a pull request: anything to main, and deleting or moving a
+# release tag (v*). Every change reaches main through a PR (AGENTS.md, CONTRIBUTING.md).
+# GitHub's rulesets enforce the same on the server; this stops it before it leaves the
+# machine, for people and agents alike. scripts/pipeline.sh turns it on with
+# `git config core.hooksPath .githooks`. Don't bypass it with --no-verify.
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main)
+      echo "pre-push: refusing to push to main. Push a branch and open a pull request instead." >&2
+      status=1 ;;
+    refs/tags/v*)
+      if [ "$local_sha" = "$zero" ]; then
+        echo "pre-push: refusing to delete release tag ${remote_ref#refs/tags/}. Release tags are never deleted." >&2
+        status=1
+      elif [ "$remote_sha" != "$zero" ] && [ "$remote_sha" != "$local_sha" ]; then
+        echo "pre-push: refusing to move release tag ${remote_ref#refs/tags/}. Release tags are never moved." >&2
+        status=1
+      fi ;;
+  esac
+done
+exit $status
