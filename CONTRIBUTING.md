@@ -54,6 +54,14 @@ Every change to ps3recomp lives in `patches/ps3recomp-0001-racacit-runtime-fixes
 
 A release is one commit on `main` for every platform. Whoever makes the draft sets its target to that commit's full SHA, and the notes say `Built from <sha>`. Each maintainer builds their platform's zip or APK from that SHA and uploads it to the same draft with its SHA-256. Whoever publishes checks they all match. Every platform gets the same version number. A patch release (1.3.1) is for compatible fixes, and the notes say when saves or settings changed. Release tags are never moved or deleted.
 
+## Issues
+
+New issues get triaged as they come in, usually by a maintainer's agent: labeled, asked for anything missing (platform, release, game version, hardware, log), and linked to duplicates and the PRs that fix them. Each question gets one answer, so check the thread before replying. Replies go out from the maintainer's own account, in their own words and style. Feature decisions, won't-fix and release dates are the maintainers' call.
+
+## Keeping main safe
+
+Nobody pushes to `main`, admins included. The rulesets in `.github/rulesets/` block pushes, force-pushes and deletion on `main` and protect release tags on GitHub. `.githooks/pre-push` (turned on by `scripts/pipeline.sh`) refuses the same pushes locally, and `.claude/settings.json` denies them to agents. Don't bypass any of these. If one blocks you, open a PR or ask the other maintainer.
+
 ## Recovering from a bad change
 
 Nothing pushed to `main` is ever lost: the ruleset blocks force-pushes and deletion. A bad merged PR is undone with the Revert button on the PR (or `git revert <commit>`), and the release tags always point at a known-good build.
