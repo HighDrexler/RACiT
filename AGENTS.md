@@ -34,6 +34,16 @@ Read `BUILDING.md` first. It has the build steps, the layout and how to change t
 - The description says what was wrong, who it hits and how it showed, what the change does, and only the checks that actually ran, with their scope (which platform, which game version).
 - A PR that changes the build reaches gameplay on 1.00 and 1.20 before it's ready. Keep owner saves untouched: test on copies.
 
+## Branches and review
+
+- `main` is the only long-lived branch. Don't create or work on per-platform branches. Platform code lives in its folder (`mac/`, `windows/`, `android/`) or behind `#ifdef`, on `main`.
+- Work on your own branch, in its own worktree when another agent shares the checkout. Stage only your own files. Never force-push, rewrite published history or delete a branch you didn't make.
+- Open a draft PR as soon as there's code to look at. Merge within a day or two so it doesn't drift from `main`.
+- Before merging, a fresh agent session that didn't write the change reviews the exact head against `main` on a model listed in `.github/ai-review-models.txt`. Fix its findings on the branch, note any left in the PR, then post the `ai-review` status with `ai-review-status` (rust/racit-lift). A new push needs a new review.
+- Build and test locally on the platforms the change affects before pushing. Say in the PR which platforms and game versions ran at which commit, and which still need a run (macOS: petralithic, Windows, Linux and Android: HighDrexler).
+- Squash-merge, with a PR title that says what changed for players or developers.
+- Decisions go in issues and PRs, not chat.
+
 ## Releases
 
 - A release is built from one commit on `main`, the same for every platform. The draft release's target is that commit's full SHA, not `main`, and its notes say `Built from <sha>`.
