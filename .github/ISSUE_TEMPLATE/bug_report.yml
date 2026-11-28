@@ -1,0 +1,60 @@
+name: Bug report
+description: A crash, freeze, graphics, audio, input or performance problem
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't attach game files (EBOOT, PRX, keys, disc images). The log is enough.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [Windows, macOS, Linux, Android, Steam Deck]
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: RACiT release or build
+      description: For example 1.2, or the commit if you built it yourself. The launcher shows it, and the log's first lines say it.
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game version
+      options: ["NA disc 1.00 (BCUS98124)", "NA with update 1.20", "EU disc (BCES00511)", "Don't know"]
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU, GPU and driver (or phone model)
+      placeholder: Ryzen 7 5800X, RTX 3070, driver 591.86
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what happened instead, and where in the game (planet, area, cutscene).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: Steps from loading a save, if you know them. Say if it happens every time.
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed
+      description: Resolution scale, frame limiter, anything in the F1 menu or settings.txt.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Drag the newest log file from the logs folder here.
+    validations:
+      required: true

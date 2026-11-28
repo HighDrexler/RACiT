@@ -1,0 +1,19 @@
+name: Feature request
+description: A setting, option or improvement you'd like
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options: [All, Windows, macOS, Linux, Android]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+      description: What it should do, and why it would help.
+    validations:
+      required: true
