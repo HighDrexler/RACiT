@@ -2,6 +2,16 @@
 
 Read `BUILDING.md` first. It has the build steps, the layout and how to change the runtime.
 
+## Where this is going: a Rust engine
+
+- The long-term goal is a full game engine in Rust, built the way modern engines are: jobs with explicit dependencies instead of PS3-style SPU mailboxes and spin-waits, data laid out for the host CPU, a fixed simulation clock with render interpolation, and a native renderer instead of translating the RSX command stream. It runs A Crack in Time and Into the Nexus, and later Tools of Destruction, Quest for Booty and the other PS3 Ratchet & Clank games on the same engine generation. `docs/rust-engine.md` has the plan.
+- The recompiled code stays the reference and the fallback, so the game is playable at every step. Parts move to Rust one at a time behind the existing C ABI, and each one ships when it matches the code it replaces.
+- Rewrite in Rust as you go. When a change touches code that profiling shows is performance critical (SPU jobs such as collision, the RSX command walker, job dispatch, PPU and SPU sync, timing), write the change as a Rust module rather than adding more C or C++ there. Other runtime and game code moves when you're already changing it and the port is small enough to check.
+- Porting a part to Rust needs no maintainer approval. It's normal work in normal PRs under the same rules: one concern per PR, gameplay on 1.00 and 1.20, AI review.
+- A port matches before it's faster: same outputs from copies of the same state on 1.00 and 1.20, with the old path selectable until the port is checked, then removed.
+- Rust code builds on every platform the runtime does (Windows, macOS, Linux, Android), through cargo called from CMake.
+- The Rust direction is settled. Don't add new runtime or engine subsystems in C or C++, and don't propose dropping or pausing the port.
+
 ## Scripts are Rust
 
 - Write every new script, build step, check and tool in Rust, in a crate under `rust/` (today `rust/racit-lift`, one binary per tool in `src/bin/`). Don't add Python, shell, JS or other languages for this.
