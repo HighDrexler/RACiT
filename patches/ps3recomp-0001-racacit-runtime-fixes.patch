@@ -33104,7 +33104,7 @@ index 5148b384..b8852395 100644
       * call it makes. WAITBT_EVERY only samples threads that are blocking on an
       * event queue, which misses a thread that stops looping while it is BUSY --
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index ea7de18a..ca90a705 100644
+index ea7de18a..a7d35fc4 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -40,6 +40,14 @@
@@ -34176,7 +34176,34 @@ index ea7de18a..ca90a705 100644
  /* ---- malloc allocation tracker (PS3_ALLOCTAG) -------------------------------
   * Records recent guest malloc results {ptr,size,lr,id} in a ring so we can ask,
   * for a garbage object, which allocation it belongs to and where it came from --
-@@ -2336,6 +3026,7 @@ static bool ppu_dump_readable(uint32_t ea, uint32_t n)
+@@ -2216,12 +2906,21 @@ static ppu_fn ppu_lookup(uint32_t a);
+  * probe of an indirect call missed the cache: about a fifth of
+  * ps3_indirect_call_impl in God of War HD gameplay. Targets repeat (vtables,
+  * callbacks), so each thread keeps its last hits, tagged with the registration
+- * count they were found under; any later registration retires them. */
+-static ppu_fn ppu_lookup_icall(uint32_t a)
++ * count they were found under; any later registration retires them.
++ *
++ * The per-thread state of an indirect call is one thread-local: each one is a
++ * call to _tlv_get_addr on macOS, and ps3_indirect_call_impl touched three
++ * (this cache and the two ps3_indirect_call_to fields below) on every call. */
++struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
++struct IcallTls {
++    uint32_t target;   /* ps3_indirect_call_to: the explicit target... */
++    int target_set;    /* ...and whether there is one (CTR left as the guest had it) */
++    IcSlot ic[512];
++};
++static PPU_THREAD_LOCAL IcallTls t_icall;
++static ppu_fn ppu_lookup_icall(IcallTls& tls, uint32_t a)
+ {
+-    struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
+-    static PPU_THREAD_LOCAL IcSlot t_ic[512];
+-    IcSlot& s = t_ic[(a >> 2) & 511u];
++    IcSlot& s = tls.ic[(a >> 2) & 511u];
+     const uint32_t gen = __atomic_load_n(&g_fn_gen, __ATOMIC_ACQUIRE);
+     if (s.fn && s.addr == a && s.gen == gen) return s.fn;
+     ppu_fn fn = ppu_lookup(a);
+@@ -2336,6 +3035,7 @@ static bool ppu_dump_readable(uint32_t ea, uint32_t n)
  #endif
  }
  
@@ -34184,7 +34211,7 @@ index ea7de18a..ca90a705 100644
  extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
  {
      if (!ctx || !vm_base) return;
-@@ -2366,7 +3057,7 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
+@@ -2366,7 +3066,7 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
            fprintf(stderr, "%s\n", gr);
        } }
      if (ppu_dump_readable(sp,4)) { char rw[600]; int rp=snprintf(rw,sizeof rw,"      rawstk:");
@@ -34193,7 +34220,7 @@ index ea7de18a..ca90a705 100644
          fprintf(stderr,"%s\n",rw); }
      /* Identify the worker's dispatched method: func_000750A8 vcalls
       * [[arg+0xC]+0] (code) with toc [[arg+0xC]+4]. Dump for the known thread
-@@ -2376,11 +3067,11 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
+@@ -2376,11 +3076,11 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
        for (int j=0;j<2;j++){ uint32_t o=args[j];
          if (!ppu_dump_readable(o+0xC,8)) continue;
          uint32_t vt, code, toc; { uint32_t t;
@@ -34208,7 +34235,7 @@ index ea7de18a..ca90a705 100644
            fprintf(stderr,"      ARG[0x%08X] vtbl=0x%08X -> method code=0x%08X toc=0x%08X (worker body?)\n", o, vt, code, toc); }
        } }
      /* The real frame chain FIRST, then the scan.
-@@ -2398,11 +3089,11 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
+@@ -2398,11 +3098,11 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
      { char bc[900]; int bp = snprintf(bc, sizeof bc, "[GSTACK:%s] chain:", tag ? tag : "?");
        uint32_t f = sp;
        for (int d = 0; d < 24 && bp < 820; d++) {
@@ -34224,7 +34251,7 @@ index ea7de18a..ca90a705 100644
            uint32_t ra = __builtin_bswap32(t);
            if (ra >= 0x10000 && ra < ppu_code_hi()) {
                uint32_t bg = 0;
-@@ -2418,7 +3109,7 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
+@@ -2418,7 +3118,7 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag)
      uint32_t last = 0;
      for (int i = 0; i < 700 && gp < 1100; i++) {
          uint32_t a = sp + i*4; if (!ppu_dump_readable(a,4)) break;
@@ -34233,7 +34260,20 @@ index ea7de18a..ca90a705 100644
          if (w < 0x10000 || w >= ppu_code_hi()) continue;
          uint32_t bg = 0;
          for (uint64_t k = 0; k < function_table_count; k++) { uint32_t aa = function_table[k].addr; if (aa <= w && aa > bg) bg = aa; }
-@@ -2608,8 +3299,13 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
+@@ -2598,18 +3298,22 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+ 
+ /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
+  * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
+-static PPU_THREAD_LOCAL uint32_t g_icall_target;
+-static PPU_THREAD_LOCAL int      g_icall_target_set;
+ extern "C" void ps3_indirect_call(ppu_context* ctx);
+ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
+ {
+-    g_icall_target = target;
+-    g_icall_target_set = 1;
++    IcallTls& tls = t_icall;
++    tls.target = target;
++    tls.target_set = 1;
      ps3_indirect_call(ctx);
  }
  
@@ -34247,14 +34287,15 @@ index ea7de18a..ca90a705 100644
      static int on = -1;
      if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
      { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
-@@ -2635,6 +3331,15 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
+@@ -2635,6 +3339,16 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
      }
  }
  
 +static void ps3_indirect_call_observed(ppu_context* ctx)
 +{
 +    /* ps3_indirect_call_to names its target explicitly (CTR unchanged). */
-+    const uint32_t tgt = g_icall_target_set ? g_icall_target : (uint32_t)ctx->ctr;
++    const IcallTls& tls = t_icall;
++    const uint32_t tgt = tls.target_set ? tls.target : (uint32_t)ctx->ctr;
 +    g_ps3_icall_observer(ctx, tgt, 0);
 +    ps3_indirect_call_impl(ctx);
 +    g_ps3_icall_observer(ctx, tgt, 1);
@@ -34263,7 +34304,26 @@ index ea7de18a..ca90a705 100644
  static void ps3_indirect_call_impl(ppu_context* ctx)
  {
      g_active_ctx = ctx;
-@@ -2997,10 +3702,24 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2662,7 +3376,8 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         fprintf(stderr,"%s\n",ln); } } }
+ #endif
+     uint32_t addr = (uint32_t)ctx->ctr;
+-    if (g_icall_target_set) { addr = g_icall_target; g_icall_target_set = 0; }
++    IcallTls& tls = t_icall;
++    if (tls.target_set) { addr = tls.target; tls.target_set = 0; }
+     /* PS3_CALLTRACE=N: log the first N indirect calls (target + r3/r4) --
+      * generic visibility into vtable/callback dispatch (e.g. which job body a
+      * JobManager worker runs). */
+@@ -2888,7 +3603,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         }
+     }
+ 
+-    ppu_fn fn = ppu_lookup_icall(addr);
++    ppu_fn fn = ppu_lookup_icall(tls, addr);
+     if (!fn) {
+         /* OPD-swap clobber fixup: a malformed memcpy (game func_0036FA74) writes
+          * some handler/vtable OPDs as {TOC, func} (code & toc SWAPPED), so lifted
+@@ -2997,10 +3712,24 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
       * Detect a long run of identical unresolved targets and bail so the run
       * stays fast and the log readable. */
      static uint32_t last = 0xFFFFFFFFu; static uint32_t streak = 0;
@@ -34288,7 +34348,7 @@ index ea7de18a..ca90a705 100644
              fprintf(stderr, "[ppu] FATAL: stuck calling 0x%08X (%u times) -- aborting run\n", cur, streak);
              /* The target alone rarely says why. Dump the descriptor the guest
               * dereferenced (r9/r11/r12 are where the ELFv1 idiom keeps it) and
-@@ -3024,7 +3743,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3024,7 +3753,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          }
          return;   /* don't spam the log on a tight retry loop */
      }
@@ -34297,7 +34357,7 @@ index ea7de18a..ca90a705 100644
      fprintf(stderr, "[ppu] unresolved indirect call -> 0x%08X (tid=%llu lr=0x%08X)\n",
              (uint32_t)ctx->ctr, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
      /* With no NID table the very first one of these is the expected outcome
-@@ -3296,7 +4015,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3296,7 +4025,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
       * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
       * lift bug or a real uninit-object field?). */
      if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if(PS3_LOG_FIRST(_s, 3)){
@@ -34306,7 +34366,7 @@ index ea7de18a..ca90a705 100644
          uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
          fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
-@@ -3304,7 +4023,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3304,7 +4033,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
      /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
       * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
      if (num==138 && (uint32_t)ctx->gpr[3]==1) { static int _s=0; if(PS3_LOG_FIRST(_s, 4)){
@@ -34315,7 +34375,7 @@ index ea7de18a..ca90a705 100644
          uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
          fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
-@@ -3349,7 +4068,6 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3349,7 +4078,6 @@ extern "C" void lv2_syscall(ppu_context* ctx)
      case 988:     /* sys_tty_write — canonical LV2 number (psdevwiki); some CRTs
                     * use this instead of 403. Same ABI. */
      case 403: {   /* sys_tty_write(s32 ch, cptr buf, u32 len, ptr pwritelen) */
@@ -34323,7 +34383,7 @@ index ea7de18a..ca90a705 100644
          uint32_t buf  = (uint32_t)ctx->gpr[4];
          uint32_t len  = (uint32_t)ctx->gpr[5];
          uint32_t pwl  = (uint32_t)ctx->gpr[6];
-@@ -3494,12 +4212,28 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3494,12 +4222,28 @@ extern "C" void lv2_syscall(ppu_context* ctx)
          if (s_sbp) {
              static ULONGLONG s_acc[1024]={0}; static uint32_t s_cnt[1024]={0}; static ULONGLONG s_win=0;
              uint32_t _a3=(uint32_t)ctx->gpr[3], _a4=(uint32_t)ctx->gpr[4], _a5=(uint32_t)ctx->gpr[5];
@@ -34356,7 +34416,7 @@ index ea7de18a..ca90a705 100644
                  static int _bn=0; if (PS3_LOG_FIRST(_bn, 40)) {
                  void* ra=__builtin_return_address(0);
                  uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
-@@ -3511,8 +4245,8 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3511,8 +4255,8 @@ extern "C" void lv2_syscall(ppu_context* ctx)
              }
              if (s_win==0) s_win=_t0;
              if (_t0 - s_win >= 2000) {
@@ -34367,7 +34427,7 @@ index ea7de18a..ca90a705 100644
                  for (int n=0;n<1024;n++){s_acc[n]=0;s_cnt[n]=0;} s_win=_t0;
              }
              if (_ok) { sc_trace(num, ctx, _a3, _a4, _a5, 0); return; }
-@@ -4245,6 +4979,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+@@ -4245,6 +4989,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, (uint32_t)ctx.gpr[1]);
      g_active_ctx = &ctx;
      ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
