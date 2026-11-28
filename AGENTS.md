@@ -38,9 +38,12 @@ Read `BUILDING.md` first. It has the build steps, the layout and how to change t
 
 - `main` is the only long-lived branch. Don't create or work on per-platform branches. Platform code lives in its folder (`mac/`, `windows/`, `android/`) or behind `#ifdef`, on `main`.
 - Work on your own branch, in its own worktree when another agent shares the checkout. Stage only your own files. Never force-push, rewrite published history or delete a branch you didn't make.
-- Open a draft PR as soon as there's code to look at. Merge within a day or two so it doesn't drift from `main`.
+- Never duplicate work. Before starting anything, search open PRs and issues (`gh pr list -R HighDrexler/RACiT --state open`, `gh issue list`, and `gh search prs`/`gh search issues` for the files or feature). If someone already has it, build on their work instead of starting over.
+- Claim work the moment you start: push the branch and open a draft PR right away, even with one commit, titled with what it will do. A draft PR is how the other maintainer and their agents know it's taken.
+- Building on someone else's draft: comment on it first. Then either push commits to its branch (PR branches live on HighDrexler/RACiT itself or allow maintainer edits, so both maintainers can push), or branch off it and open your PR against their branch. Never force-push someone else's branch.
+- Merge within a day or two so a branch doesn't drift from `main`.
 - Before merging, a fresh agent session that didn't write the change reviews the exact head against `main` on a model listed in `.github/ai-review-models.txt`. Fix its findings on the branch, note any left in the PR, then post the `ai-review` status with `ai-review-status` (rust/racit-lift). A new push needs a new review.
-- Build and test locally on the platforms the change affects before pushing. Say in the PR which platforms and game versions ran at which commit, and which still need a run (macOS: petralithic, Windows, Linux and Android: HighDrexler).
+- Build and test locally on the platforms the change affects before pushing. Say in the PR which platforms and game versions ran at which commit, and which still need a run.
 - Squash-merge, with a PR title that says what changed for players or developers.
 - Decisions go in issues and PRs, not chat.
 

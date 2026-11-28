@@ -6,16 +6,25 @@ RACiT is maintained by two people who do most of their work with AI agents. This
 
 `main` is the only long-lived branch. Every change is a short branch off current `main`, one concern each, merged back through a pull request. There are no per-platform branches: platform code lives in its folder (`mac/`, `windows/`, `android/`) or behind `#ifdef` on `main`, and each platform's build only includes its own code. Merged branches are deleted.
 
+## Don't duplicate work
+
+This is the most important rule. Both maintainers work on every platform, so the only way to know what's taken is what's open on GitHub.
+
+- **Look first.** Before starting, search open PRs and issues for the feature or the files you'd touch (`gh pr list --state open`, `gh search prs`, `gh search issues`). If it's already there, build on it.
+- **Claim it right away.** The moment you start, push the branch and open a draft PR, even with a single commit, titled with what it will do. Don't wait until it works. An open draft PR means it's taken.
+- **Build on each other's drafts.** Comment on the draft first, then either push commits to its branch, or branch off it and open your PR against that branch so it merges into theirs. Branches pushed to HighDrexler/RACiT itself can be pushed by both maintainers, and fork branches can be too when "Allow edits by maintainers" is on (the default). Never force-push someone else's branch.
+- **Keep drafts small and moving.** One concern per PR, merged within a day or two, so there's less to overlap with.
+
 ## Pull requests
 
-1. Branch off current `main`.
-2. Open a draft PR early, so the other maintainer and their agents can see the code while it's in progress.
+1. Search open PRs and issues, then branch off current `main`.
+2. Push and open a draft PR right away (see above).
 3. Build and test locally on the platforms the change affects. Building isn't playing: a PR that changes the build reaches gameplay on 1.00 and 1.20 (and the EU disc when it's touched) before it's ready. Test on copies of saves.
 4. Run `check-repo` (rust/racit-lift). It refuses game data and line-ending churn.
 5. Get an AI review (below), fix what it finds, and mark the PR ready.
 6. Squash-merge. The PR title becomes the commit, so it says what changed for players or developers.
 
-The description says what was wrong, who it hits and how it showed, what the change does, and which checks actually ran: which platforms, which game versions, at which commit. If a platform still needs a run, say so. macOS is tested by petralithic, Windows, Linux and Android by HighDrexler.
+The description says what was wrong, who it hits and how it showed, what the change does, and which checks actually ran: which platforms, which game versions, at which commit. If a platform still needs a run, say so, and whoever has that platform at hand runs it.
 
 Merge within a day or two so a branch doesn't drift. If `main` moved a lot, merge it into the branch and test again.
 
