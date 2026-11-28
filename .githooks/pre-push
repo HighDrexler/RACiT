@@ -2,8 +2,8 @@
 # Refuses pushes that skip a pull request: anything to main, and deleting or moving a
 # release tag (v*). Every change reaches main through a PR (AGENTS.md, CONTRIBUTING.md).
 # GitHub's rulesets enforce the same on the server; this stops it before it leaves the
-# machine, for people and agents alike. scripts/pipeline.sh turns it on with
-# `git config core.hooksPath .githooks`. Don't bypass it with --no-verify.
+# machine, for people and agents alike. Turn it on once per clone with
+# `git config core.hooksPath .githooks` (scripts/pipeline.sh does it if nothing is set). Don't bypass it with --no-verify.
 zero=0000000000000000000000000000000000000000
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do

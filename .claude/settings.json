@@ -2,6 +2,7 @@
   "permissions": {
     "deny": [
       "Bash(git push * main)",
+      "Bash(git push * main *)",
       "Bash(git push *:main)",
       "Bash(git push *:main *)",
       "Bash(git push *refs/heads/main*)",
@@ -10,16 +11,29 @@
       "Bash(git push * --force*)",
       "Bash(git push * -f *)",
       "Bash(git push * -f)",
+      "Bash(git push * +*)",
       "Bash(git push --delete*)",
       "Bash(git push * --delete*)",
-      "Bash(git push *:refs/tags/*)",
+      "Bash(git push * :refs/tags/*)",
+      "Bash(git push * :v*)",
       "Bash(*--no-verify*)",
-      "Bash(*core.hooksPath*)",
+      "Bash(git config --unset*core.hooksPath*)",
+      "Bash(git config --global core.hooksPath*)",
+      "Bash(git -c core.hooksPath*)",
+      "Bash(git * -c core.hooksPath*)",
       "Bash(gh pr merge *--admin*)",
-      "Bash(gh api *rulesets*)",
+      "Bash(gh api -X *rulesets*)",
+      "Bash(gh api --method *rulesets*)",
+      "Bash(gh api *rulesets* -X *)",
+      "Bash(gh api *rulesets* --method *)",
+      "Bash(gh api *rulesets* -f *)",
+      "Bash(gh api *rulesets* -F *)",
+      "Bash(gh api *rulesets* --field *)",
+      "Bash(gh api *rulesets* --input *)",
       "Bash(gh api *branches/main/protection*)",
       "Bash(gh api *git/refs/heads/main*)",
-      "Bash(gh repo edit*)"
+      "Bash(gh repo edit*)",
+      "Bash(gh ruleset *)"
     ]
   }
 }

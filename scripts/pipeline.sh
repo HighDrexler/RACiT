@@ -41,7 +41,15 @@ cargo build --release --quiet --manifest-path "$ROOT/rust/racit-lift/Cargo.toml"
 # Repository rules (runtime patch line endings, no game data tracked): rust/racit-lift check-repo.
 "$LIFT_TOOLS/release/check-repo" --root "$ROOT"
 # .githooks/pre-push refuses pushes to main and deleting or moving release tags (AGENTS.md).
-git -C "$ROOT" config core.hooksPath .githooks 2>/dev/null || true
+# A hooks path someone already set is left alone (CONTRIBUTING.md has the one-time setup).
+if [ -d "$ROOT/.git" ] || [ -f "$ROOT/.git" ]; then
+  if [ -z "$(git -C "$ROOT" config --get core.hooksPath)" ]; then
+    git -C "$ROOT" config core.hooksPath .githooks \
+      || echo "warning: couldn't turn on .githooks/pre-push. Run: git config core.hooksPath .githooks" >&2
+  elif [ "$(git -C "$ROOT" config --get core.hooksPath)" != ".githooks" ]; then
+    echo "note: core.hooksPath is $(git -C "$ROOT" config --get core.hooksPath), so .githooks/pre-push isn't active here." >&2
+  fi
+fi
 PATCH_LIFT=("$LIFT_TOOLS/release/patch-lift" --root "$ROOT")
 # lift-spu-jobs lifts the SPU job modules in parallel, each through ps3recomp's Python tools.
 LIFT_SPU_JOBS=("$LIFT_TOOLS/release/lift-spu-jobs" --root "$ROOT" ${JOBS:+--jobs "$JOBS"})
