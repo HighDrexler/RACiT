@@ -1,7 +1,9 @@
 # Models whose review counts for the `ai-review` check (rust/racit-lift ai-review-status).
-# One pattern per line, `*` matches anything, case doesn't matter. Use the model id the
-# agent reports. Add newer models of the same or higher tier in a PR, and keep small
-# models (Haiku, Luna, Flash, mini and so on) off the list.
+# One pattern per line, `*` matches anything, case doesn't matter. Use the exact model id
+# the agent reports. GitHub can't verify which model ran a review, so this list is what
+# the maintainers agreed to use, not proof: the status just names the model. Add newer
+# models of the same or higher tier in a PR, and keep small models (Haiku, Luna, Flash,
+# mini, distilled and so on) off the list.
 
 # Anthropic
 claude-opus-*
@@ -15,4 +17,5 @@ gpt-*-astra
 gemini-*neon*
 
 # DeepSeek
-deepseek-*
+deepseek-v*
+deepseek-r*

@@ -133,6 +133,17 @@ fn gh(args: &[&str]) -> Result<String, String> {
 fn run(a: &Args, root: &Path) -> Result<(), String> {
     let list = std::fs::read_to_string(root.join(MODELS_FILE))
         .map_err(|e| format!("{MODELS_FILE}: {e}"))?;
+    if a.model.is_empty()
+        || !a
+            .model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        return Err(format!(
+            "{:?} isn't a model id (letters, digits, '-', '.', '_').",
+            a.model
+        ));
+    }
     if !patterns(&list).iter().any(|p| glob(p, &a.model)) {
         return Err(format!(
             "{} isn't in {MODELS_FILE}. Review with a listed model, or add it to the list in a PR.",
@@ -140,17 +151,32 @@ fn run(a: &Args, root: &Path) -> Result<(), String> {
         ));
     }
     let pr = a.pr.to_string();
-    let head = gh(&[
+    let info = gh(&[
         "pr",
         "view",
         &pr,
         "-R",
         &a.repo,
         "--json",
-        "headRefOid",
+        "headRefOid,state,baseRefName",
         "-q",
-        ".headRefOid",
+        "[.headRefOid, .state, .baseRefName] | join(\" \")",
     ])?;
+    let mut it = info.split_whitespace();
+    let (head, pr_state, base) = (
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+    );
+    if pr_state != "OPEN" {
+        return Err(format!("PR #{} is {pr_state}, not open.", a.pr));
+    }
+    if base != "main" {
+        return Err(format!(
+            "PR #{} targets {base}, not main. The ai-review check is for PRs into main.",
+            a.pr
+        ));
+    }
     if !head.eq_ignore_ascii_case(&a.sha) {
         return Err(format!(
             "PR #{} is at {head} now, not the reviewed {}. Review the new head.",
@@ -162,8 +188,9 @@ fn run(a: &Args, root: &Path) -> Result<(), String> {
     } else {
         ("success", "no blocking findings")
     };
-    let mut desc = format!("{}: {what}", a.model);
-    desc.truncate(140);
+    // Status descriptions are capped at 140 characters. Count characters, not bytes,
+    // so a non-ASCII model name can't split one.
+    let desc: String = format!("{}: {what}", a.model).chars().take(140).collect();
     gh(&[
         "api",
         "-X",
