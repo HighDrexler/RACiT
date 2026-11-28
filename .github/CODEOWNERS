@@ -1,0 +1,19 @@
+# Who gets asked to review a change. It only requests a review, nothing blocks on it
+# (the main ruleset requires the ai-review status, not code owner approval).
+# Later lines win, so the platform folders come after the default.
+
+# Shared code: the runtime patch, lifter, game hooks, tools, release tooling.
+*                       @HighDrexler @petralithic
+
+# macOS
+/mac/                   @petralithic
+
+# Windows, Linux and Android
+/windows/               @HighDrexler
+/android/               @HighDrexler
+/launcher/              @HighDrexler
+
+# Process files: both of us agree on changes here.
+/.github/               @HighDrexler @petralithic
+/AGENTS.md              @HighDrexler @petralithic
+/CONTRIBUTING.md        @HighDrexler @petralithic
