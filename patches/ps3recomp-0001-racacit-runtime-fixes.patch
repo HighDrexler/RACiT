@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a39405d6..d65ced14 100644
+index a39405d6..290973cf 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -47,12 +47,9 @@ list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
@@ -166,7 +166,7 @@ index a39405d6..d65ced14 100644
  elseif(MSVC)
      # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
      #
-@@ -488,12 +562,29 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -488,12 +562,36 @@ if(PS3RECOMP_BUILD_TESTS)
          add_test(NAME spu_lockline_wait COMMAND test_spu_lockline_wait)
          set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
  
@@ -192,11 +192,18 @@ index a39405d6..d65ced14 100644
 +        target_link_libraries(test_touch_controls PRIVATE m)
 +    endif()
 +    add_test(NAME touch_controls COMMAND test_touch_controls)
++    add_executable(test_touch_stick tests/test_touch_stick.c libs/input/touch_controls.c)
++    target_include_directories(test_touch_stick PRIVATE include libs/input)
++    target_compile_definitions(test_touch_stick PRIVATE TC_NO_SDL)
++    if(NOT WIN32)
++        target_link_libraries(test_touch_stick PRIVATE m)
++    endif()
++    add_test(NAME touch_stick COMMAND test_touch_stick)
 +
      # vmx_fmaf (fused multiply-add without a libm call per lane) against fmaf.
      # Without -mfma it takes the double-rounding path; with it, the builtin.
      add_executable(test_vmx_fmaf tests/test_vmx_fmaf.c)
-@@ -568,7 +659,7 @@ endif()
+@@ -568,7 +666,7 @@ endif()
  # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
  # headless software path everywhere else, so Linux -- which has no real backend
  # yet -- can still run the whole guest command stream end to end in CI.
@@ -205,7 +212,7 @@ index a39405d6..d65ced14 100644
      add_executable(ps3recomp_host
          runtime/host/host_posix.c
          runtime/host/host_stubs.c
-@@ -716,7 +807,7 @@ endif()
+@@ -716,7 +814,7 @@ endif()
  #
  # The HLE NID table is generated exactly as a port generates it, so the smoke
  # title's firmware imports resolve through the same bridge a game's do.
@@ -4339,10 +4346,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..cbaf159e
+index 00000000..8cc6f64e
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,382 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4410,6 +4417,9 @@ index 00000000..cbaf159e
 +static tc_button s_layout[TC_N];
 +static float s_opacity;
 +static int s_enabled;
++/* The left stick's feel: thumb travel for full deflection (height units), the
++ * dead zone and the response exponent (1 = linear). */
++static float s_stick_range = TC_STICK_RANGE, s_stick_dead, s_stick_curve = 1.0f;
 +static atomic_int s_init;
 +static void tc_init(void)
 +{
@@ -4428,6 +4438,16 @@ index 00000000..cbaf159e
 +    if (!(op >= 0.15f)) op = 0.15f;
 +    if (op > 1.0f) op = 1.0f;
 +    s_opacity = op;
++    /* RACACIT_TOUCH_STICK_TRAVEL: percent of the default thumb travel (50-200).
++     * RACACIT_TOUCH_DEADZONE: percent of the travel that does nothing (0-40).
++     * RACACIT_TOUCH_STICK_RESPONSE=fine: small moves move slowly (squared), for
++     * walking a ledge or lining up a puzzle; full travel is still full speed. */
++    e = getenv("RACACIT_TOUCH_STICK_TRAVEL");
++    if (e && *e) { float t = (float)atof(e) / 100.0f; if (!(t >= 0.5f)) t = 0.5f; if (t > 2.0f) t = 2.0f; s_stick_range = TC_STICK_RANGE * t; }
++    e = getenv("RACACIT_TOUCH_DEADZONE");
++    if (e && *e) { float d = (float)atof(e) / 100.0f; if (!(d >= 0.0f)) d = 0.0f; if (d > 0.4f) d = 0.4f; s_stick_dead = d; }
++    e = getenv("RACACIT_TOUCH_STICK_RESPONSE");
++    s_stick_curve = (e && !strcmp(e, "fine")) ? 2.0f : 1.0f;
 +    e = getenv("RACACIT_TOUCH");
 +#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 +    s_enabled = (e && e[0] == '0') ? 0 : 1;
@@ -4480,6 +4500,26 @@ index 00000000..cbaf159e
 +    if (v < -1.0f) v = -1.0f;
 +    int b = (int)lroundf(128.0f + v * 127.0f);
 +    return (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
++}
++
++/* The left stick from the thumb's offset (height units). The dead zone and
++ * response act on the distance, so the direction is kept; each axis is then
++ * clamped on its own, as before (a diagonal reaches the corner). With the
++ * defaults (no dead zone, linear) the bytes are exactly tc_axis's. */
++static void tc_stick(float dx, float dy, uint8_t* lx, uint8_t* ly)
++{
++    const float r = s_stick_range;
++    float k = TC_STICK_RANGE / r;   /* tc_axis divides by TC_STICK_RANGE */
++    if (s_stick_dead > 0.0f || s_stick_curve != 1.0f) {
++        const float m = sqrtf(dx * dx + dy * dy) / r;
++        if (m <= s_stick_dead) { *lx = *ly = 128; return; }
++        float v = (m - s_stick_dead) / (1.0f - s_stick_dead);
++        if (v > 1.0f) v = 1.0f;
++        if (s_stick_curve != 1.0f) v = powf(v, s_stick_curve);
++        k *= v / (m < 1.0f ? m : 1.0f);   /* past full travel the axis clamps anyway */
++    }
++    *lx = tc_axis(dx * k);
++    *ly = tc_axis(dy * k);
 +}
 +
 +/* How far a camera swipe turns, in mouse counts per frame height: it goes
@@ -4594,8 +4634,7 @@ index 00000000..cbaf159e
 +        if (f->role == TC_ROLE_BUTTON) tc_hit(lay, x, y, aspect, &b, &pressed);
 +        if (f->role == TC_ROLE_LSTICK) {
 +            tx = x; ty = y; lseen = 1;
-+            *lx = tc_axis((x - s_ax) * aspect);
-+            *ly = tc_axis(y - s_ay);
++            tc_stick((x - s_ax) * aspect, y - s_ay, lx, ly);
 +        } else if (f->role == TC_ROLE_LOOK) {
 +            s_look_x += (x - f->lx) * aspect * TC_LOOK_COUNTS;
 +            s_look_y += (y - f->ly) * TC_LOOK_COUNTS;
@@ -40976,6 +41015,68 @@ index 00000000..7efc3155
 +
 +    if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
 +    puts("touch controls: ok");
++    return 0;
++}
+diff --git a/tests/test_touch_stick.c b/tests/test_touch_stick.c
+new file mode 100644
+index 00000000..bdf69bdc
+--- /dev/null
++++ b/tests/test_touch_stick.c
+@@ -0,0 +1,56 @@
++/* The touch left stick's dead zone, response and travel (touch_controls.c
++ * tc_stick): RACACIT_TOUCH_DEADZONE, RACACIT_TOUCH_STICK_RESPONSE and
++ * RACACIT_TOUCH_STICK_TRAVEL, read once at the first call. */
++#include "touch_controls.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++
++int rsx_host_ui_capturing(void) { return 0; }
++
++static int failures;
++static void check(int condition, const char* name)
++{
++    if (!condition) { fprintf(stderr, "FAIL: %s\n", name); failures++; }
++}
++
++static const float kAspect = 16.0f / 9.0f;
++static uint8_t lx, ly;
++static int64_t s_id = 1;
++/* A fresh finger landing at (0.15, 0.70), moved by (dx, dy) in height units,
++ * then lifted; lx and ly keep the moved finger's bytes. */
++static void push_keep(float dx, float dy)
++{
++    uint16_t b = 0;
++    tc_touch t = { s_id++, 0.15f, 0.70f };
++    touch_controls_apply(&t, 1, kAspect, &b, &lx, &ly);
++    lx = ly = 128;
++    t.x += dx / kAspect; t.y += dy;
++    touch_controls_apply(&t, 1, kAspect, &b, &lx, &ly);
++    touch_controls_apply(NULL, 0, kAspect, &b, &(uint8_t){0}, &(uint8_t){0});
++}
++
++int main(void)
++{
++#ifdef _WIN32
++    _putenv_s("RACACIT_TOUCH", "1");
++    _putenv_s("RACACIT_TOUCH_DEADZONE", "20");
++    _putenv_s("RACACIT_TOUCH_STICK_RESPONSE", "fine");
++#else
++    setenv("RACACIT_TOUCH", "1", 1);
++    setenv("RACACIT_TOUCH_DEADZONE", "20", 1);
++    setenv("RACACIT_TOUCH_STICK_RESPONSE", "fine", 1);
++#endif
++    /* Default travel 0.12 of the height: 20% dead zone is 0.024. */
++    push_keep(0.02f, 0.0f);
++    check(lx == 128 && ly == 128, "a move inside the dead zone does nothing");
++    push_keep(0.12f, 0.0f);
++    check(lx == 255 && ly == 128, "full travel is full deflection");
++    push_keep(0.072f, 0.0f);   /* half way between the dead zone and full travel */
++    check(lx > 128 + 25 && lx < 128 + 40, "half way is about a quarter speed with the fine response");
++    push_keep(-0.06f, -0.06f);
++    check(lx < 128 && ly < 128 && abs((128 - lx) - (128 - ly)) <= 1, "a diagonal keeps its direction");
++    if (failures) return 1;
++    printf("touch stick: all checks passed\n");
 +    return 0;
 +}
 diff --git a/tools/extract_spu_images.py b/tools/extract_spu_images.py
