@@ -4346,10 +4346,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..8cc6f64e
+index 00000000..89293bf8
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,396 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4438,12 +4438,13 @@ index 00000000..8cc6f64e
 +    if (!(op >= 0.15f)) op = 0.15f;
 +    if (op > 1.0f) op = 1.0f;
 +    s_opacity = op;
-+    /* RACACIT_TOUCH_STICK_TRAVEL: percent of the default thumb travel (50-200).
++    /* RACACIT_TOUCH_STICK_TRAVEL: percent of the default thumb travel (50-150:
++     * more and a thumb landing near the edge could not reach full speed).
 +     * RACACIT_TOUCH_DEADZONE: percent of the travel that does nothing (0-40).
 +     * RACACIT_TOUCH_STICK_RESPONSE=fine: small moves move slowly (squared), for
 +     * walking a ledge or lining up a puzzle; full travel is still full speed. */
 +    e = getenv("RACACIT_TOUCH_STICK_TRAVEL");
-+    if (e && *e) { float t = (float)atof(e) / 100.0f; if (!(t >= 0.5f)) t = 0.5f; if (t > 2.0f) t = 2.0f; s_stick_range = TC_STICK_RANGE * t; }
++    if (e && *e) { float t = (float)atof(e) / 100.0f; if (!(t >= 0.5f)) t = 0.5f; if (t > 1.5f) t = 1.5f; s_stick_range = TC_STICK_RANGE * t; }
 +    e = getenv("RACACIT_TOUCH_DEADZONE");
 +    if (e && *e) { float d = (float)atof(e) / 100.0f; if (!(d >= 0.0f)) d = 0.0f; if (d > 0.4f) d = 0.4f; s_stick_dead = d; }
 +    e = getenv("RACACIT_TOUCH_STICK_RESPONSE");
@@ -4503,23 +4504,28 @@ index 00000000..8cc6f64e
 +}
 +
 +/* The left stick from the thumb's offset (height units). The dead zone and
-+ * response act on the distance, so the direction is kept; each axis is then
-+ * clamped on its own, as before (a diagonal reaches the corner). With the
-+ * defaults (no dead zone, linear) the bytes are exactly tc_axis's. */
-+static void tc_stick(float dx, float dy, uint8_t* lx, uint8_t* ly)
++ * response act on the distance, so the direction is kept, and a tuned stick
++ * saturates along it: past full travel the stick stays on the drag's line.
++ * With the defaults (no dead zone, linear, default travel) the bytes are
++ * exactly tc_axis's, each axis clamped on its own as before. Returns 1 when
++ * tuned, with the deflection (-1..1 a side) in *fx, *fy for the knob. */
++static int tc_stick(float dx, float dy, uint8_t* lx, uint8_t* ly, float* fx, float* fy)
 +{
 +    const float r = s_stick_range;
-+    float k = TC_STICK_RANGE / r;   /* tc_axis divides by TC_STICK_RANGE */
-+    if (s_stick_dead > 0.0f || s_stick_curve != 1.0f) {
-+        const float m = sqrtf(dx * dx + dy * dy) / r;
-+        if (m <= s_stick_dead) { *lx = *ly = 128; return; }
-+        float v = (m - s_stick_dead) / (1.0f - s_stick_dead);
-+        if (v > 1.0f) v = 1.0f;
-+        if (s_stick_curve != 1.0f) v = powf(v, s_stick_curve);
-+        k *= v / (m < 1.0f ? m : 1.0f);   /* past full travel the axis clamps anyway */
++    if (s_stick_dead <= 0.0f && s_stick_curve == 1.0f && r == TC_STICK_RANGE) {
++        *lx = tc_axis(dx); *ly = tc_axis(dy);
++        return 0;
 +    }
-+    *lx = tc_axis(dx * k);
-+    *ly = tc_axis(dy * k);
++    const float m = sqrtf(dx * dx + dy * dy) / r;
++    *fx = *fy = 0.0f;
++    if (m <= s_stick_dead) { *lx = *ly = 128; return 1; }
++    float v = (m - s_stick_dead) / (1.0f - s_stick_dead);
++    if (v > 1.0f) v = 1.0f;
++    if (s_stick_curve != 1.0f) v = powf(v, s_stick_curve);
++    *fx = dx / r * (v / m); *fy = dy / r * (v / m);
++    *lx = tc_axis(*fx * TC_STICK_RANGE);
++    *ly = tc_axis(*fy * TC_STICK_RANGE);
++    return 1;
 +}
 +
 +/* How far a camera swipe turns, in mouse counts per frame height: it goes
@@ -4634,7 +4640,15 @@ index 00000000..8cc6f64e
 +        if (f->role == TC_ROLE_BUTTON) tc_hit(lay, x, y, aspect, &b, &pressed);
 +        if (f->role == TC_ROLE_LSTICK) {
 +            tx = x; ty = y; lseen = 1;
-+            tc_stick((x - s_ax) * aspect, y - s_ay, lx, ly);
++            float fx, fy;
++            if (tc_stick((x - s_ax) * aspect, y - s_ay, lx, ly, &fx, &fy)) {
++                /* The knob shows the stick the game gets (the overlay holds it
++                 * within 0.85 of the stick's radius): still in the dead zone,
++                 * at the edge at full speed. */
++                float kr = 0.0f;
++                for (int i = 0; i < TC_N; i++) if (lay[i].shape == TC_SHAPE_STICK) kr = 0.85f * lay[i].r;
++                tx = s_ax + fx * kr / aspect; ty = s_ay + fy * kr;
++            }
 +        } else if (f->role == TC_ROLE_LOOK) {
 +            s_look_x += (x - f->lx) * aspect * TC_LOOK_COUNTS;
 +            s_look_y += (y - f->ly) * TC_LOOK_COUNTS;
@@ -41019,10 +41033,10 @@ index 00000000..7efc3155
 +}
 diff --git a/tests/test_touch_stick.c b/tests/test_touch_stick.c
 new file mode 100644
-index 00000000..bdf69bdc
+index 00000000..e896465d
 --- /dev/null
 +++ b/tests/test_touch_stick.c
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,60 @@
 +/* The touch left stick's dead zone, response and travel (touch_controls.c
 + * tc_stick): RACACIT_TOUCH_DEADZONE, RACACIT_TOUCH_STICK_RESPONSE and
 + * RACACIT_TOUCH_STICK_TRAVEL, read once at the first call. */
@@ -41061,10 +41075,12 @@ index 00000000..bdf69bdc
 +    _putenv_s("RACACIT_TOUCH", "1");
 +    _putenv_s("RACACIT_TOUCH_DEADZONE", "20");
 +    _putenv_s("RACACIT_TOUCH_STICK_RESPONSE", "fine");
++    _putenv_s("RACACIT_TOUCH_STICK_TRAVEL", "100");
 +#else
 +    setenv("RACACIT_TOUCH", "1", 1);
 +    setenv("RACACIT_TOUCH_DEADZONE", "20", 1);
 +    setenv("RACACIT_TOUCH_STICK_RESPONSE", "fine", 1);
++    setenv("RACACIT_TOUCH_STICK_TRAVEL", "100", 1);
 +#endif
 +    /* Default travel 0.12 of the height: 20% dead zone is 0.024. */
 +    push_keep(0.02f, 0.0f);
@@ -41075,6 +41091,8 @@ index 00000000..bdf69bdc
 +    check(lx > 128 + 25 && lx < 128 + 40, "half way is about a quarter speed with the fine response");
 +    push_keep(-0.06f, -0.06f);
 +    check(lx < 128 && ly < 128 && abs((128 - lx) - (128 - ly)) <= 1, "a diagonal keeps its direction");
++    push_keep(0.18f, 0.12f);   /* past full travel, off the axes */
++    check(lx > 128 && ly > 128 && abs((lx - 128) * 2 - (ly - 128) * 3) <= 3, "past full travel the stick stays on the drag's line");
 +    if (failures) return 1;
 +    printf("touch stick: all checks passed\n");
 +    return 0;
