@@ -4339,10 +4339,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..cbaf159e
+index 00000000..0e5e3c5f
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,373 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4448,6 +4448,29 @@ index 00000000..cbaf159e
 +    if (!(x1 > x0) || !(y1 > y0) || !(aspect > 0.0f)) return;
 +    const tc_frame f = { x0, y0, x1, y1, aspect };
 +    tc_lock(); s_frame = f; tc_unlock();
++}
++
++void touch_controls_frame(float out[4])
++{
++    tc_lock(); const tc_frame f = s_frame; tc_unlock();
++    out[0] = f.x0; out[1] = f.y0; out[2] = f.x1; out[3] = f.y1;
++}
++
++int touch_controls_icon(const tc_button* k)
++{
++    if (k->shape <= TC_SHAPE_TRIANGLE) return k->shape;   /* the face buttons, in TC_ICON order */
++    if (k->shape != TC_SHAPE_PILL) return -1;
++    switch (k->mask) {
++    case CELL_PAD_CTRL_L1: return TC_ICON_L1;
++    case CELL_PAD_CTRL_L2: return TC_ICON_L2;
++    case CELL_PAD_CTRL_R1: return TC_ICON_R1;
++    case CELL_PAD_CTRL_R2: return TC_ICON_R2;
++    case CELL_PAD_CTRL_L3: return TC_ICON_L3;
++    case CELL_PAD_CTRL_R3: return TC_ICON_R3;
++    case CELL_PAD_CTRL_START: return TC_ICON_START;
++    case CELL_PAD_CTRL_SELECT: return TC_ICON_SELECT;
++    default:      return -1;   /* the settings menu (mask 0) */
++    }
 +}
 +
 +int touch_controls_layout(const tc_button** out) { if (out) *out = tc_layout(); return TC_N; }
@@ -4695,10 +4718,10 @@ index 00000000..cbaf159e
 +}
 diff --git a/libs/input/touch_controls.h b/libs/input/touch_controls.h
 new file mode 100644
-index 00000000..8123b1ad
+index 00000000..f7b4c5c4
 --- /dev/null
 +++ b/libs/input/touch_controls.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,105 @@
 +/*
 + * ps3recomp - on-screen touch controls (phones without a gamepad)
 + *
@@ -4780,6 +4803,15 @@ index 00000000..8123b1ad
 +void touch_controls_set_frame(float x0, float y0, float x1, float y1, float aspect);
 +/* The overlay's opacity, 0.15-1 (RACACIT_TOUCH_OPACITY). */
 +float touch_controls_opacity(void);
++/* Where the frame is on the screen (normalised x0, y0, x1, y1), as last set. */
++void touch_controls_frame(float out[4]);
++/* Button pictures: the host UI draws a button with its picture when the game
++ * gave it one (rsx_host_ui_touch_icon), else the overlay draws its shape. */
++enum { TC_ICON_CROSS, TC_ICON_CIRCLE, TC_ICON_SQUARE, TC_ICON_TRIANGLE,
++       TC_ICON_L1, TC_ICON_L2, TC_ICON_R1, TC_ICON_R2, TC_ICON_L3, TC_ICON_R3,
++       TC_ICON_START, TC_ICON_SELECT, TC_ICON_COUNT };
++/* The picture a button is drawn with, or -1 (the sticks, the d-pad, the settings menu). */
++int touch_controls_icon(const tc_button* k);
 +/* Gamepad presence, reported by the pad backend (hides the overlay). */
 +void touch_controls_set_gamepad(int connected);
 +/* Forgets every finger and any camera motion not yet taken (the pad poll
@@ -17942,10 +17974,10 @@ index b6bf0704..7dc3db15 100644
   * PSO identity should use rsx_fp_structural_hash in buffered mode. */
 diff --git a/libs/video/rsx_host_ui.c b/libs/video/rsx_host_ui.c
 new file mode 100644
-index 00000000..847a1f2a
+index 00000000..e3890325
 --- /dev/null
 +++ b/libs/video/rsx_host_ui.c
-@@ -0,0 +1,2813 @@
+@@ -0,0 +1,2882 @@
 +/*
 + * ps3recomp - host settings menu and on-screen display. See rsx_host_ui.h.
 + */
@@ -17956,6 +17988,8 @@ index 00000000..847a1f2a
 +#include <string.h>
 +#include <math.h>
 +#include <time.h>
++#include <stdatomic.h>
++#include "../input/touch_controls.h"
 +
 +#if defined(__has_include)
 +#  if __has_include(<SDL2/SDL.h>)
@@ -18975,6 +19009,8 @@ index 00000000..847a1f2a
 +int rsx_host_ui_visible(void)
 +{
 +    if (s_open || sv_up() || s_tr.pop_n || s_note.on) return 1;
++    /* The touch buttons' pictures are drawn with the rest of the host UI. */
++    if (touch_controls_active() && rsx_host_ui_touch_icon_ready(TC_ICON_CROSS)) return 1;
 +    LOCK(); const int f = s_opt.fps; UNLOCK();
 +    return f;
 +}
@@ -20477,6 +20513,68 @@ index 00000000..847a1f2a
 +
 +#include "rsx_perf_graph.h"
 +
++/* The touch buttons' pictures (touch_controls.h TC_ICON_*): kept with their
++ * alpha, each sheet pixel the alpha-weighted average of the picture over it. */
++static atomic_int s_touch_icon[TC_ICON_COUNT];
++void rsx_host_ui_touch_icon(int icon, const unsigned char* px, int w, int h)
++{
++    if (icon < 0 || icon >= TC_ICON_COUNT || !px || w <= 0 || h <= 0) return;
++    const int C = RSX_UI_TOUCH_CELL, cols = RSX_UI_SHEET_W / C;
++    const int cx = (icon % cols) * C, cy = RSX_UI_TOUCH_SHEET_Y + (icon / cols) * C;
++    if (cy + C > RSX_UI_SHEET_H) return;
++    LOCK();
++    for (int y = 0; y < C; y++) {
++        const int sy0 = y * h / C, sy1 = (y + 1) * h / C > sy0 ? (y + 1) * h / C : sy0 + 1;
++        for (int x = 0; x < C; x++) {
++            const int sx0 = x * w / C, sx1 = (x + 1) * w / C > sx0 ? (x + 1) * w / C : sx0 + 1;
++            unsigned acc[3] = { 0, 0, 0 }, alpha = 0, cnt = 0;
++            for (int yy = sy0; yy < sy1 && yy < h; yy++)
++                for (int xx = sx0; xx < sx1 && xx < w; xx++) {
++                    const unsigned char* p = px + ((size_t)yy * w + xx) * 4;
++                    acc[0] += p[0] * p[3]; acc[1] += p[1] * p[3]; acc[2] += p[2] * p[3]; alpha += p[3]; cnt++;
++                }
++            unsigned char* d = s_sheet + ((size_t)(cy + y) * RSX_UI_SHEET_W + cx + x) * 4;
++            for (int c = 0; c < 3; c++) d[c] = (unsigned char)(alpha ? acc[c] / alpha : 0);
++            d[3] = (unsigned char)(cnt ? alpha / cnt : 0);
++        }
++    }
++    s_sheet_gen++;
++    UNLOCK();
++    atomic_store_explicit(&s_touch_icon[icon], 1, memory_order_release);
++}
++int rsx_host_ui_touch_icon_ready(int icon)
++{
++    return icon >= 0 && icon < TC_ICON_COUNT && atomic_load_explicit(&s_touch_icon[icon], memory_order_acquire);
++}
++/* The touch buttons that have pictures, under everything else of the host UI
++ * (the overlay draws the rest of the controls into the frame before this). */
++static void touch_icons(ui_out* o, int sw, int sh)
++{
++    if (!touch_controls_active()) return;
++    const tc_button* L; const int n = touch_controls_layout(&L);
++    uint32_t pressed; int st_act; float st_ax, st_ay, st_tx, st_ty;
++    touch_controls_shown(&pressed, &st_act, &st_ax, &st_ay, &st_tx, &st_ty);
++    float fr[4]; touch_controls_frame(fr);
++    const float fx = fr[0] * sw, fy = fr[1] * sh, fw = (fr[2] - fr[0]) * sw, fh = (fr[3] - fr[1]) * sh;
++    const float op = touch_controls_opacity();
++    const int C = RSX_UI_TOUCH_CELL, cols = RSX_UI_SHEET_W / C;
++    for (int i = 0; i < n; i++) {
++        const tc_button* k = &L[i];
++        const int icon = touch_controls_icon(k);
++        if (!(k->r > 0.0f) || !rsx_host_ui_touch_icon_ready(icon)) continue;
++        const int on = (pressed >> i) & 1u;
++        /* The pictures fill the middle 3/4 of their cell: drawn at 4/3 of the
++         * button's radius, the picture covers the circle that is touched. A
++         * pressed button shrinks a little, as if pushed in. */
++        const float cx = fx + k->x * fw, cy = fy + k->y * fh;
++        const float half = k->r * fh * (4.0f / 3.0f) * (on ? 0.9f : 1.0f);
++        const float ax = (float)((icon % cols) * C), ay = (float)(o->f->atlas_h + RSX_UI_TOUCH_SHEET_Y + (icon / cols) * C);
++        const int a = (int)((on ? 1.0f : 0.8f) * op * 255.0f + 0.5f);
++        quad(o, cx - half, cy - half, cx + half, cy + half, (ax + 0.5f) / o->aw, (ay + 0.5f) / o->ah,
++             (ax + C - 0.5f) / o->aw, (ay + C - 0.5f) / o->ah, rgba(255, 255, 255, a > 255 ? 255 : a));
++    }
++}
++
 +int rsx_host_ui_build(const rsx_ui_font* f, int sw, int sh, rsx_ui_vtx* out, int cap)
 +{
 +    if (!f || !f->pixels || sw <= 0 || sh <= 0) return 0;
@@ -20485,6 +20583,7 @@ index 00000000..847a1f2a
 +    rsx_host_options opt; rsx_host_ui_options(&opt);
 +    const float px = (float)f->px, lh = (float)f->line_h;
 +
++    touch_icons(&o, sw, sh);
 +    if (sv_up()) { sv_build(&o, sw, sh); return o.n; }
 +    if (opt.fps && !s_open) racit_perf_overlay(&o, f);
 +    if (!s_open) { tr_popup(&o, sw, sh); note_popup(&o, sw, sh); return o.n; }
@@ -20757,14 +20856,16 @@ index 00000000..847a1f2a
 +void rsx_host_ui_trophy_set(const char* t, const rsx_trophy* tr, int n) { (void)t; (void)tr; (void)n; }
 +void rsx_host_ui_trophy_unlocked(int id, long long when, int notify) { (void)id; (void)when; (void)notify; }
 +void rsx_host_ui_trophy_icon(int id, const unsigned char* px, int w, int h) { (void)id; (void)px; (void)w; (void)h; }
++void rsx_host_ui_touch_icon(int icon, const unsigned char* px, int w, int h) { (void)icon; (void)px; (void)w; (void)h; }
++int rsx_host_ui_touch_icon_ready(int icon) { (void)icon; return 0; }
 +
 +#endif
 diff --git a/libs/video/rsx_host_ui.h b/libs/video/rsx_host_ui.h
 new file mode 100644
-index 00000000..ae467b6f
+index 00000000..b171107b
 --- /dev/null
 +++ b/libs/video/rsx_host_ui.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,283 @@
 +/*
 + * ps3recomp - host settings menu and on-screen display (RaCACiT)
 + *
@@ -20986,17 +21087,27 @@ index 00000000..ae467b6f
 +void rsx_host_ui_trophy_unlocked(int id, long long when, int notify);
 +/* A trophy's icon (RGBA8), scaled into the sheet's trophy cells. */
 +void rsx_host_ui_trophy_icon(int id, const unsigned char* rgba, int w, int h);
++/* A touch button's picture (touch_controls.h TC_ICON_*, RGBA8 with alpha),
++ * scaled into its cell; from then on the host UI draws that button with it, at
++ * the touch controls' opacity. Any thread. */
++void rsx_host_ui_touch_icon(int icon, const unsigned char* rgba, int w, int h);
++/* 1 once icon `icon` is in the sheet. */
++int rsx_host_ui_touch_icon_ready(int icon);
 +
 +/* The overlay's image sheet (RGBA8, RSX_UI_SHEET_W x RSX_UI_SHEET_H): the
-+ * save icons (rows 0-791) and the trophy icons (96x96 cells from row 800,
-+ * ten to a row). The GPU atlas is the font (as white, coverage in alpha) with
++ * save icons (rows 0-791), the trophy icons (96x96 cells from row 800,
++ * ten to a row) and the touch controls' button pictures. The GPU atlas is the font (as white, coverage in alpha) with
 + * this sheet below it; rsx_host_ui_atlas_size gives its size. Returns the
 + * sheet's generation (bumped when its pixels change) and copies the pixels
 + * into `out` when it is not NULL. */
 +#define RSX_UI_SHEET_W 1024
-+#define RSX_UI_SHEET_H (800 + 6 * 96)
++#define RSX_UI_SHEET_H (800 + 6 * 96 + 2 * 128)
 +#define RSX_UI_TROPHY_SHEET_Y 800
 +#define RSX_UI_TROPHY_CELL 96
++/* The touch controls' button pictures (touch_controls.h TC_ICON_*): 128x128
++ * cells, eight to a row, below the trophies. */
++#define RSX_UI_TOUCH_SHEET_Y (800 + 6 * 96)
++#define RSX_UI_TOUCH_CELL 128
 +unsigned rsx_host_ui_sheet(unsigned char* out);
 +void rsx_host_ui_atlas_size(const rsx_ui_font* f, int* w, int* h);
 +
@@ -22487,7 +22598,7 @@ index ba6c18eb..ce97e038 100644
          "    Out.t0=o[7];  Out.t1=o[8];  Out.t2=o[9];  Out.t3=o[10];\n"
          "    Out.t4=o[11]; Out.t5=o[12]; Out.t6=o[13]; Out.t7=o[14];\n"
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index f78c66f2..9c1490f9 100644
+index f78c66f2..5f539898 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -38,10 +38,13 @@
@@ -25392,7 +25503,7 @@ index f78c66f2..9c1490f9 100644
      VkImageMemoryBarrier b = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
          .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-@@ -1953,134 +3742,416 @@ static void vk_present_window(void)
+@@ -1953,134 +3742,418 @@ static void vk_present_window(void)
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = s_vk.sc_images[idx], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
      };
@@ -25771,6 +25882,8 @@ index f78c66f2..9c1490f9 100644
 +            ov_disc(kx, ky, rx * 0.45f, ry * 0.45f, act ? fillp : edge);
 +            continue;
 +        }
++        /* A button with a picture: the host UI draws it, over the frame (rsx_host_ui_touch_icon). */
++        if (s_pp.ui && rsx_host_ui_touch_icon_ready(touch_controls_icon(k))) continue;
 +        float erx = (k->shape == TC_SHAPE_PILL) ? rx * 1.7f : rx;
 +        ov_disc(cx, cy, erx, ry, on ? fillp : fill);
 +        ov_ring(cx, cy, erx, ry, t, edge);
@@ -25896,7 +26009,7 @@ index f78c66f2..9c1490f9 100644
                              s_vk.readback.buf, 1, &region);
      VkBufferMemoryBarrier host = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-@@ -2088,30 +4159,19 @@ static void vk_present_record_end(VkCommandBuffer cb)
+@@ -2088,30 +4161,19 @@ static void vk_present_record_end(VkCommandBuffer cb)
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
      };
@@ -25936,7 +26049,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  /* ---------------------------------------------------------------------------
-@@ -2131,27 +4191,37 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+@@ -2131,27 +4193,37 @@ static void vk_cb_present(void* ud, u32 buffer_id)
   * Pipelines, draws and textures are the next stages; until then
   * pipeline_create reports 0, which the engine caches as "cannot build".
   * -------------------------------------------------------------------------*/
@@ -25979,7 +26092,7 @@ index f78c66f2..9c1490f9 100644
  static void vk_eng2_shutdown(void* user);
  
  static struct {
-@@ -2177,120 +4247,65 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
+@@ -2177,120 +4249,65 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
      }
  }
  
@@ -26139,7 +26252,7 @@ index f78c66f2..9c1490f9 100644
  static int vk_eng_upload(VkImage img, u32 layer, u32 mip, u32 w, u32 h, u32 bpp,
                           const void* src, u32 row_bytes)
  {
-@@ -2320,8 +4335,8 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
+@@ -2320,8 +4337,8 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
                               vk_remap_sel(sel[3]), vk_remap_sel(sel[0]) };
      return m;
  }
@@ -26150,7 +26263,7 @@ index f78c66f2..9c1490f9 100644
  {
      VkImageViewCreateInfo vci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
-@@ -2329,7 +4344,45 @@ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMa
+@@ -2329,7 +4346,45 @@ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMa
          .format = fmt, .components = map,
          .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0, cube ? 6u : 1u },
      };
@@ -26197,7 +26310,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  static int vk_eng_init(void* user, u32 width, u32 height)
-@@ -2340,145 +4393,196 @@ static int vk_eng_init(void* user, u32 width, u32 height)
+@@ -2340,145 +4395,196 @@ static int vk_eng_init(void* user, u32 width, u32 height)
      return s_vk.device ? 0 : -1;
  }
  
@@ -26479,7 +26592,7 @@ index f78c66f2..9c1490f9 100644
      return hd;
  }
  
-@@ -2501,16 +4605,13 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+@@ -2501,16 +4607,13 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
                        ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |
                         (u32)(rgba[2] * 255.0f + 0.5f);
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
@@ -26498,7 +26611,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
-@@ -2518,18 +4619,16 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -2518,18 +4621,16 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  {
      (void)user;
      vk_eng_obj* o = vk_eng_get(depth, VK_ENG_DEPTH);
@@ -26525,7 +26638,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  /* The named surface becomes the frame: blit it onto the display image, then
-@@ -2537,125 +4636,167 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -2537,125 +4638,167 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  static void vk_eng_present(void* user, u32 surface)
  {
      (void)user;
@@ -26764,7 +26877,7 @@ index f78c66f2..9c1490f9 100644
      return hd;
  fail:
      vk_destroy_image(&o->im);
-@@ -2668,7 +4809,7 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+@@ -2668,7 +4811,7 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
  {
      (void)user;
      vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
@@ -26773,7 +26886,7 @@ index f78c66f2..9c1490f9 100644
      /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
      const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
      vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
-@@ -2678,105 +4819,26 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+@@ -2678,105 +4821,26 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
   * image, cached by (surface, crossbar, format) and released with the target. */
  static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
  {
@@ -26887,7 +27000,7 @@ index f78c66f2..9c1490f9 100644
  /* ---- E4: depth snapshots --------------------------------------------------
   * A depth target read as a texture, which the engine asks for only after a
   * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
-@@ -2787,123 +4849,348 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+@@ -2787,123 +4851,348 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
   * Each depth target keeps ONE snapshot texture (its handle in `surface`),
   * refilled on every request, so nothing accumulates however often the engine
   * invalidates and asks again; it goes when the depth target goes. */
@@ -27309,7 +27422,7 @@ index f78c66f2..9c1490f9 100644
  /* ---- E2: pipelines and draws ---------------------------------------------
   * A pipeline handle carries the two translated modules and the render state
   * the engine keyed it on. Topology is not part of that key (Metal sets it on
-@@ -2915,38 +5202,85 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+@@ -2915,38 +5204,85 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
   * vtable guest path already creates. Vertex inputs are the engine's compact
   * layout: slot n is a float4 at n*16, at location n, as Metal reads it.
   * Known gaps, stated rather than guessed: vertex-texture units (their
@@ -27406,7 +27519,7 @@ index f78c66f2..9c1490f9 100644
      u32          tex[RSX_BE_MAX_TEXTURES];
      rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
      u32          tex_mask;
-@@ -2954,49 +5288,131 @@ static struct {
+@@ -2954,49 +5290,131 @@ static struct {
      u32          sc[4];
      int          have_vp, have_sc;
      u32          stencil_ref;
@@ -27561,7 +27674,7 @@ index f78c66f2..9c1490f9 100644
              .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
              .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
              .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
-@@ -3009,10 +5425,23 @@ static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
+@@ -3009,10 +5427,23 @@ static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
      VkRenderPassCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
                                     .attachmentCount = n + 1, .pAttachments = att,
                                     .subpassCount = 1, .pSubpasses = &sub };
@@ -27587,7 +27700,7 @@ index f78c66f2..9c1490f9 100644
  
  /* Tables carried from the Metal backend, itself copied from the D3D12 live
   * draw engine a title has shipped on. */
-@@ -3030,6 +5459,10 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
+@@ -3030,6 +5461,10 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
      case 0x0306: return VK_BLEND_FACTOR_DST_COLOR;
      case 0x0307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
      case 0x0308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
@@ -27598,7 +27711,7 @@ index f78c66f2..9c1490f9 100644
      default:     return VK_BLEND_FACTOR_ONE;
      }
  }
-@@ -3071,85 +5504,210 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
+@@ -3071,85 +5506,210 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
      return s;
  }
  
@@ -27863,7 +27976,7 @@ index f78c66f2..9c1490f9 100644
          if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
          return 0;
      }
-@@ -3158,183 +5716,1254 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+@@ -3158,183 +5718,1254 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
      u32 slot = VK_ENG_MAX_PIPE;
      for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) if (!s_epipe[i].used) { slot = i; break; }
      if (slot == VK_ENG_MAX_PIPE) {
@@ -29268,7 +29381,7 @@ index f78c66f2..9c1490f9 100644
      }
      return P->variant[topo_idx];
  }
-@@ -3343,59 +6972,67 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
+@@ -3343,59 +6974,67 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
  
  static void vk_eng2_shutdown(void* user)
  {
@@ -29359,7 +29472,7 @@ index f78c66f2..9c1490f9 100644
      }
      s_e2.tex_mask = mask;
  }
-@@ -3416,20 +7053,10 @@ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+@@ -3416,20 +7055,10 @@ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
      s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
  }
  static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
@@ -29383,7 +29496,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
-@@ -3448,7 +7075,7 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
+@@ -3448,7 +7077,7 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
                                      .renderPass = rp, .attachmentCount = n + 1, .pAttachments = views,
                                      .width = w, .height = h, .layers = 1 };
      VkFramebuffer fb = VK_NULL_HANDLE;
@@ -29392,7 +29505,7 @@ index f78c66f2..9c1490f9 100644
      memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
      s_e2.fb[s_e2.fb_count++].fb = fb;
      return fb;
-@@ -3462,19 +7089,101 @@ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
+@@ -3462,19 +7091,101 @@ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
          return s_e2.scratch_depth.view;
      vk_eng_drop_framebuffers();
      vk_destroy_image(&s_e2.scratch_depth);
@@ -29498,7 +29611,7 @@ index f78c66f2..9c1490f9 100644
  static int vk_eng_ensure_indices(VkDeviceSize bytes)
  {
      if (s_e2.indices.buf && s_e2.indices.size >= bytes) return 0;
-@@ -3495,383 +7204,600 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+@@ -3495,383 +7206,600 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
                    | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
                    | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
                    | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
@@ -30396,7 +30509,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  static const rsx_draw_backend s_vk_engine_backend = {
-@@ -3881,14 +7807,20 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3881,14 +7809,20 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .submit_and_wait      = vk_eng_submit_and_wait,
      .texture_create       = vk_eng_texture_create,
      .texture_upload       = vk_eng_texture_upload,
@@ -30420,7 +30533,7 @@ index f78c66f2..9c1490f9 100644
      .pipeline_create      = vk_eng_pipeline_create,
      .pipeline_release     = vk_eng_pipeline_release,
      .bind_targets         = vk_eng_bind_targets,
-@@ -3900,17 +7832,13 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3900,17 +7834,13 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .set_viewport         = vk_eng_set_viewport,
      .set_scissor          = vk_eng_set_scissor,
      .set_stencil_ref      = vk_eng_set_stencil_ref,
@@ -30440,7 +30553,7 @@ index f78c66f2..9c1490f9 100644
  };
  
  static rsx_backend s_vulkan_backend = {
-@@ -3930,37 +7858,90 @@ static rsx_backend s_vulkan_backend = {
+@@ -3930,37 +7860,90 @@ static rsx_backend s_vulkan_backend = {
   * -------------------------------------------------------------------------*/
  static int vk_init_all(u32 width, u32 height, const char* title)
  {
@@ -30544,7 +30657,7 @@ index f78c66f2..9c1490f9 100644
      if (vk_load_instance_functions()) return -1;
      if (s_vk.windowed) {
          if (vk_load_wsi_instance_functions()) {
-@@ -3971,45 +7952,108 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3971,45 +7954,108 @@ static int vk_init_all(u32 width, u32 height, const char* title)
              vk_window_drop(why);
          }
      }
@@ -30670,7 +30783,7 @@ index f78c66f2..9c1490f9 100644
      if (vk_load_device_functions()) return -1;
      if (s_vk.windowed && vk_load_wsi_device_functions())
          vk_window_drop("the driver has no swapchain functions");
-@@ -4026,24 +8070,23 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4026,24 +8072,23 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, &s_vk.cmd), "vkAllocateCommandBuffers");
      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
      VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.fence), "vkCreateFence");
@@ -30702,7 +30815,7 @@ index f78c66f2..9c1490f9 100644
      if (vk_guest_init()) {
          VK_LOG("guest programs: setup failed, fixed-function path only\n");
          vk_guest_shutdown();
-@@ -4056,31 +8099,77 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4056,31 +8101,77 @@ static int vk_init_all(u32 width, u32 height, const char* title)
       * null backend makes the same choice). */
      if (vk_begin()) return -1;
      vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -30785,7 +30898,7 @@ index f78c66f2..9c1490f9 100644
      /* One path at a time: the FIFO walker feeds both the rsx_state vtable
       * and the register-file engine, so registering both would record every
       * draw twice (the rule the Metal backend's init follows).
-@@ -4090,13 +8179,14 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -4090,13 +8181,14 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
       * pipeline from the guest's programs, so without them it has nothing to
       * draw with, and the vtable's fixed-function path stays the default.
       * Either way PS3RECOMP_RSX_ENGINE=dispatch|vtable overrides. */
@@ -30802,7 +30915,7 @@ index f78c66f2..9c1490f9 100644
      VK_LOG("offscreen target %ux%u ready, depth format %d (%s)\n",
             s_vk.width, s_vk.height, (int)s_vk.depth_format, title ? title : "");
      return 0;
-@@ -4104,7 +8194,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -4104,7 +8196,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
  
  void rsx_vulkan_backend_shutdown(void)
  {
@@ -30811,7 +30924,7 @@ index f78c66f2..9c1490f9 100644
      if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
      if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
      rsx_draw_engine_set_backend(NULL);
-@@ -4118,8 +8208,14 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4118,8 +8210,14 @@ void rsx_vulkan_backend_shutdown(void)
          }
      }
      if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
@@ -30827,7 +30940,7 @@ index f78c66f2..9c1490f9 100644
          vk_guest_shutdown();
          for (int i = 0; i < VK_PIPELINE_SLOTS; i++)
              if (s_vk.pipelines[i]) pvkDestroyPipeline(s_vk.device, s_vk.pipelines[i], NULL);
-@@ -4139,72 +8235,39 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4139,72 +8237,39 @@ void rsx_vulkan_backend_shutdown(void)
          vk_destroy_image(&s_vk.color);
          vk_destroy_buffer(&s_vk.vertices);
          vk_destroy_buffer(&s_vk.readback);
@@ -30908,7 +31021,7 @@ index f78c66f2..9c1490f9 100644
  }
  
  u32 rsx_vulkan_backend_debug_color(void) { return s_vk.clear_argb; }
-@@ -4220,9 +8283,14 @@ u32 rsx_vulkan_backend_guest_draws(void)
+@@ -4220,9 +8285,14 @@ u32 rsx_vulkan_backend_guest_draws(void)
      return s_vk.eng_active ? rsx_draw_engine_guest_draws() : s_g.last_draws;
  }
  

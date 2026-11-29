@@ -907,8 +907,26 @@ DWORD WINAPI prompts_thread(LPVOID)
 
 }  // namespace
 
+/* The touch controls' buttons drawn with the PlayStation pictures the prompts use
+ * (touch_controls.h TC_ICON_* order; numbers are controller_icons.h's). */
+extern "C" void rsx_host_ui_touch_icon(int icon, const unsigned char* rgba, int w, int h);
+static void touch_icons(void)
+{
+    static const int k_touch_icon[] = {
+        47, 48, 49, 50,           /* cross, circle, square, triangle (playstation_button_color_*) */
+        55, 63, 56, 64,           /* L1, L2, R1, R2 */
+        53, 54,                   /* L3, R3 */
+        52, 51,                   /* START, SELECT (playstation3_button_*) */
+    };
+    for (int i = 0; i < (int)(sizeof k_touch_icon / sizeof *k_touch_icon); i++) {
+        const ControllerIcon& ic = kControllerIcons[k_touch_icon[i]];
+        if (const uint8_t* px = icon_pixels(k_touch_icon[i])) rsx_host_ui_touch_icon(i, px, ic.w, ic.h);
+    }
+}
+
 extern "C" void racacit_prompts_start(void)
 {
+    touch_icons();   /* before the prompts thread, which owns icon_pixels' cache from then on */
     const char* e = getenv("RACACIT_PROMPT_SWAP");
     if (e && *e == '0') return;
     CreateThread(NULL, 0, prompts_thread, NULL, 0, NULL);
