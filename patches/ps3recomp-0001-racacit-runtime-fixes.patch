@@ -4339,10 +4339,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..cbaf159e
+index 00000000..dd0dcfb5
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,363 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4410,6 +4410,7 @@ index 00000000..cbaf159e
 +static tc_button s_layout[TC_N];
 +static float s_opacity;
 +static int s_enabled;
++static int s_cam_stick;   /* RACACIT_TOUCH_CAMERA=stick: camera swipes move the right stick */
 +static atomic_int s_init;
 +static void tc_init(void)
 +{
@@ -4428,6 +4429,8 @@ index 00000000..cbaf159e
 +    if (!(op >= 0.15f)) op = 0.15f;
 +    if (op > 1.0f) op = 1.0f;
 +    s_opacity = op;
++    e = getenv("RACACIT_TOUCH_CAMERA");
++    s_cam_stick = e && !strcmp(e, "stick");
 +    e = getenv("RACACIT_TOUCH");
 +#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 +    s_enabled = (e && e[0] == '0') ? 0 : 1;
@@ -4535,6 +4538,8 @@ index 00000000..cbaf159e
 +{
 +    *dx = *dy = 0;
 +    if (!touch_controls_active()) { s_look_x = s_look_y = 0.0f; return 0; }
++    tc_init();
++    if (s_cam_stick) return 0;   /* touch_controls_poll moves the right stick instead */
 +    *dx = (int)s_look_x; *dy = (int)s_look_y;   /* whole counts; the rest waits for the next take */
 +    s_look_x -= (float)*dx; s_look_y -= (float)*dy;
 +    return 1;
@@ -4655,7 +4660,6 @@ index 00000000..cbaf159e
 +int touch_controls_poll(float aspect, uint16_t* buttons,
 +                        uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry)
 +{
-+    (void)rx; (void)ry;   /* the camera goes through touch_controls_look, not the right stick */
 +#if TC_HAVE_SDL
 +    if (!touch_controls_active()) { touch_controls_reset(); return 0; }
 +    tc_lock(); const tc_frame fr = s_frame; tc_unlock();
@@ -4676,6 +4680,15 @@ index 00000000..cbaf159e
 +        t[j].x0 = (t[j].x0 - fx0) / fw; t[j].y0 = (t[j].y0 - fy0) / fh;
 +    }
 +    const uint32_t pressed = touch_controls_apply(t, n, aspect, buttons, lx, ly);
++    if (s_cam_stick) {
++        /* The right stick, as before the camera went through the mouse path: the
++         * swipe since the last poll, scaled so a 0.12-of-the-height flick in one
++         * poll at 14x is full deflection (the old 14 x drag / TC_STICK_RANGE). */
++        const float k = 14.0f / TC_LOOK_COUNTS;
++        *rx = tc_axis(s_look_x * k * TC_STICK_RANGE / 0.12f);
++        *ry = tc_axis(s_look_y * k * TC_STICK_RANGE / 0.12f);
++        s_look_x = s_look_y = 0.0f;
++    }
 +    /* The menu button: a new press opens the settings menu, as F1 does on a
 +     * keyboard (pushed as a key event for the window thread to handle). */
 +    { static uint32_t s_was; const tc_button* lay = tc_layout();
@@ -4689,16 +4702,16 @@ index 00000000..cbaf159e
 +      s_was = pressed; }
 +    return n > 0;
 +#else
-+    (void)aspect; (void)buttons; (void)lx; (void)ly;
++    (void)aspect; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry;
 +    return 0;
 +#endif
 +}
 diff --git a/libs/input/touch_controls.h b/libs/input/touch_controls.h
 new file mode 100644
-index 00000000..8123b1ad
+index 00000000..0451587c
 --- /dev/null
 +++ b/libs/input/touch_controls.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,101 @@
 +/*
 + * ps3recomp - on-screen touch controls (phones without a gamepad)
 + *
@@ -4714,8 +4727,11 @@ index 00000000..8123b1ad
 + *   top corners            L1 L2 / R1 R2, L3 / R3 below
 + *   top centre             SELECT, the settings menu, START
 + *
-+ * RACACIT_TOUCH_SIZE=<percent> scales the buttons (60-160), and
-+ * RACACIT_TOUCH_OPACITY=<percent> fades the overlay (15-100).
++ * RACACIT_TOUCH_SIZE=<percent> scales the buttons (60-160),
++ * RACACIT_TOUCH_OPACITY=<percent> fades the overlay (15-100), and
++ * RACACIT_TOUCH_CAMERA=stick has camera swipes move the right stick, as a
++ * thumbstick would, instead of turning the camera directly as a mouse does
++ * (the default, "direct").
 + *
 + * A finger keeps the part it landed on until it lifts, so a stick or camera
 + * drag never presses a button it crosses.
@@ -4749,9 +4765,10 @@ index 00000000..8123b1ad
 +/* The layout; returns the count. Same array every call. */
 +int  touch_controls_layout(const tc_button** out);
 +/* Read the current touches. Fills buttons (CELL_PAD_CTRL_* mask) and the
-+ * left stick bytes (128 = centre) only for what touches are doing (rx and ry
-+ * are left alone: the camera is touch_controls_look); returns 1 when
-+ * any finger is down. `aspect` = frame width / height. */
++ * left stick bytes (128 = centre) only for what touches are doing. rx and ry
++ * are left alone (the camera is touch_controls_look) unless
++ * RACACIT_TOUCH_CAMERA=stick, which sets them from the camera swipe since
++ * the last poll. Returns 1 when any finger is down. `aspect` = frame width / height. */
 +int  touch_controls_poll(float aspect, uint16_t* buttons,
 +                         uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry);
 +/* One finger on the screen, in frame coordinates (0..1). */
@@ -4767,7 +4784,8 @@ index 00000000..8123b1ad
 +                              uint8_t* lx, uint8_t* ly);
 +/* Camera motion since the last call, in mouse counts (cellPad feeds it to
 + * the mouse camera path, game/desktop_mouse.cpp). Returns 1 while the touch
-+ * controls are up: touch is then the pointer, as a captured mouse is. */
++ * controls are up: touch is then the pointer, as a captured mouse is. Always 0
++ * with RACACIT_TOUCH_CAMERA=stick. */
 +int  touch_controls_look(int* dx, int* dy);
 +/* For the overlay: bitmask of layout indices currently pressed, and the left
 + * stick (anchor + thumb, normalised; valid when *active). */
