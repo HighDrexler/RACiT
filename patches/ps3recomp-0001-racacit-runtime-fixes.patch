@@ -4339,10 +4339,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..7b1886b6
+index 00000000..7e6819e1
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,392 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4411,6 +4411,7 @@ index 00000000..7b1886b6
 +static float s_opacity;
 +static int s_enabled;
 +static int s_haptics;   /* RACACIT_TOUCH_HAPTICS: a short buzz on each button press */
++static uint32_t s_buzz_held;   /* the buttons held at the last poll; cleared by touch_controls_reset */
 +static atomic_int s_init;
 +static void tc_init(void)
 +{
@@ -4430,7 +4431,7 @@ index 00000000..7b1886b6
 +    if (op > 1.0f) op = 1.0f;
 +    s_opacity = op;
 +    e = getenv("RACACIT_TOUCH_HAPTICS");
-+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
++#if defined(__ANDROID__)   /* SDL2 lists no haptic device on iOS */
 +    s_haptics = !(e && e[0] == '0');
 +#else
 +    s_haptics = e && e[0] == '1';
@@ -4532,7 +4533,7 @@ index 00000000..7b1886b6
 +static void tc_contacts_hold_over(void);
 +void touch_controls_reset(void)
 +{
-+    s_nf = 0; s_look_x = s_look_y = 0.0f;
++    s_nf = 0; s_look_x = s_look_y = 0.0f; s_buzz_held = 0;
 +    tc_contacts_hold_over();
 +    const tc_shown none = { 0, 0, 0.0f, 0.0f, 0.0f, 0.0f };
 +    tc_lock(); s_shown = none; tc_unlock();
@@ -4682,7 +4683,10 @@ index 00000000..7b1886b6
 +            else if (h) SDL_HapticClose(h);
 +        }
 +    }
-+    if (s_haptic) SDL_HapticRumblePlay(s_haptic, 0.35f, 12);
++    if (s_haptic && SDL_HapticRumblePlay(s_haptic, 0.35f, 12) != 0) {
++        /* Gone (unplugged): look again on a later press. */
++        SDL_HapticClose(s_haptic); s_haptic = NULL; s_haptic_tried = 0;
++    }
 +}
 +#endif
 +
@@ -4711,9 +4715,8 @@ index 00000000..7b1886b6
 +    }
 +    const uint32_t pressed = touch_controls_apply(t, n, aspect, buttons, lx, ly);
 +    {   /* A buzz on each new press (a slide onto the next button counts too). */
-+        static uint32_t s_held;
-+        if (s_haptics && (pressed & ~s_held)) tc_buzz();
-+        s_held = pressed;
++        if (s_haptics && (pressed & ~s_buzz_held)) tc_buzz();
++        s_buzz_held = pressed;
 +    }
 +    /* The menu button: a new press opens the settings menu, as F1 does on a
 +     * keyboard (pushed as a key event for the window thread to handle). */
@@ -4734,10 +4737,10 @@ index 00000000..7b1886b6
 +}
 diff --git a/libs/input/touch_controls.h b/libs/input/touch_controls.h
 new file mode 100644
-index 00000000..ae698e41
+index 00000000..c6ab2658
 --- /dev/null
 +++ b/libs/input/touch_controls.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +/*
 + * ps3recomp - on-screen touch controls (phones without a gamepad)
 + *
@@ -4756,7 +4759,8 @@ index 00000000..ae698e41
 + * RACACIT_TOUCH_SIZE=<percent> scales the buttons (60-160), and
 + * RACACIT_TOUCH_OPACITY=<percent> fades the overlay (15-100).
 + * RACACIT_TOUCH_HAPTICS=0 turns off the short buzz on each button press (on by
-+ * default where the controls are, with the phone's vibrator).
++ * default on Android, with the phone's vibrator; RACACIT_TOUCH_HAPTICS=1 tries the
++ * first haptic device elsewhere).
 + *
 + * A finger keeps the part it landed on until it lifts, so a stick or camera
 + * drag never presses a button it crosses.
