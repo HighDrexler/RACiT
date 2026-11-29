@@ -185,6 +185,8 @@ If the GPU lacks a usable Vulkan driver, Mesa Lavapipe provides a CPU Vulkan dev
 | --- | --- |
 | `game/` | The port: startup, hooks into the game's code, Discord, button prompts |
 | `patches/ps3recomp-0001-racacit-runtime-fixes.patch` | All changes to the [ps3recomp](https://github.com/sp00nznet/ps3recomp) runtime: renderer, audio, SPU, input |
+| `patches/ps3recomp-android.patch` | The Android runtime, on top of the desktop patch (`android-build patch` writes it) |
+| `android/` | The Android app: Java launcher, Gradle project, and the native build that makes `libmain.so` |
 | `launcher/` | The launcher, with built-in mods in `launcher/mods/` |
 | `scripts/` | The lifting pipeline and its fixes to the generated code |
 | `windows/` | The Windows build and the zig toolchain files |
