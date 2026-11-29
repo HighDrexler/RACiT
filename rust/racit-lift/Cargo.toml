@@ -32,6 +32,10 @@ path = "src/bin/check-repo.rs"
 name = "lift-stamp"
 path = "src/bin/lift-stamp.rs"
 
+[[bin]]
+name = "android-build"
+path = "src/bin/android-build.rs"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

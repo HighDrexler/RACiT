@@ -63,10 +63,23 @@ extern "C" void ppu_threads_dump_stacks(ppu_context* main_ctx);
 /* SDLActivity loads libmain.so and calls SDL_main: SDL.h renames main(). */
 #include <SDL.h>
 #include <android/log.h>
+#include <fcntl.h>
+#ifdef __ANDROID__
+#endif
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/prctl.h>
 #include <pthread.h>
+#include <linux/futex.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+extern "C" void racacit_fibers_dump(void);   /* spu_drain.c: the stall report's fiber and lane states */
+#endif
+#include <sys/syscall.h>
+#include <dirent.h>
+#include <errno.h>
+extern "C" int rsx_ww_on(void);
 #endif
 
 #ifdef _WIN32
@@ -77,8 +90,6 @@ extern "C" void ppu_threads_dump_stacks(ppu_context* main_ctx);
  * around is a Windows problem. */
 #include <timeapi.h>
 #include <io.h>      /* _dup2 / _fileno */
-#include <fcntl.h>   /* _O_TEXT */
-static void racacit_log_flush(void);
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -117,6 +128,7 @@ extern int32_t g_sys_process_exit_code;
 /* Host-provided symbols the runtime and the HLE libraries link against. */
 uint8_t* vm_base = nullptr;
 extern "C" void racacit_ring_dump(void);   /* spu_channels.c: RACACIT_LINE_RING */
+extern "C" void racacit_collrec_stats(void);   /* stubs.cpp: collision record write-backs dropped */
 extern "C" uint32_t ppu_hle_inject_base;   /* libs/video/cellGcmSys.c */
 extern "C" uint32_t sys_mapper_base;       /* runtime/syscalls/sys_memory.c */
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
@@ -232,7 +244,6 @@ static int rsx_null_backend_init(uint32_t, uint32_t, const char*)
                 "Details are in log.txt next to RaCACiT.exe.",
                 "Ratchet & Clank: A Crack in Time", MB_OK | MB_ICONERROR);
     fflush(stdout); fflush(stderr);
-    racacit_log_flush();
     TerminateProcess(GetCurrentProcess(), 3);
     return -1;
 }
@@ -248,6 +259,7 @@ extern "C" void rsx_vulkan_backend_present(void);
 extern "C" int  rsx_host_ui_modal(void);
 extern "C" unsigned long long g_rt_drain_total_us, g_rt_present_total_us;
 extern "C" int  rsx_vulkan_backend_pump_messages(void);
+extern "C" int  rsx_vulkan_prepare_shaders(void);
 #  endif
 static void (*g_rsx_present)(void) = rsx_null_backend_present;
 static int  (*g_rsx_pump)(void)    = rsx_null_backend_pump_messages;
@@ -267,10 +279,19 @@ static int rsx_backend_init_linux(uint32_t w, uint32_t h, const char* title)
         const char* window = getenv("PS3RECOMP_VK_WINDOW");
         if (window && *window && *window != '0') return -1;
 #    endif
+#    if defined(__ANDROID__)
+        fprintf(stderr, "[rsx] Vulkan initialization failed; Android requires a working Vulkan renderer\n");
+        return -1;
+#    else
         fprintf(stderr, "[rsx] Vulkan init failed -- falling back to the null backend\n");
+#    endif
     }
 #  endif
+#  if defined(__ANDROID__)
+    return -1;
+#  else
     return rsx_null_backend_init(w, h, title);
+#  endif
 }
 #  define rsx_backend_init    rsx_backend_init_linux
 #  define rsx_backend_present g_rsx_present
@@ -624,6 +645,10 @@ static void racacit_memlog(unsigned long long now_us)
 #endif
 
 extern "C" int cellGcm_fifo_pending(void);
+#ifdef __ANDROID__
+static void android_drain_startup_log();
+#endif
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
@@ -648,6 +673,12 @@ static DWORD WINAPI frame_clock(LPVOID)
       if (getenv("PS3_SAMPLE_RSX")) g_samp_only_tid = GetCurrentThreadId(); }
 #endif
 
+#ifdef __ANDROID__
+    /* Named here, before the window opens: SDL attaches this thread to Java under its name
+     * then, and a new thread starts with its creator's ("SDLThread"), which stuck when the
+     * attach came before the log pump's rename (Thor, v113-android.2: top said SDLThread). */
+    prctl(PR_SET_NAME, "rsx frame clock", 0, 0, 0);
+#endif
     { char _hb[160]; snprintf(_hb, sizeof _hb, "[hosttid] %lu rsx frame clock / FIFO walker%c", (unsigned long)GetCurrentThreadId(), 10); fputs(_hb, stderr); }
     LOAD_STAT("renderer init starts");
 #ifdef _WIN32
@@ -666,6 +697,16 @@ static DWORD WINAPI frame_clock(LPVOID)
     LOAD_STAT("renderer init done");
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
+#ifdef __ANDROID__
+    if (!rsx_ok) {
+        android_drain_startup_log();
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "RACiT graphics unavailable",
+            "The Vulkan renderer could not start on this device.\n\n"
+            "Open Diagnostics > Last game log in the launcher to see the Vulkan error. "
+            "If the lines are missing, turn on Logging and try again, then share log.txt.", nullptr);
+        exit(EXIT_FAILURE);
+    }
+#endif
 
     unsigned  last_flip = 0;
     /* The vblank beat, on the microsecond clock: GetTickCount64 only moves
@@ -715,6 +756,21 @@ static DWORD WINAPI frame_clock(LPVOID)
             LARGE_INTEGER f_, a_, n_; QueryPerformanceFrequency(&f_); QueryPerformanceCounter(&a_);
             const LONGLONG lim_ = f_.QuadPart * s_spin_us / 1000000;
             int got_ = 0;
+#if defined(__ANDROID__)
+            /* v113-android.48: the window is polled every 10 us asleep, not with sched_yield. ~10,000
+             * yields a second here (3.0% of this thread's samples in the owner's .47 profile, the
+             * Fongoid fight); on the full mid cores one that finds a lane runnable gives it the core
+             * to the next 4 ms tick, and the guest waits on this thread's RSX labels every frame. A
+             * short sleep frees the core just the same and wakes ahead of the lane. The render thread
+             * has no timer slack (android_setup). RACACIT_WALKER_YIELD=1: as before. */
+            static int s_walk_yield = -1;
+            if (s_walk_yield < 0) { const char* e = getenv("RACACIT_WALKER_YIELD"); s_walk_yield = e && *e == '1'; }
+            if (!s_walk_yield) {
+                do { const struct timespec d_ = { 0, 10000L }; nanosleep(&d_, NULL);
+                     if (cellGcm_fifo_pending()) { got_ = 1; break; }
+                     QueryPerformanceCounter(&n_); } while (n_.QuadPart - a_.QuadPart < lim_);
+            } else
+#endif
             do { SwitchToThread(); if (cellGcm_fifo_pending()) { got_ = 1; break; }
                  QueryPerformanceCounter(&n_); } while (n_.QuadPart - a_.QuadPart < lim_);
             if (!got_) {
@@ -743,6 +799,9 @@ static DWORD WINAPI frame_clock(LPVOID)
                   s_dumps++; s_since = 0;   /* once per stall: re-armed by the next flip */
                   fprintf(stderr, "[stall] no guest flip for 5 s at flip %u: guest thread stacks follow\n", f);
                   ppu_threads_dump_stacks(g_racacit_main_ctx);
+#if defined(__ANDROID__) && defined(__aarch64__)
+                  racacit_fibers_dump();
+#endif
                   /* RACACIT_STALL_PEEK=<hex>[,<hex>...]: those guest 128-byte
                    * lines too -- the record and queue a stuck wait is on. */
                   { const char* pk = getenv("RACACIT_STALL_PEEK");
@@ -757,6 +816,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                         pk = (*end == ',') ? end + 1 : end;
                     } }
                   racacit_stall_jobs_dump();
+                  racacit_collrec_stats();
                   racacit_ring_dump();   /* RACACIT_LINE_RING: the line's recent history */
                   fflush(stderr);
               }
@@ -854,7 +914,6 @@ static DWORD WINAPI frame_clock(LPVOID)
                 fprintf(stderr, "[rsx] window closed -- exiting\n");
                 fflush(stdout); fflush(stderr);
 #ifdef _WIN32
-                racacit_log_flush();
                 TerminateProcess(GetCurrentProcess(), 0);
 #else
                 _exit(0);
@@ -1070,6 +1129,8 @@ extern "C" void racacit_register_extra_overlays(void); /* game/spu/spu_extra.c *
  * -----------------------------------------------------------------------*/
 static char s_android_eboot[1024];
 static FILE* s_android_log;   /* log.txt while the launcher's Logging is on, else null (logcat) */
+static pthread_t s_android_log_thread;
+static bool s_android_log_started;
 
 /* A line from the log pump itself: written past the pipe it drains, which a
  * write to stderr could fill and block on. */
@@ -1086,6 +1147,28 @@ static void android_log_direct(const char* line)
  * "[SYS] sys_ppu_thread_create tid=<n> name="<guest name>"" ...
  * "[THREAD <n>] host thread started, ... hosttid=<tid>". */
 extern "C" void racacit_perf_thread(unsigned long tid, const char* name);   /* android_companion.cpp */
+static cpu_set_t s_cpus_others, s_cpus_fast, s_cpus_little;
+static int s_cpus_others_on, s_top_cpu, s_swap_ok;
+/* v113-android.49 (RACACIT_COLL_LITTLE=1): two small cores kept for the collision lanes (s_coll_cpu, the
+ * two highest-numbered), and the small cores left for everything else placed there (s_cpus_spare: the
+ * file streaming threads, helpers, the audio threads, the main thread's core-swap waits). Without it
+ * s_cpus_spare is all the small cores. */
+static cpu_set_t s_cpus_spare;
+static int s_coll_little_on, s_coll_cpu[2] = { -1, -1 };
+/* v121-android.63b (RACACIT_SPU_SPILL=1, off by default): the SPU lanes' home set -- the mid cores,
+ * or with the switch the mid cores and the small ones (s_cpus_spare). In the owner's 2026-11-17 Agorian
+ * Arena fights the five lanes waited 1.2-2.1 s a second for one of the four mid cores (one ran ~50 ms
+ * a second and waited ~500) while the three small cores held only the file threads; CollNarrow, the
+ * frame's critical job, went from ~11 ms to 21-35 ms a frame and the game to 22-43 fps. A lane running
+ * a collision job is held to the mid cores for it (racacit_coll_place): .49 measured that job on a
+ * small core as a loss (30.4 -> 17.9 fps). The other jobs may run on a small core at ~0.4x instead of
+ * waiting for a mid one. s_cpus_lane = s_cpus_others when off. */
+static cpu_set_t s_cpus_lane;
+static int s_spill_on;
+/* The threads "[sched]" reports (racacit_sched_thread): the main thread, the SPU lanes, the render
+ * threads and the first SPURS kernel (sound). Filled as they are named, before it reads them. */
+static struct { volatile long tid; char name[16]; } s_sched_th[16];
+static volatile int s_sched_n;
 extern "C" void racacit_profiler_start(const char* files_dir);             /* android_profiler.cpp */
 static void android_name_thread(const char* line)
 {
@@ -1116,6 +1199,44 @@ static void android_name_thread(const char* line)
     char path[64]; snprintf(path, sizeof path, "/proc/self/task/%lu/comm", tid);
     if (FILE* f = fopen(path, "w")) { fputs(name, f); fclose(f); }
     racacit_perf_thread(tid, name);
+    {   /* for "[sched]": the main thread, the lanes, the render threads, the sound kernel */
+        static int s_kern_seen;
+        const int want = !strncmp(name, "PPU main", 8) || !strncmp(name, "spu w", 5) || !strncmp(name, "rsx", 3) ||
+                         (!strcmp(name, "spurs kernel") && !s_kern_seen++);
+        const int k = s_sched_n;
+        if (want && k < 16) {
+            snprintf(s_sched_th[k].name, sizeof s_sched_th[k].name, "%s", name);
+            __atomic_store_n(&s_sched_th[k].tid, (long)tid, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_sched_n, k + 1, __ATOMIC_RELEASE);
+        }
+    }
+    /* The first SPURS kernel is the sound synthesizer's. On the shared cores it saturates at loud
+     * moments and the sound stretches, with no dropouts; on the top core it keeps up, but where
+     * the main thread is the limit that costs far more (the moon: 37 fps shared, 33 and 27 with
+     * modes 1 and 3; Great Clock D gains 1-2). */
+    static int s_kernels;
+    const int sound = !strcmp(name, "spurs kernel") && s_kernels++ == 0;
+    /* RACACIT_SOUND_CPU: 0 the shared cores, 1 those and the top core, 2 the shared cores at a
+     * raised priority, 3 the top core alone. */
+    static const int s_sound_cpu = [] { const char* e = getenv("RACACIT_SOUND_CPU"); return e ? atoi(e) : 0; }();
+    /* The game's file-streaming threads (FIOS: "fios mediathread" x7, "fios scheduler" x3) go to
+     * the small cores, which no other game thread uses. They sleep in timed lwcond waits and wake
+     * at every timeout: in the .35 [sched] they ran 33 ms a second between them and sat runnable
+     * 1.1-1.6 s a second on the four shared cores (oversubscribed about 2x in play), every wake a
+     * chance to preempt the render thread or an SPU lane (nice -5, above both). On the idle small
+     * cores they run as soon as they wake. RACACIT_FIOS_LITTLE=0: the shared cores, as before.
+     * v113-android.37. */
+    static const int s_fios_little = [] { const char* e = getenv("RACACIT_FIOS_LITTLE"); return !(e && *e == '0'); }();
+    if (s_fios_little && s_cpus_others_on && CPU_COUNT(&s_cpus_spare) > 0 && !strncmp(name, "fios", 4)) {
+        sched_setaffinity((pid_t)tid, sizeof s_cpus_spare, &s_cpus_spare);
+    } else if (s_cpus_others_on && sound && s_sound_cpu == 3 && s_top_cpu >= 0) {
+        cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
+        sched_setaffinity((pid_t)tid, sizeof top, &top);
+    } else if (s_cpus_others_on && (!sound || s_sound_cpu == 0 || s_sound_cpu == 2) && strncmp(name, "PPU main", 8)) {
+        const cpu_set_t* set = !strncmp(name, "spu w", 5) ? &s_cpus_lane : &s_cpus_others;
+        sched_setaffinity((pid_t)tid, sizeof *set, set);
+    }
+    if (sound && s_sound_cpu == 2) setpriority(PRIO_PROCESS, (id_t)tid, -10);
     /* The timer slack each busy thread really has (android_setup sets 1 ns
      * before they start), so a log shows that it took. */
     static int s_slack_lines;
@@ -1131,7 +1252,7 @@ static void android_name_thread(const char* line)
     }
 }
 
-static void android_log_pump_start(int fd, FILE* file)
+static bool android_log_pump_start(int fd, FILE* file)
 {
     /* stdout/stderr -> logcat (tag "racacit"), or into log.txt when one was
      * asked for. Line-buffered through a pipe drained by one thread, a block
@@ -1139,24 +1260,306 @@ static void android_log_pump_start(int fd, FILE* file)
      * blocks once the pipe is full). Both ways the lines that announce host
      * threads name them: with log.txt written directly, as before 0.14, no
      * thread was named and the performance hint session never started. */
-    static int s_fd; s_fd = fd;
     s_android_log = file;
-    pthread_t t;
-    pthread_create(&t, NULL, [](void*) -> void* {
+    const int err = pthread_create(&s_android_log_thread, NULL, [](void* arg) -> void* {
+        const int read_fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
         char line[1024]; size_t n = 0; char chunk[4096]; ssize_t got;
-        while ((got = read(s_fd, chunk, sizeof chunk)) > 0) {
+        for (;;) {
+            got = read(read_fd, chunk, sizeof chunk);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
             for (ssize_t i = 0; i < got; i++) {
                 const char c = chunk[i];
                 if (c != '\n' && n < sizeof line - 1) { line[n++] = c; continue; }
                 line[n] = 0;
-                if (line[0] == '[') android_name_thread(line);
+                /* Another thread's print can run into the line: a thread missed here is left
+                 * unnamed, and free to take the core kept for the main thread. */
+                if (const char* ann = strstr(line, "[hosttid] ")) android_name_thread(ann);
+                else if (const char* th = strstr(line, "[THREAD ")) android_name_thread(th);
+                else if (line[0] == '[') android_name_thread(line);
                 if (s_android_log || !strstr(line, "sys_memory] allocate")) android_log_direct(line);
                 n = 0;
                 if (c != '\n') line[n++] = c;
             }
         }
-        return NULL; }, NULL);
-    pthread_detach(t);
+        if (n) {
+            line[n] = 0;
+            android_log_direct(line);
+        }
+        close(read_fd);
+        return NULL;
+    }, reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+    s_android_log_started = err == 0;
+    if (!s_android_log_started) s_android_log = nullptr;
+    return s_android_log_started;
+}
+
+static void android_drain_startup_log()
+{
+    fflush(stdout);
+    fflush(stderr);
+    if (!s_android_log_started) return;
+
+    /* Stop both writers before joining. Other game threads can still write
+     * during startup, so keep their descriptors valid until the process exits. */
+    const int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (sink < 0) return;
+    const bool stdout_closed = dup2(sink, STDOUT_FILENO) >= 0;
+    const bool stderr_closed = dup2(sink, STDERR_FILENO) >= 0;
+    close(sink);
+    if (!stdout_closed || !stderr_closed) return;
+    pthread_join(s_android_log_thread, nullptr);
+    s_android_log_started = false;
+    if (s_android_log) fflush(s_android_log);
+}
+
+#ifdef RACIT_PGO_GEN
+/* Profile-guided build, first stage: the counters to a file every 20 s, since Android
+ * kills the process rather than letting it exit. */
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char*);
+extern "C" void __llvm_profile_reset_counters(void);
+static void* android_pgo_thread(void*)
+{
+    for (;;) {
+        sleep(20);
+        const int r = __llvm_profile_write_file();
+        __llvm_profile_reset_counters();
+        char msg[64]; snprintf(msg, sizeof msg, "[pgo] counters written: %d", r);
+        android_log_direct(msg);
+    }
+    return NULL;
+}
+static void android_pgo_start(const char* base)
+{
+    static char path[600];
+    snprintf(path, sizeof path, "%s/pgo_%%m.profraw", base);
+    __llvm_profile_set_filename(path);
+    pthread_t t;
+    pthread_create(&t, NULL, android_pgo_thread, NULL);
+}
+#endif
+
+/* The game on the device's fast cores. Left to itself the scheduler gave its threads the small
+ * ones for about a tenth of their time: a third of the speed, and the main thread waits on the
+ * slowest job of the frame. Fast = at least half the top core's capacity. RACACIT_CPUS=0: all
+ * cores; 2: the top core only for the main thread as well, when four others remain.
+ * With under four fast cores (2 big + 6 small is common in midrange phones) the game's three to
+ * four cores of work does not fit on them: only the main thread stays there, the rest may use
+ * every core. RACACIT_TEST_FAST=<n> counts only the n strongest as fast, to test that. */
+static void android_cpu_policy(void)
+{
+    const char* e = getenv("RACACIT_CPUS");
+    const int mode = e && *e ? atoi(e) : 2;
+    if (mode <= 0) return;
+    long cap[CPU_SETSIZE]; long top = 0; int top_cpu = -1, n = 0;
+    for (int c = 0; c < CPU_SETSIZE && c < 32; c++) {
+        char path[96]; long v = 0;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+        FILE* f = fopen(path, "r");
+        if (!f) break;
+        if (fscanf(f, "%ld", &v) != 1) v = 0;
+        fclose(f);
+        cap[c] = v; n = c + 1;
+        if (v >= top) { top = v; top_cpu = c; }
+    }
+    if (!top) return;
+    if (const char* tf = getenv("RACACIT_TEST_FAST")) {
+        long keep = atol(tf), seen = 0;
+        for (int c = n - 1; c >= 0; c--) { if (seen >= keep) cap[c] = 0; else if (cap[c]) seen++; }
+    }
+    cpu_set_t fast; CPU_ZERO(&fast); CPU_ZERO(&s_cpus_others); CPU_ZERO(&s_cpus_little);
+    int nfast = 0, nothers = 0, nlittle = 0;
+    for (int c = 0; c < n; c++) {
+        if (cap[c] * 2 < top) { if (cap[c]) { CPU_SET(c, &s_cpus_little); nlittle++; } continue; }
+        CPU_SET(c, &fast); nfast++;
+        if (c != top_cpu) { CPU_SET(c, &s_cpus_others); nothers++; }
+    }
+    if (nfast >= 1 && nfast < n) sched_setaffinity(0, sizeof fast, &fast);
+    s_cpus_fast = fast;
+    s_cpus_others_on = mode == 2 && nothers >= 4;
+    s_top_cpu = top_cpu;
+    { extern int g_racacit_main_core_own; g_racacit_main_core_own = s_cpus_others_on; }
+    /* The core swap (below) needs the top core kept for the main thread, and small cores that
+     * no game thread uses for the main thread to wait on meanwhile. */
+    s_swap_ok = s_cpus_others_on && nlittle > 0 && top_cpu >= 0;
+    const int spread = nfast < 4 && nfast < n;
+    if (spread) {
+        CPU_ZERO(&s_cpus_others);
+        for (int c = 0; c < n; c++) CPU_SET(c, &s_cpus_others);
+        s_cpus_others_on = 1;
+    }
+    char msg[96];
+    snprintf(msg, sizeof msg, "[android] cpus: %d fast of %d, mode %d, %s", nfast, n, mode,
+             spread ? "main thread on the fast ones, the rest anywhere"
+                    : s_cpus_others_on ? "top core kept for the main thread" : "top core shared");
+    android_log_direct(msg);
+    /* RACACIT_COLL_LITTLE=1 (v113-android.49, a test): the lanes running the two collision jobs move to
+     * two small cores of their own for the job (racacit_coll_place, from spu_drain.c). In a fight the
+     * four mid cores are full: the .48 A/B had the collision lanes running ~300 ms a second and waiting
+     * 273-412 more for a core, the main thread waiting on their records, while the three small cores
+     * idled. A small core is ~2.5x slower; nothing else runs there. Needs three small cores or more
+     * (one left for the rest) and the top core kept for the main thread. */
+    s_cpus_spare = s_cpus_little;
+    { const char* cl = getenv("RACACIT_COLL_LITTLE");
+      if (cl && *cl == '1' && s_cpus_others_on && !spread && nlittle >= 3) {
+          int k = 0;
+          for (int c = n - 1; c >= 0 && k < 2; c--) if (CPU_ISSET(c, &s_cpus_little)) { s_coll_cpu[k++] = c; CPU_CLR(c, &s_cpus_spare); }
+          s_coll_little_on = k == 2;
+          snprintf(msg, sizeof msg, "[android] collision lanes: small cores %d and %d (RACACIT_COLL_LITTLE)", s_coll_cpu[0], s_coll_cpu[1]);
+          android_log_direct(msg);
+      } }
+    s_cpus_lane = s_cpus_others;
+    { const char* sp = getenv("RACACIT_SPU_SPILL");
+      if (sp && *sp == '1' && s_cpus_others_on && !spread && !s_coll_little_on && CPU_COUNT(&s_cpus_spare) > 0) {
+          CPU_OR(&s_cpus_lane, &s_cpus_others, &s_cpus_spare);
+          s_spill_on = 1;
+          android_log_direct("[android] SPU lanes: mid and small cores; collision jobs on the mid cores (RACACIT_SPU_SPILL)");
+      } }
+}
+
+/* The collision lane's own small core while it runs CollNarrow (43593402) or CollBroad (4248d602), the
+ * mid cores again after (on = 0). Called by the lane itself. */
+extern "C" void racacit_coll_place(unsigned guid, int on)
+{
+    if (!s_coll_little_on) {
+        if (s_spill_on) { const cpu_set_t* set = on ? &s_cpus_others : &s_cpus_lane; sched_setaffinity(0, sizeof *set, set); }
+        return;
+    }
+    if (!on) { sched_setaffinity(0, sizeof s_cpus_others, &s_cpus_others); return; }
+    cpu_set_t one; CPU_ZERO(&one); CPU_SET(guid == 0x4248d602u ? s_coll_cpu[1] : s_coll_cpu[0], &one);
+    sched_setaffinity(0, sizeof one, &one);
+}
+extern "C" int racacit_coll_little(void) { return s_coll_little_on; }
+
+#include "racacit_diag.h"   /* the Android runtime overlay (patches/ps3recomp-android.patch) */
+
+/* For a helper thread whose timing does not matter (button_prompts.cpp's memory scans, the
+ * A/B clock): the small cores, which no game thread uses, at a low priority, and a name for the
+ * profiler. Unplaced, a helper inherits the fast cores from the thread that made it: the prompt
+ * scans (100-220 ms of one core, five times in the first minute of each level; owner's .7 log,
+ * Zolar) ran beside the SPU lanes, which the main thread waits on. */
+/* v113-android.48: a light thread that wakes often, at its own (raised) priority, to the small cores:
+ * the cellAudio mixer (~1,000 wakes a second at nice -16) and AAudio's callback thread. Made by game
+ * threads, they inherited the fast set -- the top core included, which is the main thread's -- and
+ * each wake took a core from the main thread or an SPU lane. 0 where there are no small cores kept
+ * apart (then nothing changes). */
+extern "C" int racacit_little_thread(void)
+{
+    if (!s_cpus_others_on || CPU_COUNT(&s_cpus_spare) == 0) return 0;
+    return sched_setaffinity(0, sizeof s_cpus_spare, &s_cpus_spare) == 0;
+}
+
+extern "C" void racacit_background_thread(const char* name)
+{
+    if (name) prctl(PR_SET_NAME, name, 0, 0, 0);
+    if (CPU_COUNT(&s_cpus_spare) > 0) sched_setaffinity(0, sizeof s_cpus_spare, &s_cpus_spare);
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+}
+
+/* A helper whose work the frame does not wait on directly but that should not lag either: the
+ * Vulkan backend's pipeline builds (rsx_vulkan_backend.c, bursts of 30-370 ms each on a first
+ * visit; 256 in the first minutes of the owner's .7 Zolar run). Made by the render thread, they
+ * inherited its mid cores and took them from the SPU lanes; now the small cores too, never the top
+ * one. background = 1: as racacit_background_thread. */
+extern "C" void racacit_place_helper(const char* name, int background)
+{
+    if (background) { racacit_background_thread(name); return; }
+    if (name) prctl(PR_SET_NAME, name, 0, 0, 0);
+    if (!s_cpus_others_on || CPU_COUNT(&s_cpus_spare) == 0) return;
+    cpu_set_t set; CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
+    sched_setaffinity(0, sizeof set, &set);
+}
+
+/* "[sched]" every 10 s (RACACIT_SCHED_STATS=0 off): for each key thread, ms a second on a core and
+ * ms a second runnable but waiting for one (/proc/self/task/<tid>/schedstat). The four mid cores
+ * carry the SPU lanes, the render threads and the sound kernel together; this says whether the
+ * ones the main thread waits on are kept waiting for a core. */
+/* The companion's Status page reads the core swap A/B (android_companion.cpp); the swap is not on
+ * main, so it stays all zero. */
+extern "C" { volatile long g_racacit_ab[6]; }
+static int s_sched_lines;   /* "[sched]" asked for */
+static void* racacit_sched_thread(void*)
+{
+    racacit_background_thread("sched stats");
+    unsigned long long run0[16] = {0}, wait0[16] = {0};
+    long tid0[16] = {0};
+    /* The threads the table above does not hold, by name, all threads of a name summed: the
+     * sound feeders (.16 raised them), the cellAudio clock, the archive inflaters. */
+    static const char* const k_more[] = { "cellAudio mix", "syn_tick_timer_", "snd_stream_thre", "fios mediathrea", "fios scheduler", "Bink Audio" };
+    enum { NMORE = sizeof k_more / sizeof k_more[0], NTID = 96 };
+    struct { long tid; int k; unsigned long long run, wait; } prev[NTID]; int nprev = 0;
+    struct timespec a; clock_gettime(CLOCK_MONOTONIC, &a);
+    for (;;) {
+        sleep(10);
+        struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b);
+        const double secs = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+        a = b;
+        char msg[1800]; int o = snprintf(msg, sizeof msg, "[sched] %.0f s, ms a second on a core / waiting for one (nice):", secs);
+        const int n = __atomic_load_n(&s_sched_n, __ATOMIC_ACQUIRE);
+        int shown = 0;
+        for (int i = 0; i < n && i < 16 && o < (int)sizeof msg - 64; i++) {
+            const long tid = __atomic_load_n(&s_sched_th[i].tid, __ATOMIC_ACQUIRE);
+            char path[64]; snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", tid);
+            unsigned long long run = 0, wait = 0;
+            FILE* f = fopen(path, "r");
+            if (!f) continue;
+            const int ok = fscanf(f, "%llu %llu", &run, &wait) == 2;
+            fclose(f);
+            if (!ok) continue;
+            errno = 0; const int nice = getpriority(PRIO_PROCESS, (id_t)tid);
+            if (tid0[i] == tid && secs > 0)
+                o += snprintf(msg + o, sizeof msg - o, " %s %.0f/%.0f (%d);", s_sched_th[i].name,
+                              (double)(run - run0[i]) / 1e6 / secs, (double)(wait - wait0[i]) / 1e6 / secs, errno ? 99 : nice), shown++;
+            tid0[i] = tid; run0[i] = run; wait0[i] = wait;
+        }
+        /* The named extras: scan the process's threads. */
+        double mrun[NMORE] = {0}, mwait[NMORE] = {0}; int mn[NMORE] = {0}, mnice[NMORE];
+        for (int k = 0; k < NMORE; k++) mnice[k] = 99;
+        if (DIR* d = opendir("/proc/self/task")) {
+            while (struct dirent* e = readdir(d)) {
+                const long tid = atol(e->d_name);
+                if (tid <= 0) continue;
+                char path[64], comm[32] = "";
+                snprintf(path, sizeof path, "/proc/self/task/%ld/comm", tid);
+                if (FILE* f = fopen(path, "r")) { if (!fgets(comm, sizeof comm, f)) comm[0] = 0; fclose(f); }
+                comm[strcspn(comm, "\n")] = 0;
+                int k = 0;
+                while (k < NMORE && strncmp(comm, k_more[k], strlen(k_more[k]))) k++;
+                if (k == NMORE) continue;
+                snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", tid);
+                unsigned long long run = 0, wait = 0;
+                FILE* f = fopen(path, "r");
+                if (!f) continue;
+                const int ok = fscanf(f, "%llu %llu", &run, &wait) == 2;
+                fclose(f);
+                if (!ok) continue;
+                int j = 0;
+                while (j < nprev && prev[j].tid != tid) j++;
+                if (j < nprev && secs > 0) {
+                    mrun[k] += (double)(run - prev[j].run) / 1e6 / secs;
+                    mwait[k] += (double)(wait - prev[j].wait) / 1e6 / secs;
+                }
+                if (j == nprev && nprev < NTID) { prev[j].tid = tid; nprev++; }
+                if (j < nprev) { prev[j].k = k; prev[j].run = run; prev[j].wait = wait; }
+                mn[k]++;
+                errno = 0; const int nice = getpriority(PRIO_PROCESS, (id_t)tid);
+                if (!errno) mnice[k] = nice;
+            }
+            closedir(d);
+        }
+        for (int k = 0; k < NMORE && o < (int)sizeof msg - 80; k++)
+            if (mn[k]) o += snprintf(msg + o, sizeof msg - o, " %s x%d %.0f/%.0f (%d);", k_more[k], mn[k], mrun[k], mwait[k], mnice[k]);
+        if (shown && s_sched_lines) android_log_direct(msg);
+    }
+    return NULL;
+}
+
+static void android_sched_setup(void)
+{
+    /* "[sched]" off unless asked for (RACACIT_SCHED_STATS=1 or RACACIT_PROFILE=1: racacit_diag.h). */
+    s_sched_lines = racacit_diag_switch("RACACIT_SCHED_STATS");
+    if (s_sched_lines) { pthread_t t; if (!pthread_create(&t, NULL, racacit_sched_thread, NULL)) pthread_detach(t); }
 }
 
 static void android_setup(int* argc, char*** argv)
@@ -1185,15 +1588,25 @@ static void android_setup(int* argc, char*** argv)
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, "1");
-    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS);
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "RACiT", "SDL initialization failed: %s", SDL_GetError());
+        exit(EXIT_FAILURE);
+    }
     const char* base = SDL_AndroidGetExternalStoragePath();
-    if (!base) base = "/sdcard/Android/data/com.racacit.recomp/files";
+    if (!base || !*base) base = SDL_AndroidGetInternalStoragePath();
+    if (!base || !*base) {
+        __android_log_print(ANDROID_LOG_ERROR, "RACiT", "App storage is unavailable");
+        exit(EXIT_FAILURE);
+    }
     char path[1100];
     /* Relative paths resolve in the files folder, as they do beside the exe on
      * Windows. An app starts in "/", the read-only system partition: cellGame's
      * free-space query (content_free_kb from "./gamedata/...") then reads 0 KB
      * free there, and a fresh install stops on "Insufficient hard disk space". */
-    if (chdir(base) != 0) fprintf(stderr, "[android] chdir(%s) failed\n", base);
+    if (chdir(base) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "RACiT", "Cannot enter app storage: %s", base);
+        exit(EXIT_FAILURE);
+    }
 
     /* Logging: a file only on request (the runtime is chatty, and a log on
      * flash costs frame time); otherwise logcat. */
@@ -1206,10 +1619,17 @@ static void android_setup(int* argc, char*** argv)
     {
         int p[2];
         if (pipe(p) == 0) {
-            dup2(p[1], 1); dup2(p[1], 2);
-            setvbuf(stdout, NULL, _IOLBF, 0); setvbuf(stderr, NULL, _IOLBF, 0);
-            android_log_pump_start(p[0], log_file);
-        } else if (log_file) {   /* no pipe: straight into the file, unnamed threads */
+            if (android_log_pump_start(p[0], log_file)) {
+                dup2(p[1], STDOUT_FILENO);
+                dup2(p[1], STDERR_FILENO);
+                setvbuf(stdout, NULL, _IOLBF, 0);
+                setvbuf(stderr, NULL, _IOLBF, 0);
+            } else {
+                close(p[0]);
+            }
+            close(p[1]);
+        }
+        if (!s_android_log_started && log_file) { /* no pump: write directly */
             fclose(log_file);
             freopen(path, "w", stdout);
             freopen(path, "a", stderr);
@@ -1240,6 +1660,10 @@ static void android_setup(int* argc, char*** argv)
     setenv("RSX_PIPELINE_CACHE", path, 0);
     snprintf(path, sizeof path, "%s/pipelinelist.bin", base);
     setenv("RSX_PIPELINE_LIST", path, 0);
+    /* What each pipeline's shader text came from, so the launcher's Prepare
+     * shaders can regenerate it after a translator change. */
+    snprintf(path, sizeof path, "%s/programlist.bin", base);
+    setenv("RSX_PROGRAM_LIST", path, 0);
 
     /* KEY=VALUE files, later ones winning: env.txt (old builds), the
      * launcher's settings/settings.txt (the player's settings, same names as
@@ -1260,6 +1684,12 @@ static void android_setup(int* argc, char*** argv)
         fclose(f);
     }
 
+    android_cpu_policy();
+    android_sched_setup();
+#ifdef RACIT_PGO_GEN
+    android_pgo_start(base);
+#endif
+
     /* The built-in sampling profiler, when the launcher turned it on
      * (RACACIT_PROFILE=1; android_profiler.cpp). */
     racacit_profiler_start(base);
@@ -1268,9 +1698,21 @@ static void android_setup(int* argc, char*** argv)
      * into <files>/PS3_GAME. */
     const char* game = getenv("GAME");
     const char* root = game && *game ? game : base;
-    snprintf(s_android_eboot, sizeof s_android_eboot, "%s/PS3_GAME/USRDIR/EBOOT.elf", root);
-    if (access(s_android_eboot, R_OK) != 0)
-        snprintf(s_android_eboot, sizeof s_android_eboot, "%s/PS3_GAME/USRDIR/EBOOT.ELF", root);
+    const char* program = getenv("RACACIT_EBOOT");
+    int program_len;
+    if (program && *program) {
+        program_len = snprintf(s_android_eboot, sizeof s_android_eboot, "%s", program);
+        /* The independently imported program need not live in the disc dump. */
+        setenv("PS3_VFS_ROOT", root, 1);
+    } else {
+        program_len = snprintf(s_android_eboot, sizeof s_android_eboot, "%s/PS3_GAME/USRDIR/EBOOT.elf", root);
+        if (access(s_android_eboot, R_OK) != 0)
+            program_len = snprintf(s_android_eboot, sizeof s_android_eboot, "%s/PS3_GAME/USRDIR/EBOOT.ELF", root);
+    }
+    if (program_len < 0 || (size_t)program_len >= sizeof s_android_eboot) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "RACiT game path", "The selected game program path is too long.", nullptr);
+        exit(EXIT_FAILURE);
+    }
     static char* s_argv[3] = { (char*)"racacit", s_android_eboot, NULL };
     *argc = 2; *argv = s_argv;
     printf("[android] files dir: %s\n[android] EBOOT: %s\n", base, s_android_eboot);
@@ -1316,39 +1758,6 @@ static int win_file_exists(const char* p)
  * addresses found on the stack -- to log.txt, then lets the fault continue
  * as before. Offsets resolve against RaCACiT.map from the build. Static
  * buffers and a raw WriteFile: it must work on an overflowed stack too. */
-/* log.txt is written by its own thread: every print goes down a pipe. Printing was a
- * disk write on the printing thread, and one that blocked for 2.9 s (the owner's 0.9.4
- * boss fight, frame 68400, the render thread's once-a-minute memory line; C: was 98% full)
- * held up the frame long enough for the game's GPU watchdog to fire. RACACIT_LOG_SYNC=1:
- * as before. Whatever must reach the file before the process ends calls racacit_log_flush. */
-static HANDLE s_log_file, s_log_pipe_r, s_log_pipe_w;
-static DWORD s_log_tid;
-static DWORD WINAPI log_writer_thread(LPVOID)
-{
-    s_log_tid = GetCurrentThreadId();
-    static char buf[1 << 16];
-    DWORD n, w;
-    while (ReadFile(s_log_pipe_r, buf, sizeof buf, &n, NULL) && n) WriteFile(s_log_file, buf, n, &w, NULL);
-    return 0;
-}
-static void racacit_log_async(void)
-{
-    if (getenv("RACACIT_LOG_SYNC")) return;
-    const HANDLE me = GetCurrentProcess();
-    if (!DuplicateHandle(me, (HANDLE)_get_osfhandle(_fileno(stdout)), me, &s_log_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
-    if (!CreatePipe(&s_log_pipe_r, &s_log_pipe_w, NULL, 8u << 20)) { CloseHandle(s_log_file); return; }
-    const int fd = _open_osfhandle((intptr_t)s_log_pipe_w, _O_TEXT);
-    HANDLE th = fd >= 0 ? CreateThread(NULL, 0, log_writer_thread, NULL, 0, NULL) : NULL;
-    if (!th) return;   /* prints stay on the file */
-    CloseHandle(th);
-    _dup2(fd, _fileno(stdout));
-    _dup2(fd, 2);
-}
-static void racacit_log_flush(void)
-{
-    /* Until the writer has read it all. Not on the writer: it would wait for itself. */
-    if (s_log_pipe_w && GetCurrentThreadId() != s_log_tid) FlushFileBuffers(s_log_pipe_w);
-}
 static char s_crash_buf[4096];
 static volatile LONG s_crash_n = 0;
 static void crash_write(const char* s)
@@ -1421,14 +1830,13 @@ static LONG WINAPI crash_veh(EXCEPTION_POINTERS* ep)
         code == EXCEPTION_STACK_OVERFLOW || code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
         code == EXCEPTION_PRIV_INSTRUCTION || code == EXCEPTION_IN_PAGE_ERROR ||
         code == 0xC0000409 /* fast-fail / stack buffer overrun */) {
-        if (InterlockedIncrement(&s_crash_n) <= 6) { crash_describe("first-chance", ep); racacit_log_flush(); }
+        if (InterlockedIncrement(&s_crash_n) <= 6) crash_describe("first-chance", ep);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* ep)
 {
     crash_describe("UNHANDLED (process ending)", ep);
-    racacit_log_flush();
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1517,8 +1925,6 @@ static void windows_setup(int* argc, char*** argv)
             _dup2(_fileno(stdout), _fileno(stderr) >= 0 ? _fileno(stderr) : 2);
             _dup2(_fileno(stdout), 2);
             setvbuf(stderr, NULL, _IONBF, 0);
-            racacit_log_async();
-            atexit(racacit_log_flush);
         }
     }
 
@@ -1781,15 +2187,6 @@ int main(int argc, char** argv)
      * inflates every shorter wait the title makes and throttles the whole
      * thing. POSIX timers are already fine-grained. */
     timeBeginPeriod(1);
-    /* Windows may slow a process it decides is in the background, park it on a
-     * hybrid CPU's efficiency cores, and (Windows 11) ignore its timer resolution
-     * when the window is covered: all of it stutter here, where every thread paces
-     * another. Opt out of both. Older Windows refuses the call, which is fine. */
-    { typedef BOOL (WINAPI* spi_t)(HANDLE, int, void*, DWORD);
-      struct { ULONG Version, ControlMask, StateMask; } pt = { 1u, 0x1u | 0x4u, 0u };
-      HMODULE k32 = GetModuleHandleA("kernel32.dll");
-      spi_t spi = k32 ? (spi_t)(void*)GetProcAddress(k32, "SetProcessInformation") : NULL;
-      if (spi) spi(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pt, (DWORD)sizeof pt); }
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: do not lose prints on a kill */
 #endif
 
@@ -1870,6 +2267,24 @@ int main(int argc, char** argv)
         _exit(r == 0 ? 0 : 1);
     }
 #endif
+#if defined(__ANDROID__) && defined(RACACIT_HAVE_VULKAN)
+    /* RACACIT_PREPARE=1 (the launcher's "Prepare shaders"): Vulkan only, no
+     * game -- every pipeline the list holds built into the cache on all cores
+     * (rsx_vulkan_prepare_shaders), the game activity drawing the progress. */
+    if (getenv("RACACIT_PREPARE") && getenv("RACACIT_PREPARE")[0] == '1') {
+        const char* t = getenv("PS3_TITLE");
+        if (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, t ? t : "RACiT") != 0) {
+            fprintf(stderr, "[prepare] Vulkan init failed%c", 10);
+            android_drain_startup_log();
+            _exit(2);
+        }
+        const int r = rsx_vulkan_prepare_shaders();
+        fprintf(stderr, "[prepare] finished (%d)%c", r, 10);
+        fflush(stdout); fflush(stderr);
+        SDL_Delay(2500);          /* the bar shows "done" before the activity closes */
+        _exit(0);
+    }
+#endif
     if (!racit_menu_archive_init()) return 1;
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {
@@ -1912,6 +2327,11 @@ int main(int argc, char** argv)
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */
+#ifdef __ANDROID__
+    /* Fix the write-watch mode before renderer/guest threads begin. Kernel
+     * write brackets must never straddle lazy initialization of protection. */
+    (void)rsx_ww_on();
+#endif
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
@@ -1944,6 +2364,17 @@ int main(int argc, char** argv)
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
 
+#ifdef __ANDROID__
+    /* This thread runs the guest's main thread: named for the log pump (android_name_thread),
+     * so the profiler, the companion's Status page and the performance hint session know it.
+     * Unannounced, it had no name until SDL first attached it to Java, and then "Thread-N". */
+    prctl(PR_SET_NAME, "PPU main thread", 0, 0, 0);
+    /* Not pinned to the top core (v113-android.14 did, racacit_pin_main): threads inherit their
+     * creator's affinity, and those the main thread makes that are not placed by name -- the
+     * cellAudio mixer among them -- were then held to the top core with the main thread, and the
+     * game's sound ran at 62% speed. */
+    fprintf(stderr, "[hosttid] %lu PPU main thread\n", (unsigned long)GetCurrentThreadId());
+#endif
     int rc = ppu_run(entry, STACK_TOP);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 

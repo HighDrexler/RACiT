@@ -1,0 +1,8 @@
+.gradle/
+build/
+app/build/
+.cx/
+local.properties
+# Native libraries: built by android-build (rust/racit-lift) from the repo's native build, never committed.
+app/src/main/jniLibs/
+*.keystore

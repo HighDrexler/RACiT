@@ -155,6 +155,24 @@ release that runs on older macOS. The launcher's binary
 (`RaCACiT Launcher.app/Contents/MacOS/RaCACiT Launcher`) with `--snapshot <dir>`, and
 optionally `--root <folder>`, draws every screen to PNGs with no window.
 
+## Android build
+
+An arm64 APK, built on macOS, Linux or Windows from the same lift as the desktop game: run `scripts/pipeline.sh` first (it writes `game/src/recomp`, `game/spu` and `game/prx`). You also need the Android SDK with build-tools, an NDK (the newest one installed is used), CMake, Ninja, Python 3 and JDK 17 or newer.
+
+```bash
+cargo build --release --manifest-path rust/racit-lift/Cargo.toml --bin android-build
+# The Android runtime (tools/ps3recomp-android: the desktop pin and patch with
+# patches/ps3recomp-android.patch on top), SDL2 with patches/sdl2-android.patch, glslang,
+# Vulkan-Headers and zlib, into tools/.
+rust/racit-lift/target/release/android-build setup
+# libmain.so, the APK, its signature and checks -> build-android/artifacts/
+rust/racit-lift/target/release/android-build build --jobs 4
+```
+
+The options are listed at the top of `rust/racit-lift/src/bin/android-build.rs`: `--lift DIR` takes the lift from another checkout, `--app-id ID` builds a copy that installs beside another instead of over it, `--keystore FILE` signs with your own key. The first build makes `android/racit-independent.keystore` (never committed). An APK installs over another only when both carry the same key.
+
+The Android runtime is kept as a patch over the desktop one, so a desktop build never sees it. To change it, edit `tools/ps3recomp-android`, then `android-build patch` writes `patches/ps3recomp-android.patch` again (everything there the desktop patch does not already change). When the desktop patch changes, `android-build setup` puts both in afresh, and an Android patch that no longer applies says so there.
+
 ## Linux windowed Vulkan startup
 
 For a Linux build configured with Vulkan, launch with `PS3RECOMP_VK_WINDOW=1` to request a window. A failed windowed launch exits with the renderer error in the terminal. Share the `[RSX vulkan]` lines and the output of `vulkaninfo --summary` from the same session. Driver enumeration can succeed even when the game cannot open a window in the current session.

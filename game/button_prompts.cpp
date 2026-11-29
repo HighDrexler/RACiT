@@ -58,6 +58,13 @@
  * runtime's shim gives the same names over /proc/self/maps and pthreads. */
 #include "win32_compat.h"
 #include "controller_icons.h"   /* the Xbox, Switch and PlayStation pictures (scripts/controller-icons) */
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#endif
 
 extern "C" uint8_t* vm_base;
 extern "C" volatile int g_racacit_pad_family;     /* cellPad.c: port 0 is 0 PlayStation (or none), 1 Xbox-style, 2 Nintendo Switch, 3 PlayStation remapped */
@@ -106,6 +113,85 @@ int s_nfont;
 
 uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
+#if defined(__ANDROID__)
+/* Off Windows, VirtualQuery is the runtime shim's (win32_compat.c os_region):
+ * it opens /proc/self/maps and reads it from the top on EVERY call. Android's
+ * write watch splits guest memory into thousands of mappings (3,000-5,300 in
+ * the .21 diagnostics), so the scan's VirtualQuery per region re-read that
+ * file thousands of times -- 0.4-1.0 s a scan (owner's .36 log: 395-972 ms,
+ * five scans in the first minute after every level load), all of this
+ * thread's time in the .35 profile -- and readable() for the HUD picture and
+ * the ring badges re-read it six times a second all through play. Every read
+ * of the file holds the kernel's mmap lock, which each write-watch fault's
+ * mprotect (on any game thread) must take, from a low-priority thread on a
+ * little core. So here a page is readable when the kernel can copy a byte out
+ * of it -- a write of it into a pipe, which fails with EFAULT (never a
+ * signal, never a demand commit) for a page that is not -- and the scan reads
+ * the maps once (scan_ranges). */
+uint64_t host_page(void)
+{
+    static uint64_t pg;
+    if (!pg) { const long v = sysconf(_SC_PAGESIZE); pg = v > 0 ? (uint64_t)v : 4096u; }
+    return pg;
+}
+bool page_readable(uint64_t ga)
+{
+    static int fd[2] = { -1, -1 };
+    if (fd[0] < 0 && pipe2(fd, O_NONBLOCK | O_CLOEXEC) != 0) { fd[0] = fd[1] = -1; return false; }
+    if (ga >= 0x100000000ull) return false;
+    for (int tries = 0; tries < 2; tries++) {
+        if (write(fd[1], vm_base + ga, 1) == 1) { char c; (void)!read(fd[0], &c, 1); return true; }
+        if (errno != EAGAIN) return false;                /* EFAULT: not readable */
+        char junk[4096]; while (read(fd[0], junk, sizeof junk) > 0) {}   /* a missed drain: empty it, retry */
+    }
+    return false;
+}
+/* Whether guest [ea, ea + n) is committed and readable: a probe a host page. */
+bool readable(uint32_t ea, uint32_t n)
+{
+    const uint64_t pg = host_page(), end = (uint64_t)ea + n;
+    if (end > 0x100000000ull) return false;
+    for (uint64_t a = ea; a < end; a = (a & ~(pg - 1u)) + pg)
+        if (!page_readable(a)) return false;
+    return true;
+}
+/* Where the readable memory that holds `ea` ends (0: none); stops looking
+ * 128 KB on, which is far enough for every caller. */
+uint32_t readable_end(uint32_t ea)
+{
+    const uint64_t pg = host_page();
+    if (!page_readable(ea)) return 0;
+    uint64_t a = ((uint64_t)ea & ~(pg - 1u)) + pg;
+    for (; a < 0x100000000ull && a - ea < 0x20000u; a += pg)
+        if (!page_readable(a)) return (uint32_t)a;
+    return a >= 0x100000000ull ? 0xFFFFFFFFu : (uint32_t)a;
+}
+/* The readable guest ranges in [lo, hi), neighbouring mappings merged (the
+ * write watch's read-only runs and the writable pages around them are one
+ * piece of memory): one pass over /proc/self/maps. */
+void scan_ranges(uint32_t lo, uint32_t hi, std::vector<std::pair<uint32_t, uint32_t>>& out)
+{
+    out.clear();
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    const uint64_t vb = (uint64_t)(uintptr_t)vm_base, glo = vb + lo, ghi = vb + hi;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char* p = line;
+        const uint64_t a = strtoull(p, &p, 16);
+        if (*p != '-') continue;                          /* the tail of a long line */
+        const uint64_t b = strtoull(p + 1, &p, 16);
+        if (*p != ' ' || b <= a) continue;
+        if (b <= glo) continue;
+        if (a >= ghi) break;                              /* the file is in address order */
+        if (p[1] != 'r') continue;
+        const uint32_t s = (uint32_t)((a < glo ? glo : a) - vb), e = (uint32_t)((b > ghi ? ghi : b) - vb);
+        if (!out.empty() && out.back().second == s) out.back().second = e;
+        else out.emplace_back(s, e);
+    }
+    fclose(f);
+}
+#else
 /* The runtime's committed-page cache (runtime/spu/spu_vm_pagemap.c): one bit per 64 KB guest
  * page, set once the page is seen committed. Guest memory is never decommitted or protected while
  * the game runs, so a set bit stays true.
@@ -173,6 +259,7 @@ uint32_t readable_end(uint32_t ea)
         if (a - ea >= 0x20000u) return (uint32_t)a;   /* far enough for every caller */
     }
 }
+#endif
 
 void dxt5_decode(const uint8_t* b, uint8_t px[16][4])
 {
@@ -649,12 +736,7 @@ void scan(void)
     const unsigned long long t0 = GetTickCount64(); s_lf_calls = 0;
     int n = 0, nb = 0;
     uint32_t hud = 0, badges[2] = {};
-    for (uint32_t a = 0x10000u; a < 0x40000000u; ) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(vm_base + a, &mbi, sizeof mbi)) break;
-        uint32_t end = (uint32_t)((uint8_t*)mbi.BaseAddress + mbi.RegionSize - vm_base);
-        if (end > 0x40000000u || end <= a) end = 0x40000000u;
-        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && end - a >= 96)
+    auto scan_range = [&](uint32_t a, uint32_t end) {
             for (uint32_t p = (a + 15u) & ~15u; p + 96 <= end; p += 16) {
                 const uint8_t* q = vm_base + p;
                 if (q[0x19] == 0xB7 && q[0x1B] == 0x34 && q[0x18] == 0 && q[0x1A] == 0 && q[6] == 0xA8 &&
@@ -669,8 +751,24 @@ void scan(void)
                     if (!dup) s_font[n++] = p;
                 }
             }
+    };
+#if defined(__ANDROID__)
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    scan_ranges(0x10000u, 0x40000000u, ranges);
+    for (const auto& r : ranges)
+        if (r.second - r.first >= 96 && page_readable(r.first))   /* not freed since the maps were read */
+            scan_range(r.first, r.second);
+#else
+    for (uint32_t a = 0x10000u; a < 0x40000000u; ) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(vm_base + a, &mbi, sizeof mbi)) break;
+        uint32_t end = (uint32_t)((uint8_t*)mbi.BaseAddress + mbi.RegionSize - vm_base);
+        if (end > 0x40000000u || end <= a) end = 0x40000000u;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && end - a >= 96)
+            scan_range(a, end);
         a = end;
     }
+#endif
     fprintf(stderr, "[prompts] memory scan: %llu ms, %d letter-font candidates%c", GetTickCount64() - t0, s_lf_calls, 10);
     prompt_diag(hud);
     if (n != s_nfont) fprintf(stderr, "[prompts] button glyphs found in %d font(s)%c", n, 10);
@@ -849,6 +947,11 @@ bool prompts_keyboard(bool reread)
     return forced >= 0 ? forced != 0 : racit_keyboard_prompts_active() != 0;
 }
 
+#if defined(__ANDROID__)
+}  // namespace
+extern "C" void racacit_background_thread(const char* name);
+namespace {
+#endif
 DWORD WINAPI prompts_thread(LPVOID)
 {
     /* Fonts load at boot and with a level's own assets: scan a few times
@@ -857,6 +960,9 @@ DWORD WINAPI prompts_thread(LPVOID)
      * ~62 s, for up to 9 s, in step with it.) The layout is followed every
      * 50 ms: the quick select ring's page prompts change as it opens (v70). */
     static const unsigned kScanAt[] = { 5, 10, 20, 40, 60 };
+#if defined(__ANDROID__)
+    racacit_background_thread("button prompts");   /* main.cpp: the small cores, low priority */
+#endif
     unsigned t = 0, next = 0, last_layout = ~0u, ms = 0, levels = g_racacit_level_changes;
     for (;; Sleep(50), ms += 50) {
         if (levels != g_racacit_level_changes) { levels = g_racacit_level_changes; t = 0; next = 0; }

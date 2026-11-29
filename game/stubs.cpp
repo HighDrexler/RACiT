@@ -1473,6 +1473,13 @@ static void racacit_collrec_write(uint32_t ea)
     if (i >= 0) s_crec[i].gen++;
 }
 
+/* main.cpp's stall report: the counts, since a thread's own log line waits for its next fetch. */
+extern "C" void racacit_collrec_stats(void)
+{
+    fprintf(stderr, "[collrec] %d records tracked, %ld done-marks dropped as stale, %ld fetches of a record already done, %ld restarts\n",
+            s_crec_n, s_crec_drops, s_crec_fetched_done, s_crec_resets);
+}
+
 __attribute__((constructor)) static void racacit_collrec_install(void)
 {
     g_coh_write_hook    = racacit_collrec_write;
@@ -1491,9 +1498,29 @@ __attribute__((constructor)) static void racacit_collrec_install(void)
  * and prints the top ones every 5 s as ms per second of play.
  * ------------------------------------------------------------------------- */
 #include <chrono>
+#include <time.h>
 #include <mutex>
 extern "C" void racacit_spu_kick(void);
-static int rac_wait_stats(void) { static int v = -1; if (v < 0) v = getenv("RACACIT_WAIT_STATS") ? 1 : 0; return v; }
+/* RACACIT_WAIT_STATS: "[frame-waits]" every 5 s, the main thread's SPU job waits by caller. Off
+ * unless asked for (RACACIT_WAIT_STATS=1, or RACACIT_PROFILE=1 on Android: racacit_diag.h): two
+ * clock reads and a locked table update at the end of every wait, on the main thread's critical
+ * path, thousands of times a second. */
+#if defined(__ANDROID__)
+#include "racacit_diag.h"   /* the Android runtime overlay (patches/ps3recomp-android.patch) */
+#endif
+static int rac_wait_stats(void)
+{
+    static int v = -1;
+    if (v < 0) {
+#if defined(__ANDROID__)
+        v = racacit_diag_switch("RACACIT_WAIT_STATS");
+#else
+        const char* e = getenv("RACACIT_WAIT_STATS");
+        v = e ? 1 : 0;
+#endif
+    }
+    return v;
+}
 static unsigned long long rac_us(void)
 {
     return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1537,6 +1564,10 @@ static std::mutex s_ws_lock;
 void func_005004BC(ppu_context* ctx);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 static volatile uint32_t s_lua_main;
+static unsigned s_lua_level;   /* g_racacit_level_changes when s_lua_main was last confirmed */
+#if defined(__ANDROID__)
+extern "C" int racacit_companion_take_equip(void);   /* android_companion.cpp: a tap on the second screen */
+#endif
 static const char* racacit_lua_file_path(void)
 {
     static const char* path = (const char*)1;
@@ -1546,30 +1577,45 @@ static const char* racacit_lua_file_path(void)
 static int racacit_cheats_on(void);
 static void racacit_lua_note_state(uint32_t L)
 {
+#if !defined(__ANDROID__)   /* on Android the companion's equip needs it too */
     /* only the test hook and the cheat menu need it: no guest reads per script call otherwise */
     if (!racacit_lua_file_path() && !racacit_cheats_on()) return;
+#endif
     if (!L || L >= 0x40000000u) return;
     const uint32_t G = vm_read32(L + 16u);
     if (!G || G >= 0x40000000u) return;
     const uint32_t M = vm_read32(G + 100u);
     if (!M || M >= 0x40000000u || vm_read32(M + 16u) != G) return;
     if (M != s_lua_main) { s_lua_main = M; fprintf(stderr, "[lua-file] level Lua main thread 0x%08X (global 0x%08X)%c", M, G, 10); }
+    s_lua_level = g_racacit_level_changes;
 }
 static void racacit_lua_file(ppu_context* ctx, uint32_t L)
 {
-    const char* path = racacit_lua_file_path();
-    if (!path || !L) return;
-    static unsigned long long next;
-    const unsigned long long now = ps3_qpc_us();
-    if (now < next) return;
-    next = now + 500000ull;
-    FILE* f = fopen(path, "rb");
-    if (!f) return;
+    if (!L) return;
     char code[1024];
-    const size_t n = fread(code, 1, sizeof code - 1, f);
-    fclose(f); remove(path);
-    code[n] = 0;
-    if (!n) return;
+    size_t n = 0;
+#if defined(__ANDROID__)
+    /* A weapon tapped on the second screen, by the call the level scripts use.
+     * Not on a Lua state from before a level change: it may be gone. */
+    if (s_lua_level == g_racacit_level_changes) {
+        const int weapon = racacit_companion_take_equip();
+        if (weapon >= 0) n = (size_t)snprintf(code, sizeof code, "hero_equip(get_hero(), %d)", weapon);
+    }
+#endif
+    if (!n) {
+        const char* path = racacit_lua_file_path();
+        if (!path) return;
+        static unsigned long long next;
+        const unsigned long long now = ps3_qpc_us();
+        if (now < next) return;
+        next = now + 500000ull;
+        FILE* f = fopen(path, "rb");
+        if (!f) return;
+        n = fread(code, 1, sizeof code - 1, f);
+        fclose(f); remove(path);
+        code[n] = 0;
+        if (!n) return;
+    }
     racacit_lua_run(ctx, L, code);
 }
 /* `code` run on Lua state L through func_005004BC, everything put back after.
@@ -1856,6 +1902,14 @@ static void racacit_cheats_tick(ppu_context* ctx)
     }
     if (now - snap_t > 1000000ull) { snap_t = now; racacit_ch_snapshot(ctx); }
 }
+
+#if defined(__ANDROID__)
+/* Set by main.cpp: the main thread has a core of its own (android_cpu_policy). */
+extern "C" { int g_racacit_main_core_own; }
+/* Time the main thread has spent waiting on SPU jobs, in timebase ticks, for the companion's
+ * Status page. Nothing adds to it yet: the lift has no wait-poll hook on main. */
+extern "C" { unsigned long long g_racacit_main_wait_ticks; }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Level fixes (RACACIT_LEVEL_FIXES, default on; =0 plays every level as the

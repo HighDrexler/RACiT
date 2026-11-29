@@ -1,0 +1,256 @@
+diff --git a/include/SDL_events.h b/include/SDL_events.h
+index b9596c0..dca278e 100644
+--- a/include/SDL_events.h
++++ b/include/SDL_events.h
+@@ -49,6 +49,10 @@ extern "C" {
+ #define SDL_RELEASED    0
+ #define SDL_PRESSED 1
+ 
++/* RACiT Android extension: SDL_USEREVENT with this code reports actual OS
++ * pointer capture. data1 is 0/1, windowID identifies the game view. */
++#define SDL_RACIT_ANDROID_MOUSE_CAPTURE 0x5241434D
++
+ /**
+  * The types of events that can be delivered.
+  */
+diff --git a/src/core/android/SDL_android.c b/src/core/android/SDL_android.c
+index 86f272e..c5b4982 100644
+--- a/src/core/android/SDL_android.c
++++ b/src/core/android/SDL_android.c
+@@ -46,6 +46,7 @@
+ #include <android/asset_manager_jni.h>
+ #include <sys/system_properties.h>
+ #include <pthread.h>
++#include <sys/prctl.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <dlfcn.h>
+@@ -118,6 +119,9 @@ JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeMouse)(
+     JNIEnv *env, jclass jcls,
+     jint button, jint action, jfloat x, jfloat y, jboolean relative);
+ 
++JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeMouseCaptureChanged)(
++    JNIEnv *env, jclass jcls, jboolean captured);
++
+ JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeAccel)(
+     JNIEnv *env, jclass jcls,
+     jfloat x, jfloat y, jfloat z);
+@@ -186,6 +190,7 @@ static JNINativeMethod SDLActivity_tab[] = {
+     { "onNativeKeyboardFocusLost", "()V", SDL_JAVA_INTERFACE(onNativeKeyboardFocusLost) },
+     { "onNativeTouch", "(IIIFFF)V", SDL_JAVA_INTERFACE(onNativeTouch) },
+     { "onNativeMouse", "(IIFFZ)V", SDL_JAVA_INTERFACE(onNativeMouse) },
++    { "onNativeMouseCaptureChanged", "(Z)V", SDL_JAVA_INTERFACE(onNativeMouseCaptureChanged) },
+     { "onNativeAccel", "(FFF)V", SDL_JAVA_INTERFACE(onNativeAccel) },
+     { "onNativeClipboardChanged", "()V", SDL_JAVA_INTERFACE(onNativeClipboardChanged) },
+     { "nativeLowMemory", "()V", SDL_JAVA_INTERFACE(nativeLowMemory) },
+@@ -405,6 +410,18 @@ static jobject javaAssetManagerRef = 0;
+  *       (except for some lost CPU cycles)
+  */
+ 
++/* RACiT: attach under the thread's own name. With no name, ART names the Java
++ * thread "Thread-N" and renames the native thread to match, so the game's
++ * threads (the PPU main thread, the RSX threads) showed in the companion's
++ * Status page, simpleperf and top as "Thread-3" and the like. */
++static JavaVMAttachArgs *racit_attach_args(JavaVMAttachArgs *args, char name[16])
++{
++    SDL_memset(name, 0, 16);
++    if (prctl(PR_GET_NAME, name, 0, 0, 0) != 0 || !name[0]) return NULL;
++    args->version = JNI_VERSION_1_4; args->name = name; args->group = NULL;
++    return args;
++}
++
+ /* Set local storage value */
+ static int Android_JNI_SetEnv(JNIEnv *env)
+ {
+@@ -432,7 +449,8 @@ JNIEnv *Android_JNI_GetEnv(void)
+ 
+         /* Attach the current thread to the JVM and get a JNIEnv.
+          * It will be detached by pthread_create destructor 'Android_JNI_ThreadDestroyed' */
+-        status = (*mJavaVM)->AttachCurrentThread(mJavaVM, &env, NULL);
++        JavaVMAttachArgs args; char name[16];
++        status = (*mJavaVM)->AttachCurrentThread(mJavaVM, &env, racit_attach_args(&args, name));
+         if (status < 0) {
+             __android_log_print(ANDROID_LOG_ERROR, "SDL", "Failed to attach current thread (err=%d)", status);
+             return NULL;
+@@ -461,7 +479,8 @@ int Android_JNI_SetupThread(void)
+ 
+     /* Attach the current thread to the JVM and get a JNIEnv.
+      * It will be detached by pthread_create destructor 'Android_JNI_ThreadDestroyed' */
+-    status = (*mJavaVM)->AttachCurrentThread(mJavaVM, &env, NULL);
++    { JavaVMAttachArgs args; char name[16];
++      status = (*mJavaVM)->AttachCurrentThread(mJavaVM, &env, racit_attach_args(&args, name)); }
+     if (status < 0) {
+         __android_log_print(ANDROID_LOG_ERROR, "SDL", "Failed to attach current thread (err=%d)", status);
+         return 0;
+@@ -1176,6 +1195,15 @@ JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeMouse)(
+     SDL_UnlockMutex(Android_ActivityMutex);
+ }
+ 
++/* RACiT: asynchronous Android pointer-capture acknowledgement. */
++JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeMouseCaptureChanged)(
++    JNIEnv *env, jclass jcls, jboolean captured)
++{
++    SDL_LockMutex(Android_ActivityMutex);
++    Android_OnMouseCaptureChanged(Android_Window, captured ? SDL_TRUE : SDL_FALSE);
++    SDL_UnlockMutex(Android_ActivityMutex);
++}
++
+ /* Accelerometer */
+ JNIEXPORT void JNICALL SDL_JAVA_INTERFACE(onNativeAccel)(
+     JNIEnv *env, jclass jcls,
+diff --git a/src/video/android/SDL_androidmouse.c b/src/video/android/SDL_androidmouse.c
+index 4f12dd1..b915f78 100644
+--- a/src/video/android/SDL_androidmouse.c
++++ b/src/video/android/SDL_androidmouse.c
+@@ -51,6 +51,9 @@ typedef struct
+ 
+ /* Last known Android mouse button state (includes all buttons) */
+ static int last_state;
++/* RACiT: requested SDL relative mode and Android's actual capture differ. */
++static SDL_bool capture_active;
++static float relative_remainder_x, relative_remainder_y;
+ 
+ /* Blank cursor */
+ static SDL_Cursor *empty_cursor;
+@@ -186,6 +189,8 @@ void Android_InitMouse(void)
+     SDL_SetDefaultCursor(Android_CreateDefaultCursor());
+ 
+     last_state = 0;
++    capture_active = SDL_FALSE;
++    relative_remainder_x = relative_remainder_y = 0.0f;
+ }
+ 
+ void Android_QuitMouse(void)
+@@ -202,19 +207,61 @@ static Uint8 TranslateButton(int state)
+         return SDL_BUTTON_RIGHT;
+     } else if (state & BUTTON_TERTIARY) {
+         return SDL_BUTTON_MIDDLE;
+-    } else if (state & BUTTON_FORWARD) {
+-        return SDL_BUTTON_X1;
+     } else if (state & BUTTON_BACK) {
++        return SDL_BUTTON_X1;
++    } else if (state & BUTTON_FORWARD) {
+         return SDL_BUTTON_X2;
+     } else {
+         return 0;
+     }
+ }
+ 
++static void Android_MouseButtons(SDL_Window *window, int state)
++{
++    int bit;
++    int changes = state ^ last_state;
++    for (bit = BUTTON_PRIMARY; bit <= BUTTON_FORWARD; bit <<= 1) {
++        if (changes & bit) SDL_SendMouseButton(window, 0,
++            state & bit ? SDL_PRESSED : SDL_RELEASED, TranslateButton(bit));
++    }
++    last_state = state;
++}
++
++void Android_OnMouseCaptureChanged(SDL_Window *window, SDL_bool captured)
++{
++    SDL_Event event;
++    capture_active = captured;
++    relative_remainder_x = relative_remainder_y = 0.0f;
++    if (!window) { last_state = 0; return; }
++    if (!captured) Android_MouseButtons(window, 0);
++    SDL_zero(event);
++    event.type = SDL_USEREVENT;
++    event.user.windowID = window->id;
++    event.user.code = SDL_RACIT_ANDROID_MOUSE_CAPTURE;
++    event.user.data1 = (void *)(size_t)captured;
++    SDL_PushEvent(&event);
++}
++
++static void Android_MouseMotion(SDL_Window *window, float x, float y, SDL_bool relative)
++{
++    int dx, dy;
++    if (relative) {
++        if (!capture_active) return;
++        /* Preserve subpixel touchpad motion instead of truncating each sample.
++         * Also reject non-finite/out-of-range driver values before float->int. */
++        if (!(x >= -32768.0f && x <= 32768.0f) || !(y >= -32768.0f && y <= 32768.0f)) return;
++        x += relative_remainder_x;
++        y += relative_remainder_y;
++        dx = (int)x; dy = (int)y;
++        relative_remainder_x = x - dx; relative_remainder_y = y - dy;
++        SDL_SendMouseMotion(window, 0, SDL_TRUE, dx, dy);
++    } else if (!capture_active) {
++        SDL_SendMouseMotion(window, 0, SDL_FALSE, (int)x, (int)y);
++    }
++}
++
+ void Android_OnMouse(SDL_Window *window, int state, int action, float x, float y, SDL_bool relative)
+ {
+-    int changes;
+-    Uint8 button;
+ 
+     if (!window) {
+         return;
+@@ -222,24 +269,17 @@ void Android_OnMouse(SDL_Window *window, int state, int action, float x, float y
+ 
+     switch (action) {
+     case ACTION_DOWN:
+-        changes = state & ~last_state;
+-        button = TranslateButton(changes);
+-        last_state = state;
+-        SDL_SendMouseMotion(window, 0, relative, (int)x, (int)y);
+-        SDL_SendMouseButton(window, 0, SDL_PRESSED, button);
+-        break;
+-
+     case ACTION_UP:
+-        changes = last_state & ~state;
+-        button = TranslateButton(changes);
+-        last_state = state;
+-        SDL_SendMouseMotion(window, 0, relative, (int)x, (int)y);
+-        SDL_SendMouseButton(window, 0, SDL_RELEASED, button);
++        Android_MouseMotion(window, x, y, relative);
++        Android_MouseButtons(window, state);
+         break;
+ 
+     case ACTION_MOVE:
++        Android_MouseButtons(window, state);
++        Android_MouseMotion(window, x, y, relative);
++        break;
+     case ACTION_HOVER_MOVE:
+-        SDL_SendMouseMotion(window, 0, relative, (int)x, (int)y);
++        Android_MouseMotion(window, x, y, relative);
+         break;
+ 
+     case ACTION_SCROLL:
+diff --git a/src/video/android/SDL_androidmouse.h b/src/video/android/SDL_androidmouse.h
+index 561a1f8..4a32601 100644
+--- a/src/video/android/SDL_androidmouse.h
++++ b/src/video/android/SDL_androidmouse.h
+@@ -26,6 +26,7 @@
+ 
+ extern void Android_InitMouse(void);
+ extern void Android_OnMouse(SDL_Window *window, int button, int action, float x, float y, SDL_bool relative);
++extern void Android_OnMouseCaptureChanged(SDL_Window *window, SDL_bool captured);
+ extern void Android_QuitMouse(void);
+ 
+ #endif /* SDL_androidmouse_h_ */
+diff --git a/src/video/android/SDL_androidvulkan.c b/src/video/android/SDL_androidvulkan.c
+index c4c2155..8d169fc 100644
+--- a/src/video/android/SDL_androidvulkan.c
++++ b/src/video/android/SDL_androidvulkan.c
+@@ -155,9 +155,19 @@ SDL_bool Android_Vulkan_CreateSurface(_THIS,
+     createInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+     createInfo.pNext = NULL;
+     createInfo.flags = 0;
++    /* RACiT Android modification: the Java surface lifecycle releases and
++     * replaces native_window under this mutex. A render-thread retry must
++     * never hand Vulkan a null or concurrently released native window. */
++    SDL_LockMutex(Android_ActivityMutex);
++    if (!windowData->native_window) {
++        SDL_UnlockMutex(Android_ActivityMutex);
++        SDL_SetError("Android native window is not ready");
++        return SDL_FALSE;
++    }
+     createInfo.window = windowData->native_window;
+     result = vkCreateAndroidSurfaceKHR(instance, &createInfo,
+                                        NULL, surface);
++    SDL_UnlockMutex(Android_ActivityMutex);
+     if (result != VK_SUCCESS) {
+         SDL_SetError("vkCreateAndroidSurfaceKHR failed: %s",
+                      SDL_Vulkan_GetResultString(result));
