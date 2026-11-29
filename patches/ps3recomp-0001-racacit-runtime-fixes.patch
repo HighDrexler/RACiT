@@ -4339,10 +4339,10 @@ index 5f8a2fa2..1f7272f8 100644
      return CELL_OK;
 diff --git a/libs/input/touch_controls.c b/libs/input/touch_controls.c
 new file mode 100644
-index 00000000..dd0dcfb5
+index 00000000..bd05b3cb
 --- /dev/null
 +++ b/libs/input/touch_controls.c
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,381 @@
 +/* ps3recomp - on-screen touch controls. See touch_controls.h. */
 +#include "touch_controls.h"
 +#include "cellPad.h"
@@ -4589,7 +4589,9 @@ index 00000000..dd0dcfb5
 +                f->role = TC_ROLE_BUTTON;
 +            } else if (px < 0.40f && py > 0.33f && !tc_role_taken(TC_ROLE_LSTICK)) {
 +                f->role = TC_ROLE_LSTICK; s_ax = px; s_ay = py;
-+            } else if (px >= 0.40f) {
++            } else if (px >= 0.40f && !(s_cam_stick && tc_role_taken(TC_ROLE_LOOK))) {
++                /* (As a stick the camera has one finger, as the old controls
++                 * did: a second swipe can't steer or cancel the first.) */
 +                f->role = TC_ROLE_LOOK;
 +            } else {
 +                f->role = TC_ROLE_IDLE;
@@ -4681,13 +4683,29 @@ index 00000000..dd0dcfb5
 +    }
 +    const uint32_t pressed = touch_controls_apply(t, n, aspect, buttons, lx, ly);
 +    if (s_cam_stick) {
-+        /* The right stick, as before the camera went through the mouse path: the
-+         * swipe since the last poll, scaled so a 0.12-of-the-height flick in one
-+         * poll at 14x is full deflection (the old 14 x drag / TC_STICK_RANGE). */
-+        const float k = 14.0f / TC_LOOK_COUNTS;
-+        *rx = tc_axis(s_look_x * k * TC_STICK_RANGE / 0.12f);
-+        *ry = tc_axis(s_look_y * k * TC_STICK_RANGE / 0.12f);
++        /* The right stick, as before the camera went through the mouse path,
++         * from the swipe's speed: measured over 16 ms or more, so it doesn't
++         * change with how often the pad is polled, and held until the next
++         * measure, so a poll the game doesn't read can't lose it. The scale is
++         * the old one at 60 polls a second (14 x the drag per poll, full
++         * deflection at 0.12 of the height): 360 counts a second per unit of
++         * deflection. 50 ms without motion lets it back to the centre. */
++        static float s_acc_x, s_acc_y;
++        static Uint64 s_t0, s_moved;
++        static uint8_t s_rx = 128, s_ry = 128;
++        const Uint64 now = SDL_GetTicks64();
++        s_acc_x += s_look_x; s_acc_y += s_look_y;
++        if (s_look_x != 0.0f || s_look_y != 0.0f) s_moved = now;
 +        s_look_x = s_look_y = 0.0f;
++        if (!s_t0) s_t0 = now;
++        if (now - s_t0 >= 16) {
++            const float secs = (float)(now - s_t0) / 1000.0f;
++            s_rx = tc_axis(s_acc_x / secs / 360.0f * TC_STICK_RANGE);
++            s_ry = tc_axis(s_acc_y / secs / 360.0f * TC_STICK_RANGE);
++            s_acc_x = s_acc_y = 0.0f; s_t0 = now;
++        }
++        if (now - s_moved > 50) s_rx = s_ry = 128;
++        *rx = s_rx; *ry = s_ry;
 +    }
 +    /* The menu button: a new press opens the settings menu, as F1 does on a
 +     * keyboard (pushed as a key event for the window thread to handle). */
