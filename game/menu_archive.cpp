@@ -536,7 +536,125 @@ std::string prepare(const std::filesystem::path& original)
     }
 }
 
+// The menu-keycaps folder beside the settings file (or the HDD folder); empty when there's neither.
+std::filesystem::path menu_cache_folder()
+{
+    const char* settings = std::getenv("RACACIT_SETTINGS_FILE");
+    const char* location = settings && *settings ? settings : std::getenv("PS3_HDD0_ROOT");
+    if (!location || !*location) return {};
+    std::error_code error;
+    const std::filesystem::path base = std::filesystem::absolute(location, error).parent_path();
+    if (error || base.empty()) return {};
+    return base / "menu-keycaps";
+}
+
+// Whether two files hold the same bytes.
+bool same_bytes(const std::filesystem::path& a, const std::filesystem::path& b)
+{
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    if (!x || !y) return false;
+    std::vector<char> p(1 << 20), q(1 << 20);
+    for (;;) {
+        x.read(p.data(), (std::streamsize)p.size());
+        y.read(q.data(), (std::streamsize)q.size());
+        const std::streamsize n = x.gcount();
+        if (n != y.gcount() || std::memcmp(p.data(), q.data(), (size_t)n) != 0) return false;
+        if (!x || !y) return x.eof() && y.eof();
+    }
+}
+
+// The prepared archives (any build's) made from an original of `size` bytes, plus a
+// RACACIT_MENU_ARCHIVE file: what the HDD install may have copied in place of the original.
+std::vector<std::filesystem::path> prepared_archives(uint64_t size)
+{
+    std::vector<std::filesystem::path> found;
+    const char* configured = std::getenv("RACACIT_MENU_ARCHIVE");
+    if (configured && *configured) found.emplace_back(configured);
+    const std::filesystem::path folder = menu_cache_folder();
+    if (folder.empty()) return found;
+    const std::string prefix = "global_cached-" + std::to_string(size) + "-";
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        const std::string n = it->path().filename().string();
+        if (n.size() > prefix.size() + 6 && n.compare(0, prefix.size(), prefix) == 0 &&
+            n.compare(n.size() - 6, 6, ".psarc") == 0)
+            found.push_back(it->path());
+    }
+    return found;
+}
+
 } // namespace
+
+/* Put the disc's global_cached.psarc back where the HDD install copied the prepared one.
+ *
+ * The game's first start installs some disc files into its game data
+ * (/dev_hdd0/game/<title>/USRDIR), global_cached.psarc among them. It reads the disc copy
+ * through racit_menu_archive_path like any other open, so it gets the prepared archive
+ * and the game data ends up with the keyboard-menus version (17 KB longer). From the next
+ * start the game takes its game data for broken: "Game data has become corrupted. Please
+ * quit the game and delete the game data." in a dialog with no buttons, on a grey screen
+ * (GitHub #169: release 1.2 on a new install, disc 1.00 BCUS98124). Installs made before
+ * keyboard menus were on by default hold the disc's copy and never saw it.
+ *
+ * So at each start, before the game runs: a game-data global_cached.psarc that is
+ * byte-for-byte one of our prepared archives is replaced by the disc's. Any other file
+ * (the disc's own copy, an update's archive) is left alone, so this only compares files
+ * on every disc and version. The install's read still gets the prepared archive (the
+ * install opens its target first and the disc copy after, the same open as a menu
+ * read), so a new install is mended on its second start, before the game looks. Runs
+ * with keyboard menus off too: the copy may be from a start when they were on. */
+void racit_menu_archive_restore_game_data(const char* vfs_root)
+{
+    namespace fs = std::filesystem;
+    const char* hdd0 = std::getenv("PS3_HDD0_ROOT");
+    if (!vfs_root || !*vfs_root || !hdd0 || !*hdd0) return;
+    const fs::path original = fs::path(vfs_root) / "PS3_GAME" / "USRDIR" / "packed" / "game" / "global_cached.psarc";
+    std::error_code error;
+    const uint64_t original_size = fs::file_size(original, error);
+    if (error) return;   // no disc folder on this host (an image): nothing to compare with
+    for (fs::directory_iterator it(fs::path(hdd0) / "game", error), end; !error && it != end; it.increment(error)) {
+        const fs::path copy = it->path() / "USRDIR" / "packed" / "game" / "global_cached.psarc";
+        std::error_code e;
+        const uint64_t copy_size = fs::file_size(copy, e);
+        if (e || copy_size == original_size) continue;
+        fs::path match;
+        for (const fs::path& prepared : prepared_archives(original_size)) {
+            std::error_code pe;
+            if (fs::file_size(prepared, pe) == copy_size && !pe && same_bytes(prepared, copy)) { match = prepared; break; }
+        }
+        const std::string title = it->path().filename().string();
+        if (match.empty()) {
+            std::printf("[menu-keycaps] %s game data: global_cached.psarc is %llu bytes, the disc's %llu; "
+                        "not a prepared archive, left alone\n", title.c_str(), (unsigned long long)copy_size,
+                        (unsigned long long)original_size);
+            continue;
+        }
+        // Copied beside it, then renamed over it in one step: a cut copy never replaces it.
+        fs::path temporary = copy;
+        temporary += ".restore.tmp";
+        fs::copy_file(original, temporary, fs::copy_options::overwrite_existing, e);
+        if (!e && fs::file_size(temporary, e) != original_size && !e) e = std::make_error_code(std::errc::io_error);
+        if (!e) {
+            // The disc file's time too: prepare() names its archive by the original's size and
+            // time, so the game data's copy then finds the one made from the disc's instead of
+            // making a second one (222 MB). Not fatal when it can't be set.
+            std::error_code te;
+            const auto when = fs::last_write_time(original, te);
+            if (!te) fs::last_write_time(temporary, when, te);
+            fs::rename(temporary, copy, e);
+        }
+        if (e) {
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
+            std::printf("[menu-keycaps] %s game data: global_cached.psarc is the prepared archive %s, "
+                        "but the disc's couldn't be put back (%s); the game may call its data corrupted\n",
+                        title.c_str(), match.filename().string().c_str(), e.message().c_str());
+            continue;
+        }
+        std::printf("[menu-keycaps] %s game data: global_cached.psarc was the prepared archive %s (copied by "
+                    "the HDD install); put the disc's back\n", title.c_str(), match.filename().string().c_str());
+    }
+}
 
 bool racit_menu_archive_init()
 {
@@ -549,18 +667,12 @@ bool racit_menu_archive_init()
         const bool wanted = !keycaps || std::strcmp(keycaps, "0");
 #endif
         if (!wanted) return true;
-        const char* settings = std::getenv("RACACIT_SETTINGS_FILE");
-        const char* location = settings && *settings ? settings : std::getenv("PS3_HDD0_ROOT");
-        std::filesystem::path base;
-        if (location && *location) {
-            std::error_code error;
-            base = std::filesystem::absolute(location, error).parent_path();
-        }
-        if (base.empty()) {
+        const std::filesystem::path folder = menu_cache_folder();
+        if (folder.empty()) {
             std::printf("[menu-keycaps] no settings file or HDD folder to keep the prepared archive in; off\n");
             return true;
         }
-        s_menu_cache = base / "menu-keycaps";
+        s_menu_cache = folder;
         s_menu_auto = true;
         std::printf("[menu-keycaps] keyboard menus on; the prepared archive lives in %s\n", s_menu_cache.string().c_str());
         return true;

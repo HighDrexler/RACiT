@@ -901,6 +901,7 @@ static DWORD WINAPI frame_clock(LPVOID)
  * <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>. $PS3_VFS_ROOT overrides. */
 static char s_vfs_root[1024];
 extern bool racit_menu_archive_init();
+extern void racit_menu_archive_restore_game_data(const char* vfs_root);
 
 static void derive_vfs_root(const char* eboot)
 {
@@ -1880,6 +1881,8 @@ int main(int argc, char** argv)
     vm_diag_refresh();   /* settings.txt may have enabled a memory diagnostic */
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+    /* Before the game checks its game data (menu_archive.cpp: GitHub #169). */
+    racit_menu_archive_restore_game_data(ppu_vfs_root);
     map_cellfs_devices();
 
     /* Real title id (BCUS98124) from PARAM.SFO; without this cellGame,
