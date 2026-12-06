@@ -10,17 +10,20 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #else
 #include "app_mac.h"
 #endif
 #include <SDL2/SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <ctime>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -37,7 +40,7 @@ static const char* const kPaceDefault = "0";
 #else
 static const char* const kPaceDefault = "1";
 #endif
-enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, TIMER_TICK = 1 };
+enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, WM_APP_PAD, TIMER_TICK = 1 };
 
 // ---- screen model ------------------------------------------------------------------------
 enum Kind { K_BUTTON, K_OPTION, K_HEADER, K_FIELD };
@@ -90,12 +93,39 @@ static std::string last_session;
 static int hover = -1;
 static ULONGLONG t0 = GetTickCount64();
 static bool pad_ps = true;
-static SDL_GameController* pad = nullptr;
-static bool sdl_ok = false;
+[[maybe_unused]] static SDL_GameController* pad = nullptr;   // macOS (Windows: the controller thread's, below)
+static int pad_kind = -1;                    // the controller on hand: its SDL_GameControllerType, -1 none
+[[maybe_unused]] static bool sdl_ok = false;   // macOS
 static int pad_dir = 0; static ULONGLONG pad_next = 0;
 static bool s_swallow_up = false;   // a mouse button that was captured as a binding: its release is not a click
 
 static void redraw() { InvalidateRect(g_hwnd, nullptr, FALSE); }
+
+// How far the launcher got on its way up: data\launcher_start.txt, new each start. For a
+// launcher that never shows its window (a player, 1.3), the last line says where it stopped.
+static std::wstring g_trace_path;
+static void trace(const std::string& what)
+{
+    if (g_trace_path.empty()) return;
+    static std::mutex m;
+    static const ULONGLONG t_start = GetTickCount64();
+    std::lock_guard<std::mutex> lk(m);
+#ifdef _WIN32
+    FILE* f = _wfopen(g_trace_path.c_str(), L"ab");
+#else
+    FILE* f = fopen(narrow(g_trace_path).c_str(), "ab");
+#endif
+    if (!f) return;
+    fprintf(f, "%7llu ms  %s\r\n", (unsigned long long)(GetTickCount64() - t_start), what.c_str());
+    fclose(f);
+}
+
+static void pad_set_kind(int t)
+{
+    pad_kind = t;
+    if (t >= 0) pad_ps = t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5;
+    redraw();
+}
 static bool focusable(const Item& i) { return i.kind != K_HEADER; }
 
 static void set_screen(std::function<void()> build)
@@ -852,8 +882,8 @@ static const PadBind k_pad_binds[] = {
 // The controller on hand: 0 PlayStation (or none), 1 Xbox and the like, 2 Nintendo Switch.
 static int pad_family()
 {
-    if (!pad) return 0;
-    const SDL_GameControllerType t = SDL_GameControllerGetType(pad);
+    if (pad_kind < 0) return 0;
+    const SDL_GameControllerType t = (SDL_GameControllerType)pad_kind;
     if (t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5) return 0;
     if (t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO || t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
         t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR) return 2;
@@ -897,7 +927,7 @@ static std::string pad_inputs_label(const std::vector<std::string>& k)
 }
 static void pad_bindings_screen()
 {
-    scr = Screen(); scr.title = "Controller buttons"; scr.subtitle = pad ? (pad_family() == 2 ? "Nintendo Switch controller" :
+    scr = Screen(); scr.title = "Controller buttons"; scr.subtitle = pad_kind >= 0 ? (pad_family() == 2 ? "Nintendo Switch controller" :
                                                                          pad_family() == 1 ? "Xbox-style controller" : "PlayStation controller")
                                                                      : "No controller connected";
     scr.back = [] { set_screen(settings_screen); };
@@ -909,7 +939,7 @@ static void pad_bindings_screen()
     for (const PadBind& b : k_pad_binds) {
         const PadBind* bp = &b;
         scr.items.push_back(button(b.label, pad_inputs_label(pad_bind_inputs(b)), [bp] {
-            if (!pad) { message("No controller", "Connect a controller first, then pick the button again."); return; }
+            if (pad_kind < 0) { message("No controller", "Connect a controller first, then pick the button again."); return; }
             capture_pad(bp->label, "Press the controller button for " + std::string(bp->label) + " (now: " +
                         pad_inputs_label(pad_bind_inputs(*bp)) + ").", [bp](const std::string& k) {
                 for (const PadBind& o : k_pad_binds) {   // one game button for each input: take it off the others
@@ -1565,6 +1595,100 @@ static void game_exited(DWORD code)
 }
 
 // ---- gamepad (SDL) ------------------------------------------------------------------------------
+#ifdef _WIN32
+// SDL starts and reads the controllers (HID, XInput, DirectInput, Windows.Gaming.Input, Raw
+// Input) on a thread of its own, never on the window's. Until 1.3 the window's thread did it
+// before the window showed, and a controller driver that hung there hung the launcher for good:
+// a player (1.3) had "RACiT Launcher" in Task Manager's background processes, never on screen,
+// until a restart, and every click on the icon added one more. Now a hung driver costs the
+// launcher its controller, nothing else. The thread posts WM_APP_PAD to the window (wParam
+// PAD_BUTTON: lParam = SDL button; PAD_TRIGGER: lParam = SDL trigger axis; PAD_DEVICE: lParam =
+// SDL_GameControllerType or -1 for none) and keeps the left stick's direction in pad_stick.
+enum { PAD_BUTTON, PAD_TRIGGER, PAD_DEVICE };
+static std::atomic<bool> pad_want{true};   // false while the game runs: the controller is the game's then
+static std::atomic<bool> pad_up{false};    // the thread has SDL's controller subsystem running
+static std::atomic<bool> pad_quit{false};
+static std::atomic<int> pad_stick{0};      // VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT or 0
+static HANDLE pad_th = nullptr;
+
+static DWORD WINAPI pad_thread(void*)
+{
+    trace("controller: SDL starting");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, "0");
+    // Face buttons by position, as the game reads them (cellPad.c): the bottom one is
+    // "a" on every controller, a Nintendo one too, so Controller buttons saves what the game sees.
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
+    if (SDL_Init(0) != 0) { trace(std::string("controller: SDL_Init failed: ") + SDL_GetError()); return 0; }
+    SDL_GameController* gc = nullptr;
+    bool up = false, failed = false, trig[2] = { false, false };
+    auto device = [&](SDL_GameController* c) {
+        gc = c;
+        PostMessageW(g_hwnd, WM_APP_PAD, PAD_DEVICE, c ? (LPARAM)SDL_GameControllerGetType(c) : (LPARAM)-1);
+        const char* n = c ? SDL_GameControllerName(c) : nullptr;
+        trace(c ? std::string("controller: ") + (n ? n : "(no name)") : std::string("controller: none"));
+    };
+    while (!pad_quit) {
+        // Raw Input and SDL's device notices come as window messages to this thread
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        const bool want = pad_want;
+        if (want && !up && !failed) {
+            trace("controller: starting SDL's controller support");
+            up = SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0;
+            if (!up) { failed = true; trace(std::string("controller: failed: ") + SDL_GetError()); }
+            else {
+                trace("controller: running, " + std::to_string(SDL_NumJoysticks()) + " device(s)");
+                for (int i = 0; i < SDL_NumJoysticks() && !gc; i++)
+                    if (SDL_IsGameController(i)) { if (SDL_GameController* c = SDL_GameControllerOpen(i)) device(c); }
+            }
+        } else if (!want && up) {   // the game starts: let the controller go
+            if (gc) { SDL_GameControllerClose(gc); device(nullptr); }
+            SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+            up = false; trig[0] = trig[1] = false; pad_stick = 0;
+        }
+        if (!want) failed = false;   // a failed start is tried again after the game
+        pad_up = up;
+        if (up) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {
+                if (e.type == SDL_CONTROLLERDEVICEADDED && !gc) {
+                    if (SDL_GameController* c = SDL_GameControllerOpen(e.cdevice.which)) device(c);
+                } else if (e.type == SDL_CONTROLLERDEVICEREMOVED && gc && SDL_GameControllerFromInstanceID(e.cdevice.which) == gc) {
+                    SDL_GameControllerClose(gc); device(nullptr);
+                } else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+                    PostMessageW(g_hwnd, WM_APP_PAD, PAD_BUTTON, e.cbutton.button);
+                } else if (e.type == SDL_CONTROLLERAXISMOTION &&
+                           (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) {
+                    const int k = e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT;   // one message a pull
+                    if (e.caxis.value > 16000 && !trig[k]) { trig[k] = true; PostMessageW(g_hwnd, WM_APP_PAD, PAD_TRIGGER, e.caxis.axis); }
+                    else if (e.caxis.value < 8000) trig[k] = false;
+                }
+            }
+            int d = 0;
+            if (gc) {
+                const int y = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY), x = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
+                d = y < -20000 ? VK_UP : y > 20000 ? VK_DOWN : x < -20000 ? VK_LEFT : x > 20000 ? VK_RIGHT : 0;
+            }
+            pad_stick = d;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 15, QS_ALLINPUT);
+    }
+    if (gc) SDL_GameControllerClose(gc);
+    SDL_Quit();
+    return 0;
+}
+
+static void pad_open() { pad_want = true; }   // the game is gone: the controller is the launcher's again
+static void pad_close()
+{
+    // The controller goes to the game: SDL's HID access here would compete with it. A second
+    // at most for the thread to let it go (a hung one never had it).
+    pad_want = false;
+    for (int i = 0; i < 100 && pad_up; i++) Sleep(10);
+    pad_set_kind(-1); pad_dir = 0;
+}
+#else
 static void pad_open()
 {
     if (!sdl_ok) return;
@@ -1574,15 +1698,16 @@ static void pad_open()
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) return;
     for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
         if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
-    if (pad) { const SDL_GameControllerType t = SDL_GameControllerGetType(pad);
-               pad_ps = t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5; }
+    if (pad) pad_set_kind(SDL_GameControllerGetType(pad));
 }
 static void pad_close()
 {
     if (!sdl_ok) return;
     if (pad) { SDL_GameControllerClose(pad); pad = nullptr; }
+    pad_set_kind(-1);
     SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 }
+#endif
 
 // ---- input --------------------------------------------------------------------------------------
 static void move_focus(int d)
@@ -1669,27 +1794,16 @@ static void key(int vk)
     }
 }
 
-static void pad_event(const SDL_Event& e)
+// A controller button (SDL_GameControllerButton) or trigger (an SDL trigger axis, button -1) went down.
+static void pad_input(int button, int trigger)
 {
-    if (e.type == SDL_CONTROLLERDEVICEADDED && !pad) {
-        pad = SDL_GameControllerOpen(e.cdevice.which);
-        if (pad) { const SDL_GameControllerType t = SDL_GameControllerGetType(pad);
-                   pad_ps = t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5; redraw(); }
-        return;
-    }
-    if (e.type == SDL_CONTROLLERDEVICEREMOVED && pad && SDL_GameControllerFromInstanceID(e.cdevice.which) == pad) {
-        SDL_GameControllerClose(pad); pad = nullptr; return;
-    }
     if (ov.type == Overlay::CAPTURE && ov.pad && GetForegroundWindow() == g_hwnd) {   // Controller buttons: this input
-        if (e.type == SDL_CONTROLLERBUTTONDOWN)
-            capture_done(SDL_GameControllerGetStringForButton((SDL_GameControllerButton)e.cbutton.button));
-        else if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.value > 16000 &&
-                 (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT))
-            capture_done(e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? "lefttrigger" : "righttrigger");
+        if (button >= 0) capture_done(SDL_GameControllerGetStringForButton((SDL_GameControllerButton)button));
+        else capture_done(trigger == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? "lefttrigger" : "righttrigger");
         return;
     }
-    if (e.type != SDL_CONTROLLERBUTTONDOWN || GetForegroundWindow() != g_hwnd) return;
-    switch (e.cbutton.button) {
+    if (button < 0 || GetForegroundWindow() != g_hwnd) return;
+    switch (button) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP: key(VK_UP); break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN: key(VK_DOWN); break;
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT: key(VK_LEFT); break;
@@ -1704,16 +1818,36 @@ static void pad_event(const SDL_Event& e)
     }
 }
 
+#ifndef _WIN32
+// macOS: the main loop reads SDL's events (the window's too) and hands the controller's here.
+static void pad_event(const SDL_Event& e)
+{
+    if (e.type == SDL_CONTROLLERDEVICEADDED && !pad) {
+        pad = SDL_GameControllerOpen(e.cdevice.which);
+        if (pad) pad_set_kind(SDL_GameControllerGetType(pad));
+        return;
+    }
+    if (e.type == SDL_CONTROLLERDEVICEREMOVED && pad && SDL_GameControllerFromInstanceID(e.cdevice.which) == pad) {
+        SDL_GameControllerClose(pad); pad = nullptr; pad_set_kind(-1); return;
+    }
+    if (e.type == SDL_CONTROLLERBUTTONDOWN) pad_input(e.cbutton.button, -1);
+    else if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.value > 16000 &&
+             (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT))
+        pad_input(-1, e.caxis.axis);
+}
+#endif
+
+// The left stick steps like the d-pad, repeating while held (the window's timer).
 static void pad_poll()
 {
-    if (!sdl_ok) return;
 #ifdef _WIN32
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) pad_event(e);
-#endif   // macOS: the main loop reads SDL's events (the window's too) and hands these to pad_event
-    if (!pad || GetForegroundWindow() != g_hwnd) return;
+    if (pad_kind < 0 || GetForegroundWindow() != g_hwnd) return;
+    const int d = pad_stick;   // the controller thread reads the stick
+#else
+    if (!sdl_ok || !pad || GetForegroundWindow() != g_hwnd) return;
     const int y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY), x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
     const int d = y < -20000 ? VK_UP : y > 20000 ? VK_DOWN : x < -20000 ? VK_LEFT : x > 20000 ? VK_RIGHT : 0;
+#endif
     const ULONGLONG now = GetTickCount64();
     if (d != pad_dir) { pad_dir = d; if (d) { key(d); pad_next = now + 380; } }
     else if (d && now >= pad_next) { key(d); pad_next = now + 120; }
@@ -2199,6 +2333,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (ov.type == Overlay::CAPTURE) { capture_done(GET_WHEEL_DELTA_WPARAM(w) > 0 ? "WheelUp" : "WheelDown"); return 0; }
         if (ov.type == Overlay::NONE) { scroll_to -= GET_WHEEL_DELTA_WPARAM(w) / 120.0f * 90.0f; if (scroll_to < 0) scroll_to = 0; redraw(); }
         return 0;
+#ifdef _WIN32
+    case WM_APP_PAD:   // from the controller thread
+        if (w == PAD_DEVICE) { pad_set_kind((int)l); if (pad_kind < 0) pad_dir = 0; }
+        else if (w == PAD_BUTTON) pad_input((int)l, -1);
+        else if (w == PAD_TRIGGER) pad_input(-1, (int)l);
+        return 0;
+#endif
     case WM_APP_TASK: {
         std::string* r = (std::string*)l;
         if (worker.joinable()) worker.join();
@@ -2246,15 +2387,88 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 #ifdef _WIN32
+// ---- one launcher at a time ---------------------------------------------------------------------
+// Another launcher is running: bring its window to the front, without ever waiting on it. Until
+// 1.3 this was ShowWindow on its window, which waits for that window's thread: behind a launcher
+// stuck before its window showed, every later start waited forever too (a player, 1.3: ten
+// "RACiT Launcher" background processes, no window, until a restart). Each window of the class
+// gets half a second to answer; one still starting gets up to ten seconds in all.
+static bool front_other_launcher()
+{
+    for (int t = 0; t < 20; t++) {
+        bool any = false;
+        for (HWND o = FindWindowExW(nullptr, nullptr, L"RaCACiTLauncher", nullptr); o; o = FindWindowExW(nullptr, o, L"RaCACiTLauncher", nullptr)) {
+            any = true;
+            DWORD_PTR r = 0;
+            if (SendMessageTimeoutW(o, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r)) {
+                ShowWindowAsync(o, IsIconic(o) || !IsWindowVisible(o) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(o);
+                return true;
+            }
+        }
+        if (!any) Sleep(500);   // no window yet: still starting
+    }
+    return false;
+}
+
+// The other launcher processes (the same file name as this one).
+static std::vector<DWORD> other_launchers()
+{
+    std::vector<DWORD> v;
+    wchar_t me[MAX_PATH]; GetModuleFileNameW(nullptr, me, MAX_PATH);
+    const std::wstring name = fs::path(me).filename().wstring();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return v;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof pe;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+        if (pe.th32ProcessID != GetCurrentProcessId() && _wcsicmp(pe.szExeFile, name.c_str()) == 0) v.push_back(pe.th32ProcessID);
+    CloseHandle(snap);
+    return v;
+}
+
+// A launcher already holds the single-instance lock. True: carry on starting (the stuck ones
+// were closed); false: quit (the other one is in front now, or the player said no).
+static bool take_over_from_stuck_launcher(HANDLE mtx)
+{
+    if (front_other_launcher()) return false;
+    // One start asks; starts clicked meanwhile just quit.
+    HANDLE asking = CreateMutexW(nullptr, TRUE, L"RaCACiT-Launcher-asking");
+    if (!asking || GetLastError() == ERROR_ALREADY_EXISTS) { if (asking) CloseHandle(asking); return false; }
+    const auto pids = other_launchers();
+    std::wstring text = L"RACiT Launcher is already running, but its window has not answered for ten seconds";
+    text += pids.size() > 1 ? L" (" + std::to_wstring(pids.size()) + L" copies are open)." : L".";
+    text += L"\n\nClose it and start the launcher again?";
+    const int a = MessageBoxW(nullptr, text.c_str(), L"RACiT Launcher", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND);
+    if (a != IDYES) { CloseHandle(asking); return false; }
+    for (DWORD pid : pids)
+        if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid)) {
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, 3000);
+            CloseHandle(h);
+        }
+    // The lock is this launcher's once the stuck one is gone (abandoned); one that cannot go
+    // (stuck in a driver) keeps it, and this launcher runs beside it.
+    WaitForSingleObject(mtx, 3000);
+    CloseHandle(asking);
+    return true;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 {
     // An update tries a new launcher this way before it replaces the running one.
     if (wcsstr(GetCommandLineW(), L" --self-test")) return 0;
     // One launcher at a time.
     HANDLE mtx = getenv("RACACIT_LAUNCHER_SCRIPT") ? nullptr : CreateMutexW(nullptr, TRUE, L"RaCACiT-Launcher-single");   /* scripted test runs: any number */
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND o = FindWindowW(L"RaCACiTLauncher", nullptr)) { ShowWindow(o, SW_RESTORE); SetForegroundWindow(o); }
-        return 0;
+    const bool took_over = mtx && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (took_over && !take_over_from_stuck_launcher(mtx)) return 0;
+    if (!getenv("RACACIT_LAUNCHER_SCRIPT")) {   // test runs leave the player's file alone
+        std::error_code ec;
+        const fs::path d = exe_dir() / L"data";
+        fs::create_directories(d, ec);
+        if (took_over) fs::rename(d / L"launcher_start.txt", d / L"launcher_start_stuck.txt", ec);   // where the stuck one stopped
+        g_trace_path = (d / L"launcher_start.txt").wstring();
+        fs::remove(g_trace_path, ec);
+        trace(std::string("RACiT Launcher ") + kLauncherVersion + (took_over ? " starting (closed a launcher that did not answer)" : " starting"));
     }
     typedef BOOL (WINAPI *SetCtx)(DPI_AWARENESS_CONTEXT);
     if (auto f = (SetCtx)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")) f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2265,6 +2479,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     R = &store;
     g_games[0] = &store; g_games[1] = &nexus;
     S = &store;
+    trace("game folders read");
     store.clean_update_leftovers();
     // The game last on screen.
     if (store.ini.get("last_game") == kNexusProfile.key) { S = &nexus; g_prof = &kNexusProfile; }
@@ -2279,17 +2494,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, widen(S->prof->full_name).c_str(), WS_OVERLAPPEDWINDOW,
                              wa.left + std::max(0, (int)(wa.right - wa.left - ww) / 2), wa.top + std::max(0, (int)(wa.bottom - wa.top - wh) / 2),
                              std::min(ww, (int)(wa.right - wa.left)), std::min(wh, (int)(wa.bottom - wa.top)), nullptr, nullptr, inst, nullptr);
+    trace(g_hwnd ? "window made" : "no window");
     if (!g_hwnd || !g.init(g_hwnd)) { MessageBoxW(nullptr, L"Direct2D is not available.", L"RACiT Launcher", MB_ICONERROR); return 1; }
+    trace("graphics ready");
 
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, "0");
-    sdl_ok = SDL_Init(0) == 0;
-    pad_open();
+    pad_th = CreateThread(nullptr, 0, pad_thread, nullptr, 0, nullptr);   // the controller, on its own thread
 
-    if (!S->art_current()) S->refresh_art();   // art from before 0.4, or left by another disc (assets/art_source.txt)
+    if (!S->art_current()) { trace("art"); S->refresh_art(); }   // art from before 0.4, or left by another disc (assets/art_source.txt)
     set_screen(home);
     if (!S->game().ok) set_screen(import_screen);   // first run: where the game comes from
+    trace("screen built");
     ShowWindow(g_hwnd, show == SW_HIDE ? SW_SHOWNORMAL : show);
+    trace("window shown");
     SetTimer(g_hwnd, TIMER_TICK, 33, nullptr);
     quiet_update_check();
 
@@ -2297,8 +2513,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     if (worker.joinable()) worker.join();
-    pad_close();
-    if (sdl_ok) SDL_Quit();
+    pad_quit = true;   // the controller thread closes SDL; one stuck in a driver is left behind
+    if (pad_th) { WaitForSingleObject(pad_th, 1500); CloseHandle(pad_th); }
     g.shutdown();
     CoUninitialize();
     if (mtx) CloseHandle(mtx);   // first: the new launcher takes it
