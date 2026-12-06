@@ -329,6 +329,10 @@ static void present_guest_frame(void)
  * idle menu, ~40 in play, with every thread mostly waiting. */
 #if defined(_WIN32) || defined(__ANDROID__)
 extern "C" int racacit_few_cpus(void);   /* sys_timer.c */
+#if defined(_WIN32) && !defined(__ANDROID__)
+extern "C" void racacit_cpu_setup(int allow_placement);   /* sys_timer.c (RACiT v125/v126) */
+extern "C" void racacit_cpu_role(int role);               /* sys_timer.c: 0 = the FIFO walker's quiet core */
+#endif
 static HANDLE s_walker_wake;
 static void walker_wake(void) { if (s_walker_wake) SetEvent(s_walker_wake); }
 #endif
@@ -586,6 +590,12 @@ static DWORD WINAPI frame_clock(LPVOID)
 #endif
 
     { char _hb[160]; snprintf(_hb, sizeof _hb, "[hosttid] %lu rsx frame clock / FIFO walker%c", (unsigned long)GetCurrentThreadId(), 10); fputs(_hb, stderr); }
+#if defined(_WIN32) && !defined(__ANDROID__)
+    /* A physical core of its own on SMT CPUs with 6+ cores (sys_timer.c quiet
+     * cores; RACiT v126). With the split walker the engine's sink thread takes
+     * it over when it starts (rsx_engine_split.c RSX_SPLIT_PLACE). */
+    racacit_cpu_role(0);
+#endif
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
@@ -1664,6 +1674,22 @@ int main(int argc, char** argv)
               fclose(vf);
           }
       } }
+    /* Which Windows (RACiT v125): GetVersionEx answers 6.2 to an unmanifested
+     * program, RtlGetVersion tells the truth. */
+    {   typedef LONG (WINAPI* rgv_t)(OSVERSIONINFOW*);
+        OSVERSIONINFOW vi; memset(&vi, 0, sizeof vi); vi.dwOSVersionInfoSize = sizeof vi;
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        rgv_t rgv = nt ? (rgv_t)(void*)GetProcAddress(nt, "RtlGetVersion") : NULL;
+        if (rgv && rgv(&vi) == 0)
+            printf("[racacit] Windows %lu.%lu build %lu%s\n", (unsigned long)vi.dwMajorVersion,
+                   (unsigned long)vi.dwMinorVersion, (unsigned long)vi.dwBuildNumber,
+                   vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 22000 ? " (Windows 11)" : ""); }
+#if !defined(__ANDROID__)
+    /* Core classes and chiplets, the wait style, quiet cores for the FIFO walker
+     * and this thread (it runs the game's main thread: ppu_run below), all in
+     * the log (sys_timer.c, ported from RACiT v125/v126). Before any game thread. */
+    racacit_cpu_setup(1);
+#endif
 #endif
 
     if (!alloc_guest_vm()) {
