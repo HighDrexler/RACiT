@@ -27,7 +27,7 @@
 #include "gfx.h"
 #include "store.h"
 
-static const char* kLauncherVersion = "1.2";
+static const char* kLauncherVersion = "1.3";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs
@@ -1125,7 +1125,7 @@ static void updates_screen();
 /* The Into the Nexus build that ships with this launcher version. A 1.0.0 launcher updating to
  * 1.0.1 installs the launcher and A Crack in Time but not nexus\builds (its installer did not
  * know that part), so the same release is offered once more, and this launcher installs it. */
-static const int kNexusBuild = 107;
+static const int kNexusBuild = 108;
 static bool nexus_behind()
 {
     std::error_code ec;
