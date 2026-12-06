@@ -4827,10 +4827,10 @@ index 3e30a726..65f6fcd4 100644
      /* Parse status line: "HTTP/1.x SSS reason\r\n" */
      int major = 0, minor = 0, status = 0;
 diff --git a/libs/network/sceNpTrophy.c b/libs/network/sceNpTrophy.c
-index d956e6dd..99818423 100644
+index d956e6dd..1f2c73f1 100644
 --- a/libs/network/sceNpTrophy.c
 +++ b/libs/network/sceNpTrophy.c
-@@ -1,196 +1,722 @@
+@@ -1,196 +1,687 @@
  /*
   * ps3recomp - sceNpTrophy HLE implementation
   *
@@ -4990,9 +4990,12 @@ index d956e6dd..99818423 100644
 +    if (b) { b[sz] = 0; *n = (size_t)sz; }
 +    return b;
 +}
-+
+ 
+-static void trophy_ensure_dir(void)
 +static void make_dirs(const char* path)
-+{
+ {
+-    char tmp[512];
+-    char* p;
 +    char tmp[1024];
 +    snprintf(tmp, sizeof tmp, "%s", path);
 +    for (char* p = tmp + 1; *p; p++)
@@ -5003,11 +5006,11 @@ index d956e6dd..99818423 100644
 +    mkdir_p(tmp);
 +}
  
--static void trophy_ensure_dir(void)
+-    trophy_adopt_gamedata_root();
+-    strncpy(tmp, s_storage_path, sizeof(tmp) - 1);
+-    tmp[sizeof(tmp) - 1] = '\0';
 +static int write_all(const char* path, const void* data, size_t n)
- {
--    char tmp[512];
--    char* p;
++{
 +    char tmp[1100];
 +    snprintf(tmp, sizeof tmp, "%s.tmp", path);
 +    FILE* f = fopen(tmp, "wb");
@@ -5022,9 +5025,12 @@ index d956e6dd..99818423 100644
 +    return 0;
 +}
  
--    trophy_adopt_gamedata_root();
--    strncpy(tmp, s_storage_path, sizeof(tmp) - 1);
--    tmp[sizeof(tmp) - 1] = '\0';
+-    /* Create directories recursively */
+-    for (p = tmp + 1; *p; p++) {
+-        if (*p == '/' || *p == '\\') {
+-            *p = '\0';
+-            mkdir_p(tmp);
+-            *p = PATH_SEP;
 +static long long file_size(const char* path)
 +{
 +    FILE* f = fopen(path, "rb");
@@ -5034,13 +5040,7 @@ index d956e6dd..99818423 100644
 +    fclose(f);
 +    return n;
 +}
- 
--    /* Create directories recursively */
--    for (p = tmp + 1; *p; p++) {
--        if (*p == '/' || *p == '\\') {
--            *p = '\0';
--            mkdir_p(tmp);
--            *p = PATH_SEP;
++
 +/* ---------------------------------------------------------------------------
 + * TROPHY.TRP: header 0x40 (magic DC A2 4D 00, version, file size, entry
 + * count, entry size), then entries of 0x40: name[32], offset, size (u64 BE).
@@ -5101,15 +5101,11 @@ index d956e6dd..99818423 100644
 -    mkdir_p(tmp);
 +    out[k] = 0;
 +    while (k && out[k - 1] == ' ') out[--k] = 0;
- }
- 
--static void trophy_get_filepath(const SceNpCommunicationId* commId,
--                                 char* buf, size_t bufsize)
++}
++
 +/* The value of attribute `a` inside the tag [s, e). */
 +static int xml_attr(const char* s, const char* e, const char* a, char* out, size_t n)
- {
--    trophy_adopt_gamedata_root();
--    snprintf(buf, bufsize, "%s/%s.json", s_storage_path, commId->data);
++{
 +    const size_t al = strlen(a);
 +    for (const char* p = s; p + al + 2 < e; p++) {
 +        if (strncmp(p, a, al) != 0 || p[al] != '=' || (p > s && isalnum((unsigned char)p[-1]))) continue;
@@ -5122,11 +5118,15 @@ index d956e6dd..99818423 100644
 +        return 1;
 +    }
 +    return 0;
-+}
-+
+ }
+ 
+-static void trophy_get_filepath(const SceNpCommunicationId* commId,
+-                                 char* buf, size_t bufsize)
 +/* The text of <tag>...</tag> inside [s, e). */
 +static int xml_elem(const char* s, const char* e, const char* tag, char* out, size_t n)
-+{
+ {
+-    trophy_adopt_gamedata_root();
+-    snprintf(buf, bufsize, "%s/%s.json", s_storage_path, commId->data);
 +    char open[40], close[40];
 +    snprintf(open, sizeof open, "<%s>", tag); snprintf(close, sizeof close, "</%s>", tag);
 +    const char* a = strstr(s, open);
@@ -5174,47 +5174,12 @@ index d956e6dd..99818423 100644
 +        count++;
 +    }
 +    return count;
-+}
-+
-+/* The overlay's font is ASCII: accents folded, typographic marks to plain ones. */
-+static void fold_ascii(const char* in, char* out, size_t n)
-+{
-+    static const char* const latin1[64] = {
-+        "A","A","A","A","A","A","AE","C","E","E","E","E","I","I","I","I",
-+        "D","N","O","O","O","O","O","x","O","U","U","U","U","Y","Th","ss",
-+        "a","a","a","a","a","a","ae","c","e","e","e","e","i","i","i","i",
-+        "d","n","o","o","o","o","o","/","o","u","u","u","u","y","th","y" };
-+    const unsigned char* s = (const unsigned char*)in;
-+    size_t k = 0;
-+    while (*s && k + 4 < n) {
-+        unsigned cp = *s; int len = 1;
-+        if (cp >= 0xF0 && s[1] && s[2] && s[3]) { cp = ((cp & 7) << 18) | ((s[1] & 63) << 12) | ((s[2] & 63) << 6) | (s[3] & 63); len = 4; }
-+        else if (cp >= 0xE0 && s[1] && s[2]) { cp = ((cp & 15) << 12) | ((s[1] & 63) << 6) | (s[2] & 63); len = 3; }
-+        else if (cp >= 0xC0 && s[1]) { cp = ((cp & 31) << 6) | (s[1] & 63); len = 2; }
-+        s += len;
-+        char one[2] = { 0, 0 };
-+        const char* r = "?";
-+        if (cp >= 32 && cp < 127) { one[0] = (char)cp; r = one; }
-+        else if (cp < 32 || cp == 0xA0) r = " ";
-+        else if (cp >= 0xC0 && cp <= 0xFF) r = latin1[cp - 0xC0];
-+        else if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A || cp == 0x2032 || cp == 0xB4) r = "'";
-+        else if (cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0xAB || cp == 0xBB) r = "\"";
-+        else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2212) r = "-";
-+        else if (cp == 0x2026) r = "...";
-+        else if (cp == 0x152) r = "OE";
-+        else if (cp == 0x153) r = "oe";
-+        else if (cp == 0xA1 || cp == 0xBF || cp == 0xAD) r = "";
-+        else if (cp == 0x2122) r = "(TM)";
-+        else if (cp == 0xAE) r = "(R)";
-+        else if (cp == 0xA9) r = "(C)";
-+        else if (cp == 0xBA || cp == 0xB0) r = "o";
-+        else if (cp == 0xAA) r = "a";
-+        for (; *r && k + 1 < n; r++) out[k++] = *r;
-+    }
-+    out[k] = 0;
  }
  
 -static void trophy_save(TrophyContext* ctx)
++/* The overlay's font is ASCII: accents folded, typographic marks to plain ones. */
++static void fold_ascii(const char* in, char* out, size_t n) { rsx_host_ui_fold_ascii(in, out, n, 0); }
++
 +/* TROP_xx.SFM by RACACIT_LANGUAGE (the game's language setting): the system
 + * language numbers, CELL_SYSUTIL_LANG_*. English when unset or not on the disc. */
 +static int chosen_language(void)
@@ -5277,7 +5242,7 @@ index d956e6dd..99818423 100644
 +    if (conf) {
 +        char* x = (char*)malloc(cl + 1); memcpy(x, conf, cl); x[cl] = 0;
 +        sfm_parse(x, 0); free(x);
-     }
++    }
 +    if (deflt) {   /* English names first: a language file missing one keeps it */
 +        char* x = (char*)malloc(dl + 1); memcpy(x, deflt, dl); x[dl] = 0;
 +        sfm_parse(x, 1); free(x);
@@ -5285,7 +5250,7 @@ index d956e6dd..99818423 100644
 +    if (lang && lang != deflt) {
 +        char* x = (char*)malloc(ll + 1); memcpy(x, lang, ll); x[ll] = 0;
 +        sfm_parse(x, 1); free(x);
-+    }
+     }
 +    if (s_set.n > 0) {
 +        s_set.loaded = 1;
 +        int g[5] = { 0 };
@@ -5337,7 +5302,14 @@ index d956e6dd..99818423 100644
 +    s_set.installed = 1;
 +    if (fresh) printf("[trophy] installed the trophy set into %s\n", s_set.dir);
 +}
-+
+ 
+-    fprintf(fp, "{\n  \"trophies\": [");
+-    for (u32 i = 0; i < ctx->total_trophies; i++) {
+-        if (ctx->unlocked[i]) {
+-            if (!first) fprintf(fp, ",");
+-            fprintf(fp, "\n    { \"id\": %u, \"timestamp\": %llu }",
+-                    i, (unsigned long long)ctx->unlock_time[i]);
+-            first = 0;
 +/* ---------------------------------------------------------------------------
 + * trophies.txt and the older JSON files
 + * -----------------------------------------------------------------------*/
@@ -5358,57 +5330,8 @@ index d956e6dd..99818423 100644
 +            if (!s_set.unlocked[id]) got++;
 +            s_set.unlocked[id] = 1;
 +            s_set.when[id] = t > 0 ? t : 1;
-+        }
-+        line = nl ? nl + 1 : NULL;
-+    }
-+    free(d);
-+    return got;
-+}
-+
-+static void state_save(void)
-+{
-+    char* b = (char*)malloc(64 * 1024);
-+    if (!b) return;
-+    size_t k = (size_t)snprintf(b, 64 * 1024,
-+        "# RACiT trophies: %s (%s)\n# <trophy id> <unlocked at, unix seconds UTC> <name>\n", s_set.title, s_set.comm);
-+    for (int i = 0; i < TR_MAX && k < 60 * 1024; i++)
-+        if (s_set.unlocked[i]) {
-+            char nm[128]; fold_ascii(s_set.t[i].name, nm, sizeof nm);
-+            k += (size_t)snprintf(b + k, 64 * 1024 - k, "%d %lld %s\n", i, s_set.when[i], nm);
-+        }
-+    char p[1200]; state_path(p, sizeof p);
-+    if (write_all(p, b, k) != 0) printf("[trophy] WARNING: could not write %s\n", p);
-+    free(b);
-+}
- 
--    fprintf(fp, "{\n  \"trophies\": [");
--    for (u32 i = 0; i < ctx->total_trophies; i++) {
--        if (ctx->unlocked[i]) {
--            if (!first) fprintf(fp, ",");
--            fprintf(fp, "\n    { \"id\": %u, \"timestamp\": %llu }",
--                    i, (unsigned long long)ctx->unlock_time[i]);
--            first = 0;
-+/* {"trophies": [ {"id": N, "timestamp": T}, ... ]} (this file's own format until 0.9.7). */
-+static int legacy_merge(const char* path)
-+{
-+    size_t n = 0;
-+    char* d = (char*)read_all(path, &n);
-+    if (!d) return 0;
-+    int got = 0;
-+    for (const char* p = strstr(d, "\"id\""); p; p = strstr(p + 4, "\"id\"")) {
-+        const char* c = strchr(p + 4, ':');
-+        if (!c) break;
-+        const int id = atoi(c + 1);
-+        const char* ts = strstr(c, "\"timestamp\"");
-+        const char* nx = strstr(c, "\"id\"");
-+        long long t = 0;
-+        if (ts && (!nx || ts < nx)) { const char* tc = strchr(ts + 11, ':'); if (tc) t = atoll(tc + 1); }
-+        if (id < 0 || id >= TR_MAX || (s_set.n && id >= s_set.n)) continue;
-+        if (!s_set.unlocked[id] || (t > 0 && t < s_set.when[id])) {
-+            if (!s_set.unlocked[id]) got++;
-+            s_set.unlocked[id] = 1;
-+            s_set.when[id] = t > 0 ? t : 1;
          }
++        line = nl ? nl + 1 : NULL;
      }
 -    fprintf(fp, "\n  ]\n}\n");
 -    fclose(fp);
@@ -5445,6 +5368,48 @@ index d956e6dd..99818423 100644
 -                           (unsigned long long*)&ts);
 -                ctx->unlocked[tid] = 1;
 -                ctx->unlock_time[tid] = ts;
++    free(d);
++    return got;
++}
++
++static void state_save(void)
++{
++    char* b = (char*)malloc(64 * 1024);
++    if (!b) return;
++    size_t k = (size_t)snprintf(b, 64 * 1024,
++        "# RACiT trophies: %s (%s)\n# <trophy id> <unlocked at, unix seconds UTC> <name>\n", s_set.title, s_set.comm);
++    for (int i = 0; i < TR_MAX && k < 60 * 1024; i++)
++        if (s_set.unlocked[i]) {
++            char nm[128]; fold_ascii(s_set.t[i].name, nm, sizeof nm);
++            k += (size_t)snprintf(b + k, 64 * 1024 - k, "%d %lld %s\n", i, s_set.when[i], nm);
++        }
++    char p[1200]; state_path(p, sizeof p);
++    if (write_all(p, b, k) != 0) printf("[trophy] WARNING: could not write %s\n", p);
++    free(b);
++}
++
++/* {"trophies": [ {"id": N, "timestamp": T}, ... ]} (this file's own format until 0.9.7). */
++static int legacy_merge(const char* path)
++{
++    size_t n = 0;
++    char* d = (char*)read_all(path, &n);
++    if (!d) return 0;
++    int got = 0;
++    for (const char* p = strstr(d, "\"id\""); p; p = strstr(p + 4, "\"id\"")) {
++        const char* c = strchr(p + 4, ':');
++        if (!c) break;
++        const int id = atoi(c + 1);
++        const char* ts = strstr(c, "\"timestamp\"");
++        const char* nx = strstr(c, "\"id\"");
++        long long t = 0;
++        if (ts && (!nx || ts < nx)) { const char* tc = strchr(ts + 11, ':'); if (tc) t = atoll(tc + 1); }
++        if (id < 0 || id >= TR_MAX || (s_set.n && id >= s_set.n)) continue;
++        if (!s_set.unlocked[id] || (t > 0 && t < s_set.when[id])) {
++            if (!s_set.unlocked[id]) got++;
++            s_set.unlocked[id] = 1;
++            s_set.when[id] = t > 0 ? t : 1;
++        }
++    }
 +    free(d);
 +    if (got) printf("[trophy] brought over %d unlock(s) from %s\n", got, path);
 +    return got;
@@ -5523,7 +5488,8 @@ index d956e6dd..99818423 100644
 +#endif
 +    return got;
 +}
-+
+ 
+-    printf("[sceNpTrophy] Loaded trophy data from %s\n", filepath);
 +/* ---------------------------------------------------------------------------
 + * The platinum
 + * -----------------------------------------------------------------------*/
@@ -5531,11 +5497,16 @@ index d956e6dd..99818423 100644
 +{
 +    for (int i = 0; i < s_set.n; i++) if (s_set.t[i].grade == SCE_NP_TROPHY_GRADE_PLATINUM) return i;
 +    return -1;
-+}
-+
+ }
+ 
+-static u32 trophy_count_unlocked(TrophyContext* ctx)
 +/* All the trophies that count towards it unlocked, it not: its id, else -1. */
 +static int platinum_due(void)
-+{
+ {
+-    u32 count = 0;
+-    for (u32 i = 0; i < ctx->total_trophies; i++)
+-        if (ctx->unlocked[i]) count++;
+-    return count;
 +    const int p = platinum_id();
 +    if (p < 0 || s_set.unlocked[p]) return -1;
 +    /* Those whose pid names it (every other one, in A Crack in Time); a set
@@ -5551,25 +5522,19 @@ index d956e6dd..99818423 100644
 +    }
 +    return any ? p : -1;
 +}
- 
--    printf("[sceNpTrophy] Loaded trophy data from %s\n", filepath);
++
 +static int unlocked_count(void)
 +{
 +    int c = 0;
 +    for (int i = 0; i < (s_set.n ? s_set.n : TR_MAX); i++) c += s_set.unlocked[i];
 +    return c;
- }
- 
--static u32 trophy_count_unlocked(TrophyContext* ctx)
++}
++
 +/* ---------------------------------------------------------------------------
 + * The overlay
 + * -----------------------------------------------------------------------*/
 +static void ui_push(void)
- {
--    u32 count = 0;
--    for (u32 i = 0; i < ctx->total_trophies; i++)
--        if (ctx->unlocked[i]) count++;
--    return count;
++{
 +    static rsx_trophy t[RSX_UI_TROPHY_MAX];
 +    const int n = s_set.n < RSX_UI_TROPHY_MAX ? s_set.n : RSX_UI_TROPHY_MAX;
 +    for (int i = 0; i < n; i++) {
@@ -5672,7 +5637,7 @@ index d956e6dd..99818423 100644
  }
  
  s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
-@@ -215,12 +741,7 @@ s32 sceNpTrophyTerm(void)
+@@ -215,12 +706,7 @@ s32 sceNpTrophyTerm(void)
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5686,7 +5651,7 @@ index d956e6dd..99818423 100644
      memset(s_contexts, 0, sizeof(s_contexts));
      memset(s_handles, 0, sizeof(s_handles));
      s_trophy_initialized = 0;
-@@ -239,22 +760,29 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
+@@ -239,22 +725,29 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
  
      if (!context || !commId)
          return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
@@ -5722,7 +5687,7 @@ index d956e6dd..99818423 100644
  }
  
  s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
-@@ -262,12 +790,8 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
+@@ -262,12 +755,8 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5737,7 +5702,7 @@ index d956e6dd..99818423 100644
  
      s_contexts[context].in_use = 0;
      printf("[sceNpTrophy] DestroyContext(ctx=%d)\n", context);
-@@ -291,7 +815,7 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
+@@ -291,7 +780,7 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
          }
      }
  
@@ -5746,7 +5711,7 @@ index d956e6dd..99818423 100644
  }
  
  s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
-@@ -299,9 +823,8 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
+@@ -299,9 +788,8 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5758,7 +5723,7 @@ index d956e6dd..99818423 100644
  
      s_handles[handle].in_use = 0;
      printf("[sceNpTrophy] DestroyHandle(handle=%d)\n", handle);
-@@ -319,26 +842,51 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
+@@ -319,26 +807,51 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5825,7 +5790,7 @@ index d956e6dd..99818423 100644
  
      /* Use the runner's OPD bridge, not the optional code/TOC scaffold entry
       * point. Registration status is synchronous; its terminal notification is
-@@ -347,8 +895,8 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
+@@ -347,8 +860,8 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
      g_ps3_guest_caller(statusCb, (u32)context, SCE_NP_TROPHY_STATUS_INSTALLED,
                         0, 0, arg, 0, 0, 0);
      if (!s_trophy_initialized) return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
@@ -5836,7 +5801,7 @@ index d956e6dd..99818423 100644
      const u64 completion[8] = {(u32)context, SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
                                 0, 0, arg, 0, 0, 0};
      if (cellSysutilQueueGuestCallbackArgs(statusCb, completion) != CELL_OK) {
-@@ -368,22 +916,15 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
+@@ -368,22 +881,15 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5865,7 +5830,7 @@ index d956e6dd..99818423 100644
      printf("[sceNpTrophy] GetRequiredDiskSpace(ctx=%d) -> 1MB\n", context);
      return CELL_OK;
  }
-@@ -398,40 +939,46 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
+@@ -398,40 +904,46 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5936,7 +5901,7 @@ index d956e6dd..99818423 100644
      return CELL_OK;
  }
  
-@@ -446,34 +993,33 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
+@@ -446,34 +958,33 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -5988,7 +5953,7 @@ index d956e6dd..99818423 100644
      }
  
      return CELL_OK;
-@@ -484,44 +1030,39 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
+@@ -484,44 +995,39 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
                              SceNpTrophyId trophyId,
                              SceNpTrophyId* platinumId)
  {
@@ -6057,7 +6022,7 @@ index d956e6dd..99818423 100644
      return CELL_OK;
  }
  
-@@ -535,9 +1076,8 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
+@@ -535,9 +1041,8 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -6069,7 +6034,7 @@ index d956e6dd..99818423 100644
  
      if (!s_contexts[context].registered)
          return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
-@@ -545,19 +1085,14 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
+@@ -545,19 +1050,14 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
      if (!flags || !count)
          return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
  
@@ -6096,7 +6061,7 @@ index d956e6dd..99818423 100644
      return CELL_OK;
  }
  
-@@ -570,9 +1105,8 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
+@@ -570,9 +1070,8 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
      if (!s_trophy_initialized)
          return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
  
@@ -6108,7 +6073,7 @@ index d956e6dd..99818423 100644
  
      if (!s_contexts[context].registered)
          return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED;
-@@ -580,13 +1114,10 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
+@@ -580,13 +1079,10 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
      if (!percentage)
          return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
  
@@ -6755,6 +6720,356 @@ index 2d4a54d4..49dff976 100644
  
  static int  s_boot_checked = 0;
  static u32  s_game_type = CELL_GAME_GAMETYPE_DISC;
+diff --git a/libs/system/cellMsgDialog.c b/libs/system/cellMsgDialog.c
+index ef3fae1e..da1ccdf2 100644
+--- a/libs/system/cellMsgDialog.c
++++ b/libs/system/cellMsgDialog.c
+@@ -2,12 +2,15 @@
+  * ps3recomp - cellMsgDialog HLE implementation
+  *
+  * Prints dialog messages to stdout and queues callbacks for sysutil polling.
+- * No actual UI is rendered.
++ * With a window the host UI also shows the dialog (rsx_host_ui_msg_open) and
++ * the player answers its buttons there; without one, or in a test run, the
++ * dialog is answered by itself as below.
+  */
+ 
+ #include "cellMsgDialog.h"
+ #include "cellSysutil.h"
+ #include "ps3emu/guest_call.h"
++#include "../video/rsx_host_ui.h"   /* the panel the player sees and answers */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -16,6 +19,28 @@
+ #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX too */
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
+ 
++/* The host UI hands the player's answer back as the button values the title expects. */
++_Static_assert(RSX_MSG_YES == CELL_MSGDIALOG_BUTTON_YES && RSX_MSG_OK == CELL_MSGDIALOG_BUTTON_OK &&
++               RSX_MSG_NO == CELL_MSGDIALOG_BUTTON_NO && RSX_MSG_ESCAPE == CELL_MSGDIALOG_BUTTON_ESCAPE,
++               "rsx_host_ui.h RSX_MSG_* must be the CELL_MSGDIALOG_BUTTON_* values");
++
++/* One lock for the state below. Open, Close, Abort and the progress bars come
++ * from the title's threads; the player's answer is collected on whichever
++ * thread polls sysutil (cellMsgDialog_tick). Lock order: this one, then the
++ * host UI's (it never calls back here) and cellSysutil's completion queue. No
++ * guest code runs under it: callbacks are queued for the poll to run. */
++#ifdef _WIN32
++#include <windows.h>
++static SRWLOCK s_md_lock = SRWLOCK_INIT;
++#define MD_LOCK()   AcquireSRWLockExclusive(&s_md_lock)
++#define MD_UNLOCK() ReleaseSRWLockExclusive(&s_md_lock)
++#else
++#include <pthread.h>
++static pthread_mutex_t s_md_lock = PTHREAD_MUTEX_INITIALIZER;
++#define MD_LOCK()   pthread_mutex_lock(&s_md_lock)
++#define MD_UNLOCK() pthread_mutex_unlock(&s_md_lock)
++#endif
++
+ /* Pointer parameters here are GUEST addresses, and the dialog callback is a
+  * guest OPD -- the HLE ABI adapter passes both straight through as guest
+  * values. Printing msgString as a host char* faulted the moment Tokyo Jungle
+@@ -47,6 +72,33 @@ static CellMsgDialogCallback s_callback    = NULL;
+ static void*                 s_userdata    = NULL;
+ static CellMsgDialogType     s_type        = 0;
+ 
++/* The host UI's panel for the dialog (rsx_host_ui_msg_open's id), 0 = none.
++ * It stays up until the title closes or aborts the dialog, opens another, or
++ * the player answers it -- also for a no-button dialog already answered NONE
++ * below: a game error must stay readable, not leave a blank screen (RaCACiT
++ * #169: "Game data has become corrupted" showed as a flat grey screen).
++ * s_waits_player: the player answers its buttons; cellMsgDialog_tick delivers. */
++static int s_ui_id = 0;
++static int s_waits_player = 0;
++
++/* Whether the player answers a dialog's buttons on screen, when there is a
++ * window to show it in. MSGDIALOG_ASK=1: always; =0: never (the auto-answer in
++ * msg_open). Unset: yes, except in runs nobody is there to answer -- test runs
++ * that ignore the controller (PAD_IGNORE_REAL=1) and runs that choose the
++ * auto-answer with MSGDIALOG_ANSWER -- which keep answering by themselves, so
++ * nothing waits on a player who is not there. Called under the lock. */
++static int msg_ask_player(void)
++{
++    static int ask = -1;
++    if (ask < 0) {
++        const char* e = getenv("MSGDIALOG_ASK");
++        const char* ign = getenv("PAD_IGNORE_REAL");
++        if (e && *e) ask = *e != '0';
++        else ask = !(ign && *ign == '1') && !getenv("MSGDIALOG_ANSWER");
++    }
++    return ask;
++}
++
+ /* Deadline for auto-dismissing a no-button dialog; 0 = not armed.
+  *
+  * A BUTTON_TYPE_NONE dialog waits for the title to take it down (see
+@@ -109,16 +161,20 @@ static int msg_offers_to_abort(const char* msg)
+     return 0;
+ }
+ 
+-s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+-                        CellMsgDialogCallback callback, void* userdata,
+-                        void* extParam)
++/* cellMsgDialogOpen2 with the message as host text (NULL: none). Takes the lock. */
++static s32 msg_open(CellMsgDialogType type, const char* text,
++                    CellMsgDialogCallback callback, void* userdata)
+ {
+     printf("[cellMsgDialog] Open2(type=0x%08X, msg='%s')\n",
+-           type, guest_str(msgString));
++           type, text ? text : "<null>");
+ 
++    MD_LOCK();
+     if (s_dialog_open) {
+         printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
+     }
++    /* A new dialog replaces the one on screen, and an answer not yet delivered. */
++    if (s_ui_id) { rsx_host_ui_msg_close(s_ui_id); s_ui_id = 0; }
++    s_waits_player = 0;
+ 
+     s_dialog_open = 1;
+     s_callback    = callback;
+@@ -127,15 +183,32 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+     memset(s_progress, 0, sizeof(s_progress));
+ 
+     /* Print the message so developers can see it */
+-    if (msgString) {
++    if (text) {
+         printf("========================================\n");
+-        printf("[DIALOG] %s\n", guest_str(msgString));
++        printf("[DIALOG] %s\n", text);
+         printf("========================================\n");
+     }
+ 
+     /* Determine button type and auto-respond */
+     u32 button_type = type & 0x00000030;
+     int has_progress = (type & 0x0000F000) != 0;
++    const int has_buttons = button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ||
++                            button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK;
++
++    /* On screen, when there is a window: a no-button notice or a progress bar
++     * is shown and its answer below stays as it was; a dialog with buttons the
++     * player answers, and its callback waits for that (cellMsgDialog_tick). A
++     * dialog with buttons the run answers by itself is not shown. */
++    const int ask = has_buttons && !has_progress && msg_ask_player();
++    if (!has_buttons || has_progress || ask)
++        s_ui_id = rsx_host_ui_msg_open(type, text, ask);
++    if (ask && s_ui_id) {
++        s_waits_player = 1;
++        s_nobutton_deadline = 0;
++        printf("[cellMsgDialog] on screen: waits for the player's answer\n");
++        MD_UNLOCK();
++        return CELL_OK;
++    }
+ 
+     /* A BUTTON_TYPE_NONE dialog is an informational notice with no buttons: on
+      * hardware it stays on screen until the TITLE takes it down with
+@@ -219,7 +292,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+                 else if (e && (e[0] == 'a' || e[0] == 'A')) forced = 2;   /* heuristic */
+                 else                                        forced = 0;   /* always YES (default) */
+             }
+-            int auto_no = (forced == 2) ? msg_offers_to_abort(guest_str(msgString)) : 0;
++            int auto_no = (forced == 2) ? msg_offers_to_abort(text) : 0;
+             int no_ = (forced == 2) ? auto_no : forced;
+             result = no_ ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES;
+             printf("[cellMsgDialog] Auto-responding: %s%s\n", no_ ? "NO" : "YES",
+@@ -237,7 +310,9 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+         if (s_callback) {
+             CellMsgDialogCallback cb = s_callback;
+             s_callback = NULL;
+-            return queue_dialog_callback(cb, result, s_userdata);
++            const s32 r = queue_dialog_callback(cb, result, s_userdata);
++            MD_UNLOCK();
++            return r;
+         }
+     } else {
+         printf("[cellMsgDialog] %s dialog opened (waits for Close/Abort)\n",
+@@ -246,9 +321,26 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+             ? GetTickCount64() + nobutton_grace_ms() : 0;
+     }
+ 
++    MD_UNLOCK();
+     return CELL_OK;
+ }
+ 
++s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
++                        CellMsgDialogCallback callback, void* userdata,
++                        void* extParam)
++{
++    (void)extParam;
++    return msg_open(type, msgString ? guest_str(msgString) : NULL, callback, userdata);
++}
++
++/* The host UI's test script ("dialog <type> <text>"): a dialog opened the way
++ * a title opens one, with host text and no callback, so the player's answer
++ * only reaches the log. */
++int cellMsgDialog_test_open(unsigned type, const char* text)
++{
++    return msg_open(type, text, NULL, NULL);
++}
++
+ /* cellMsgDialogOpen -- the pre-3.40 entry point, identical arguments and
+  * behaviour to Open2 (RPCS3 forwards it the same way). Registering only Open2
+  * meant a title on the older API got the unresolved-NID default and then waited
+@@ -265,20 +357,28 @@ s32 cellMsgDialogClose(float delayMs)
+ {
+     printf("[cellMsgDialog] Close(delay=%.1f ms)\n", delayMs);
+ 
++    MD_LOCK();
++    /* The panel goes even when the dialog is no longer open here: a no-button
++     * dialog was answered NONE when it opened and stays on screen until now. */
++    if (s_ui_id) { rsx_host_ui_msg_close(s_ui_id); s_ui_id = 0; }
++    s_waits_player = 0;
++
+     if (!s_dialog_open) {
++        MD_UNLOCK();
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
+     }
+ 
+     s_dialog_open = 0;
+     s_nobutton_deadline = 0;
+ 
++    s32 r = CELL_OK;
+     if (s_callback) {
+         CellMsgDialogCallback cb = s_callback;
+         s_callback = NULL;
+-        return queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_NONE, s_userdata);
++        r = queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_NONE, s_userdata);
+     }
+-
+-    return CELL_OK;
++    MD_UNLOCK();
++    return r;
+ }
+ 
+ s32 cellMsgDialogAbort(void)
+@@ -288,10 +388,14 @@ s32 cellMsgDialogAbort(void)
+     /* Abort removes a dialog without reporting a button press. It also
+      * succeeds when no dialog is open (RPCS3 documents this as HW-tested).
+      * A queued ESCAPE here can cancel the title's next dialog or operation. */
++    MD_LOCK();
++    if (s_ui_id) { rsx_host_ui_msg_close(s_ui_id); s_ui_id = 0; }
++    s_waits_player = 0;
+     s_dialog_open = 0;
+     s_nobutton_deadline = 0;
+     s_callback = NULL;
+     s_userdata = NULL;
++    MD_UNLOCK();
+ 
+     return CELL_OK;
+ }
+@@ -301,15 +405,22 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
+     if (progressBarIndex >= MAX_PROGRESS_BARS)
+         return CELL_MSGDIALOG_ERROR_PARAM;
+ 
+-    if (!s_dialog_open)
++    MD_LOCK();
++    if (!s_dialog_open) {
++        MD_UNLOCK();
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
++    }
+ 
+     if (msgString) {
+         strncpy(s_progress[progressBarIndex].message, GUEST_PTR(msgString, const char*),
+                 sizeof(s_progress[progressBarIndex].message) - 1);
+         s_progress[progressBarIndex].message[sizeof(s_progress[progressBarIndex].message) - 1] = '\0';
+         printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n", progressBarIndex, guest_str(msgString));
++        if (s_ui_id)
++            rsx_host_ui_msg_progress(s_ui_id, (int)progressBarIndex, (int)s_progress[progressBarIndex].value,
++                                     s_progress[progressBarIndex].message);
+     }
++    MD_UNLOCK();
+ 
+     return CELL_OK;
+ }
+@@ -319,11 +430,16 @@ s32 cellMsgDialogProgressBarReset(u32 progressBarIndex)
+     if (progressBarIndex >= MAX_PROGRESS_BARS)
+         return CELL_MSGDIALOG_ERROR_PARAM;
+ 
+-    if (!s_dialog_open)
++    MD_LOCK();
++    if (!s_dialog_open) {
++        MD_UNLOCK();
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
++    }
+ 
+     s_progress[progressBarIndex].value = 0;
+     printf("[cellMsgDialog] ProgressBar[%u] reset to 0%%\n", progressBarIndex);
++    if (s_ui_id) rsx_host_ui_msg_progress(s_ui_id, (int)progressBarIndex, 0, NULL);
++    MD_UNLOCK();
+ 
+     return CELL_OK;
+ }
+@@ -333,8 +449,11 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
+     if (progressBarIndex >= MAX_PROGRESS_BARS)
+         return CELL_MSGDIALOG_ERROR_PARAM;
+ 
+-    if (!s_dialog_open)
++    MD_LOCK();
++    if (!s_dialog_open) {
++        MD_UNLOCK();
+         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
++    }
+ 
+     s_progress[progressBarIndex].value += delta;
+     if (s_progress[progressBarIndex].value > 100)
+@@ -342,18 +461,46 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
+ 
+     printf("[cellMsgDialog] ProgressBar[%u] = %u%%\n",
+            progressBarIndex, s_progress[progressBarIndex].value);
++    if (s_ui_id)
++        rsx_host_ui_msg_progress(s_ui_id, (int)progressBarIndex, (int)s_progress[progressBarIndex].value, NULL);
++    MD_UNLOCK();
+ 
+     return CELL_OK;
+ }
+ 
+ 
+ /* Called from cellSysutilCheckCallback each time the title polls sysutil.
+- * Dismisses a no-button dialog the title has left open past its grace period;
+- * see s_nobutton_deadline for why this cannot be decided at open time. */
++ * Delivers the player's answer to a dialog on screen, and dismisses a
++ * no-button dialog the title has left open past its grace period; see
++ * s_nobutton_deadline for why this cannot be decided at open time. Either
++ * callback runs on this same poll. */
+ void cellMsgDialog_tick(void)
+ {
+-    if (!s_dialog_open || !s_nobutton_deadline) return;
+-    if (GetTickCount64() < s_nobutton_deadline) return;
++    MD_LOCK();
++    if (s_dialog_open && s_waits_player) {
++        int button = 0;
++        if (rsx_host_ui_msg_answer(s_ui_id, &button)) {
++            printf("[cellMsgDialog] the player answered %s\n",
++                   button == CELL_MSGDIALOG_BUTTON_ESCAPE ? "ESCAPE (Circle)" :
++                   button == CELL_MSGDIALOG_BUTTON_NO ? "NO" :
++                   (s_type & 0x00000030) == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ? "YES" : "OK");
++            rsx_host_ui_msg_close(s_ui_id);
++            s_ui_id = 0;
++            s_waits_player = 0;
++            s_dialog_open = 0;
++            if (s_callback) {
++                CellMsgDialogCallback cb = s_callback;
++                s_callback = NULL;
++                queue_dialog_callback(cb, button, s_userdata);
++            }
++        }
++        MD_UNLOCK();
++        return;
++    }
++    if (!s_dialog_open || !s_nobutton_deadline || GetTickCount64() < s_nobutton_deadline) {
++        MD_UNLOCK();
++        return;
++    }
+     s_nobutton_deadline = 0;
+     s_dialog_open = 0;
+     printf("[cellMsgDialog] no-button dialog auto-dismissed after %u ms\n",
+@@ -363,4 +510,5 @@ void cellMsgDialog_tick(void)
+         s_callback = NULL;
+         queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_NONE, s_userdata);
+     }
++    MD_UNLOCK();
+ }
 diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
 index 1fb1b120..c59355bf 100644
 --- a/libs/system/cellSaveData.c
@@ -7448,6 +7763,206 @@ index 4aeaee66..d8be6fbe 100644
  /* ---------------------------------------------------------------------------
   * Internal: Heap table
   * -----------------------------------------------------------------------*/
+diff --git a/libs/system/tests/test_dialog_abort.c b/libs/system/tests/test_dialog_abort.c
+index 75d488e4..635d90f0 100644
+--- a/libs/system/tests/test_dialog_abort.c
++++ b/libs/system/tests/test_dialog_abort.c
+@@ -15,6 +15,11 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ void np_psnr_pump(void) {}
+ void ps3_np_eula_tick(void) {}
++/* No window: rsx_host_ui_msg_open says so and dialogs answer by themselves. */
++int rsx_host_ui_msg_open(unsigned type, const char* text, int ask) { (void)type; (void)text; (void)ask; return 0; }
++int rsx_host_ui_msg_answer(int id, int* button) { (void)id; (void)button; return 0; }
++void rsx_host_ui_msg_close(int id) { (void)id; }
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg) { (void)id; (void)bar; (void)percent; (void)msg; }
+ 
+ static unsigned failures, calls;
+ static u32 last_opd;
+diff --git a/libs/system/tests/test_dialog_callbacks.c b/libs/system/tests/test_dialog_callbacks.c
+index 51547699..5e0863b3 100644
+--- a/libs/system/tests/test_dialog_callbacks.c
++++ b/libs/system/tests/test_dialog_callbacks.c
+@@ -15,6 +15,11 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ void np_psnr_pump(void) {}
+ void ps3_np_eula_tick(void) {}
++/* No window: rsx_host_ui_msg_open says so and dialogs answer by themselves. */
++int rsx_host_ui_msg_open(unsigned type, const char* text, int ask) { (void)type; (void)text; (void)ask; return 0; }
++int rsx_host_ui_msg_answer(int id, int* button) { (void)id; (void)button; return 0; }
++void rsx_host_ui_msg_close(int id) { (void)id; }
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg) { (void)id; (void)bar; (void)percent; (void)msg; }
+ 
+ static unsigned calls;
+ static int waiting;
+diff --git a/libs/system/tests/test_dialog_player.c b/libs/system/tests/test_dialog_player.c
+new file mode 100644
+index 00000000..aaa6a4f8
+--- /dev/null
++++ b/libs/system/tests/test_dialog_player.c
+@@ -0,0 +1,146 @@
++/* macOS: clang -std=gnu17 -I include libs/system/tests/test_dialog_player.c
++ * libs/system/cellSysutil.c -Wl,-dead_strip -pthread -o /tmp/test_dialog_player && /tmp/test_dialog_player
++ *
++ * A dialog on screen (rsx_host_ui_msg_open, faked here as a window that is
++ * there): the player's answer reaches the title's callback on its next sysutil
++ * poll, and a no-button dialog stays on screen until the title closes it. */
++#include "../cellMsgDialog.c"
++#include <stdlib.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void np_psnr_pump(void) {}
++void ps3_np_eula_tick(void) {}
++
++/* The host UI: a window is there; the test plays the player. */
++static int ui_id, ui_next, ui_shown, ui_ask, ui_answer, ui_bar[2];
++static unsigned ui_type;
++static char ui_text[600];
++int rsx_host_ui_msg_open(unsigned type, const char* text, int ask)
++{
++    ui_id = ++ui_next; ui_shown = 1; ui_ask = ask; ui_answer = 0; ui_type = type;
++    snprintf(ui_text, sizeof ui_text, "%s", text ? text : "");
++    ui_bar[0] = ui_bar[1] = 0;
++    return ui_id;
++}
++int rsx_host_ui_msg_answer(int id, int* button)
++{
++    if (!id || id != ui_id || !ui_answer) return 0;
++    *button = ui_answer; ui_answer = 0;
++    return 1;
++}
++void rsx_host_ui_msg_close(int id) { if (id && id == ui_id) { ui_id = 0; ui_shown = 0; ui_answer = 0; } }
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg)
++{
++    (void)msg;
++    if (id && id == ui_id && bar >= 0 && bar < 2) ui_bar[bar] = percent;
++}
++static void player_presses(int button) { ui_answer = button; ui_shown = 0; ui_ask = 0; }
++
++static unsigned failures, calls;
++static u64 last_result, last_user;
++#define CHECK(expr) do { if (!(expr)) { \
++    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); failures++; \
++} } while (0)
++
++static void callback(u32 opd, u64 result, u64 user, u64 c, u64 d,
++                     u64 e, u64 f, u64 g, u64 h)
++{
++    CHECK(opd == 0x100 && !c && !d && !e && !f && !g && !h);
++    calls++; last_result = result; last_user = user;
++}
++
++int main(void)
++{
++    vm_base = calloc(1, 65536);
++    if (!vm_base) return 2;
++    memcpy(vm_base + 0x200, "Overwrite the save?", 20);
++    memcpy(vm_base + 0x300, "Game data has become corrupted.", 32);
++    g_ps3_guest_caller = callback;
++
++    /* Yes/No: shown and asked; no answer until the player gives one. */
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_SE_TYPE_NORMAL | CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO |
++                             CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO,
++                             (void*)0x200, (void*)0x100, (void*)0x1234, NULL) == CELL_OK);
++    CHECK(ui_shown && ui_ask && !strcmp(ui_text, "Overwrite the save?"));
++    for (int i = 0; i < 5; i++) cellSysutilCheckCallback();
++    CHECK(calls == 0);
++    player_presses(CELL_MSGDIALOG_BUTTON_NO);
++    cellSysutilCheckCallback();
++    CHECK(calls == 1 && last_result == CELL_MSGDIALOG_BUTTON_NO && last_user == 0x1234);
++    CHECK(!ui_id);                                   /* taken off screen */
++    cellSysutilCheckCallback(); CHECK(calls == 1);   /* once */
++    CHECK(cellMsgDialogClose(0) == CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED);
++
++    /* OK, closed with Circle: ESCAPE reaches the title. */
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK, (void*)0x200, (void*)0x100,
++                             (void*)0x55, NULL) == CELL_OK);
++    CHECK(ui_ask);
++    player_presses(CELL_MSGDIALOG_BUTTON_ESCAPE);
++    cellSysutilCheckCallback();
++    CHECK(calls == 2 && last_result == CELL_MSGDIALOG_BUTTON_ESCAPE && last_user == 0x55);
++
++    /* The title closes a yes/no dialog before the player answers: NONE, and
++     * an answer given meanwhile is dropped with the panel. */
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO, (void*)0x200, (void*)0x100,
++                             (void*)0x66, NULL) == CELL_OK);
++    player_presses(CELL_MSGDIALOG_BUTTON_YES);
++    CHECK(cellMsgDialogClose(0) == CELL_OK);
++    cellSysutilCheckCallback();
++    CHECK(calls == 3 && (s32)last_result == CELL_MSGDIALOG_BUTTON_NONE);
++    cellSysutilCheckCallback(); CHECK(calls == 3);
++
++    /* Aborted while asking: no callback, off screen. */
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO, (void*)0x200, (void*)0x100,
++                             (void*)0x77, NULL) == CELL_OK);
++    CHECK(ui_shown);
++    CHECK(cellMsgDialogAbort() == CELL_OK);
++    CHECK(!ui_id);
++    cellSysutilCheckCallback(); CHECK(calls == 3);
++
++    /* No buttons (the v1.2 grey screen's 0x84): answered NONE as before, and
++     * the text stays on screen until the title closes it. */
++    CHECK(cellMsgDialogOpen2(0x84, (void*)0x300, (void*)0x100, (void*)0x88, NULL) == CELL_OK);
++    CHECK(ui_shown && !ui_ask && !strcmp(ui_text, "Game data has become corrupted."));
++    cellSysutilCheckCallback();
++    CHECK(calls == 4 && (s32)last_result == CELL_MSGDIALOG_BUTTON_NONE && last_user == 0x88);
++    for (int i = 0; i < 5; i++) cellSysutilCheckCallback();
++    CHECK(ui_shown && calls == 4);
++    CHECK(cellMsgDialogClose(0) == CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED);   /* as before */
++    CHECK(!ui_shown);
++
++    /* A new dialog replaces the one on screen. */
++    CHECK(cellMsgDialogOpen2(0x84, (void*)0x300, (void*)0x100, (void*)0x88, NULL) == CELL_OK);
++    const int first = ui_id;
++    cellSysutilCheckCallback();
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO, (void*)0x200, (void*)0x100,
++                             (void*)0x99, NULL) == CELL_OK);
++    CHECK(ui_id && ui_id != first && ui_ask);
++    player_presses(CELL_MSGDIALOG_BUTTON_YES);
++    cellSysutilCheckCallback();
++    CHECK(calls == 6 && last_result == CELL_MSGDIALOG_BUTTON_YES && last_user == 0x99);
++
++    /* A progress bar: shown, its value follows, Close takes it down. */
++    CHECK(cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_PROGRESSBAR_SINGLE, (void*)0x300, (void*)0x100,
++                             (void*)0xAA, NULL) == CELL_OK);
++    CHECK(ui_shown && !ui_ask);
++    CHECK(cellMsgDialogProgressBarInc(0, 40) == CELL_OK && ui_bar[0] == 40);
++    CHECK(cellMsgDialogProgressBarInc(0, 90) == CELL_OK && ui_bar[0] == 100);
++    CHECK(cellMsgDialogProgressBarReset(0) == CELL_OK && ui_bar[0] == 0);
++    CHECK(cellMsgDialogClose(0) == CELL_OK && !ui_shown);
++    cellSysutilCheckCallback();
++    CHECK(calls == 7 && (s32)last_result == CELL_MSGDIALOG_BUTTON_NONE);
++
++    free(vm_base);
++    if (failures) return 1;
++    puts("Dialogs on screen: the player's answer reaches the callback; no-button text stays until closed");
++    return 0;
++}
+diff --git a/libs/system/tests/test_sysconf.c b/libs/system/tests/test_sysconf.c
+index 500a1355..7d5f8145 100644
+--- a/libs/system/tests/test_sysconf.c
++++ b/libs/system/tests/test_sysconf.c
+@@ -19,6 +19,11 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ void np_psnr_pump(void) {}
+ void ps3_np_eula_tick(void) {}
++/* No window: rsx_host_ui_msg_open says so and dialogs answer by themselves. */
++int rsx_host_ui_msg_open(unsigned type, const char* text, int ask) { (void)type; (void)text; (void)ask; return 0; }
++int rsx_host_ui_msg_answer(int id, int* button) { (void)id; (void)button; return 0; }
++void rsx_host_ui_msg_close(int id) { (void)id; }
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg) { (void)id; (void)bar; (void)percent; (void)msg; }
+ 
+ static unsigned calls;
+ static u64 last_result, last_user;
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 index f073f327..15ae72c9 100644
 --- a/libs/video/cellGcmSys.c
@@ -18165,10 +18680,10 @@ index b6bf0704..7dc3db15 100644
   * PSO identity should use rsx_fp_structural_hash in buffered mode. */
 diff --git a/libs/video/rsx_host_ui.c b/libs/video/rsx_host_ui.c
 new file mode 100644
-index 00000000..c49b4eb7
+index 00000000..1e4bd45f
 --- /dev/null
 +++ b/libs/video/rsx_host_ui.c
-@@ -0,0 +1,2821 @@
+@@ -0,0 +1,3144 @@
 +/*
 + * ps3recomp - host settings menu and on-screen display. See rsx_host_ui.h.
 + */
@@ -18193,6 +18708,48 @@ index 00000000..c49b4eb7
 +#else
 +#  define RSX_UI_PACE_DEFAULT 0
 +#endif
++
++/* The overlay's font is ASCII: accents folded, typographic marks to plain ones
++ * (the trophies' names and the message dialog's text). */
++void rsx_host_ui_fold_ascii(const char* in, char* out, size_t n, int keep_newlines)
++{
++    static const char* const latin1[64] = {
++        "A","A","A","A","A","A","AE","C","E","E","E","E","I","I","I","I",
++        "D","N","O","O","O","O","O","x","O","U","U","U","U","Y","Th","ss",
++        "a","a","a","a","a","a","ae","c","e","e","e","e","i","i","i","i",
++        "d","n","o","o","o","o","o","/","o","u","u","u","u","y","th","y" };
++    const unsigned char* s = (const unsigned char*)in;
++    size_t k = 0;
++    if (!n) return;
++    while (*s && k + 4 < n) {
++        unsigned cp = *s; int len = 1;
++        if (cp >= 0xF0 && s[1] && s[2] && s[3]) { cp = ((cp & 7) << 18) | ((s[1] & 63) << 12) | ((s[2] & 63) << 6) | (s[3] & 63); len = 4; }
++        else if (cp >= 0xE0 && s[1] && s[2]) { cp = ((cp & 15) << 12) | ((s[1] & 63) << 6) | (s[2] & 63); len = 3; }
++        else if (cp >= 0xC0 && s[1]) { cp = ((cp & 31) << 6) | (s[1] & 63); len = 2; }
++        s += len;
++        char one[2] = { 0, 0 };
++        const char* r = "?";
++        if (cp >= 32 && cp < 127) { one[0] = (char)cp; r = one; }
++        else if (keep_newlines && cp == '\n') r = "\n";
++        else if (keep_newlines && cp == '\r') r = "";
++        else if (cp < 32 || cp == 0xA0) r = " ";
++        else if (cp >= 0xC0 && cp <= 0xFF) r = latin1[cp - 0xC0];
++        else if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A || cp == 0x2032 || cp == 0xB4) r = "'";
++        else if (cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0xAB || cp == 0xBB) r = "\"";
++        else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2212) r = "-";
++        else if (cp == 0x2026) r = "...";
++        else if (cp == 0x152) r = "OE";
++        else if (cp == 0x153) r = "oe";
++        else if (cp == 0xA1 || cp == 0xBF || cp == 0xAD) r = "";
++        else if (cp == 0x2122) r = "(TM)";
++        else if (cp == 0xAE) r = "(R)";
++        else if (cp == 0xA9) r = "(C)";
++        else if (cp == 0xBA || cp == 0xB0) r = "o";
++        else if (cp == 0xAA) r = "a";
++        for (; *r && k + 1 < n; r++) out[k++] = *r;
++    }
++    out[k] = 0;
++}
 +
 +#ifdef RSX_UI_HAVE_SDL
 +#include <SDL2/SDL.h>
@@ -19191,16 +19748,47 @@ index 00000000..c49b4eb7
 +static int sv_up(void) { return __atomic_load_n(&s_sv_active, __ATOMIC_ACQUIRE); }
 +static int sv_event(const SDL_Event* e);
 +
++/* The message dialog (rsx_host_ui_msg_open), under the lock. s_md_shown and
++ * s_md_ask copy s_md.shown and s_md.shown && s_md.ask for the threads that
++ * only ask whether one is up (the pad library, the render loop): md_flags
++ * writes them under the lock after every change to s_md, and SDL's atomic
++ * get and set are full memory barriers. */
++#define MD_LINE  200
++#define MD_LINES 24
++static struct {
++    int id, next_id;              /* the dialog up (0: none), the last id handed out */
++    unsigned type;                /* its CellMsgDialogType bits (MD_* below) */
++    int shown, ask;               /* drawn; the player answers its buttons */
++    int yes;                      /* Yes/No: the highlight is on Yes */
++    int answer;                   /* the player's answer, not yet collected (0: none) */
++    char text[1024];              /* folded to the font's ASCII, line breaks kept */
++    int bar[2];                   /* progress bars, percent */
++    char bar_msg[2][160];
++    int bx0[2], bx1[2], by0, by1, nb;   /* its buttons on screen, target pixels (the mouse) */
++    int held[2];                  /* the left stick is pushed (x, y): one step per push */
++} s_md;
++static SDL_atomic_t s_md_shown, s_md_ask;
++static void md_flags(void) { SDL_AtomicSet(&s_md_shown, s_md.shown); SDL_AtomicSet(&s_md_ask, s_md.shown && s_md.ask); }
++/* CellMsgDialogType bits (libs/system/cellMsgDialog.h) the panel reads. */
++#define MD_SE_NORMAL  0x00000001u     /* clear: an error message */
++#define MD_BUTTONS    0x00000030u
++#define MD_YESNO      0x00000010u
++#define MD_NO_CANCEL  0x00000080u     /* Circle does not close an OK dialog */
++#define MD_CURSOR_NO  0x00000100u     /* the highlight starts on No */
++#define MD_BARS       0x0000F000u
++#define MD_BAR_DOUBLE 0x00002000u
++
 +int rsx_host_ui_capturing(void)
 +{
-+    return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_sv_active, __ATOMIC_ACQUIRE);
++    return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_sv_active, __ATOMIC_ACQUIRE) ||
++           SDL_AtomicGet(&s_md_ask);
 +}
-+int rsx_host_ui_modal(void) { return sv_up(); }
++int rsx_host_ui_modal(void) { return sv_up() || SDL_AtomicGet(&s_md_ask); }
 +int rsx_host_ui_pumps_events(void) { return __atomic_load_n(&s_win_up, __ATOMIC_ACQUIRE); }
 +
 +int rsx_host_ui_visible(void)
 +{
-+    if (s_open || sv_up() || s_tr.pop_n || s_note.on) return 1;
++    if (s_open || sv_up() || s_tr.pop_n || s_note.on || SDL_AtomicGet(&s_md_shown)) return 1;
 +    LOCK(); const int f = s_opt.fps; UNLOCK();
 +    return f;
 +}
@@ -19321,9 +19909,80 @@ index 00000000..c49b4eb7
 +    fprintf(stderr, "[settings] Trophies: hidden trophies' details %s%c", on ? "shown" : "hidden", 10);
 +}
 +
++/* Input while a message dialog waits for the player. Returns 1 when the event
++ * was the dialog's; the rest (F1, F11, the PS button, the touchpad, L3+R3)
++ * goes on as usual, so the Settings menu still opens -- and can quit the game
++ * -- over it. Cross / Enter: the highlighted button. Circle / Esc: No, and on
++ * an OK dialog ESCAPE, as the system reports Circle, unless the title turned
++ * that off (then nothing). */
++static int md_event(const SDL_Event* e)
++{
++    LOCK();
++    if (!s_md.shown || !s_md.ask) { UNLOCK(); return 0; }
++    const int yesno = (s_md.type & MD_BUTTONS) == MD_YESNO;
++    const int enter = yesno ? (s_md.yes ? RSX_MSG_YES : RSX_MSG_NO) : RSX_MSG_OK;
++    const int back = yesno ? RSX_MSG_NO : (s_md.type & MD_NO_CANCEL) ? 0 : RSX_MSG_ESCAPE;
++    int used = 1, b = 0;
++    switch (e->type) {
++    case SDL_KEYDOWN:
++        switch (e->key.keysym.sym) {
++        case SDLK_LEFT: case SDLK_RIGHT: case SDLK_UP: case SDLK_DOWN: case SDLK_TAB:
++        case SDLK_a: case SDLK_d: case SDLK_w: case SDLK_s:
++            if (yesno) s_md.yes = !s_md.yes;
++            break;
++        case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
++            if (e->key.keysym.mod & KMOD_ALT) { used = 0; break; }   /* Alt+Enter: fullscreen */
++            if (!e->key.repeat) b = enter;
++            break;
++        case SDLK_ESCAPE: case SDLK_BACKSPACE: if (!e->key.repeat) b = back; break;
++        default: used = 0; break;
++        }
++        break;
++    case SDL_CONTROLLERBUTTONDOWN:
++        switch (e->cbutton.button) {
++        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
++        case SDL_CONTROLLER_BUTTON_DPAD_UP: case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
++            if (yesno) s_md.yes = !s_md.yes;
++            break;
++        case SDL_CONTROLLER_BUTTON_A: b = enter; break;
++        case SDL_CONTROLLER_BUTTON_B: b = back; break;
++        default: used = 0; break;
++        }
++        break;
++    case SDL_CONTROLLERAXISMOTION: {
++        if (e->caxis.axis != SDL_CONTROLLER_AXIS_LEFTX && e->caxis.axis != SDL_CONTROLLER_AXIS_LEFTY) { used = 0; break; }
++        const int a = e->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY;
++        const int v = e->caxis.value;
++        if (abs(v) < 12000) s_md.held[a] = 0;
++        else if (abs(v) > 20000 && !s_md.held[a]) { s_md.held[a] = 1; if (yesno) s_md.yes = !s_md.yes; }
++        break; }
++    case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: {
++        /* A click off the buttons does nothing: it must not take the mouse for the camera. */
++        const int down = e->type == SDL_MOUSEBUTTONDOWN;
++        const float x = (float)(down ? e->button.x : e->motion.x) * s_hit.sx;
++        const float y = (float)(down ? e->button.y : e->motion.y) * s_hit.sy;
++        int k = -1;
++        for (int i = 0; i < s_md.nb && i < 2; i++)
++            if (x >= (float)s_md.bx0[i] && x < (float)s_md.bx1[i] && y >= (float)s_md.by0 && y < (float)s_md.by1) k = i;
++        if (k >= 0 && yesno) s_md.yes = (k == 0);
++        if (down && k >= 0 && e->button.button == SDL_BUTTON_LEFT) b = yesno ? (k == 0 ? RSX_MSG_YES : RSX_MSG_NO) : RSX_MSG_OK;
++        break; }
++    default: used = 0; break;
++    }
++    const int id = s_md.id;
++    if (b > 0) {   /* the panel goes; cellMsgDialog collects the answer on the title's next sysutil poll */
++        s_md.answer = b; s_md.shown = 0; s_md.ask = 0;
++        md_flags();
++    }
++    UNLOCK();
++    if (b > 0) fprintf(stderr, "[msg dialog] %d answered %s%c", id,
++                       b == RSX_MSG_ESCAPE ? "ESCAPE" : b == RSX_MSG_NO ? "No" : yesno ? "Yes" : "OK", 10);
++    return used;
++}
++
 +int rsx_host_ui_event(const SDL_Event* e)
 +{
-+    if (s_mcap && (sv_up() || s_open)) mouse_capture(0);
++    if (s_mcap && (sv_up() || s_open || SDL_AtomicGet(&s_md_ask))) mouse_capture(0);
 +    if (e->type == SDL_CONTROLLERBUTTONDOWN && pad_repeat_press(e)) return 0;
 +    /* The save screen owns the input while it is up (F11 still works). */
 +    if (sv_up()) {
@@ -19333,6 +19992,9 @@ index 00000000..c49b4eb7
 +        }
 +        if (e->type != SDL_WINDOWEVENT) return sv_event(e);
 +    }
++    /* A message dialog waiting for an answer takes the keys it answers with
++     * (the Settings menu, when open, has them first). */
++    if (!s_open && md_event(e)) return 0;
 +    /* Unsaved changes made outside the menu (a dragged window size). */
 +    if (!s_open && s_dirty_ms && now_ms() - s_dirty_ms > 1000) { settings_save(); s_dirty_ms = 0; }
 +
@@ -20059,6 +20721,19 @@ index 00000000..c49b4eb7
 +    }
 +}
 +
++/* Mouse coordinates arrive in window points; the layout is in pixels. */
++static void hit_scale(void)
++{
++    if (!s_win) return;
++    int ww = 0, wh = 0, dw = 0, dh = 0;
++    SDL_GetWindowSize(s_win, &ww, &wh);
++    SDL_Vulkan_GetDrawableSize(s_win, &dw, &dh);
++    LOCK();
++    s_hit.sx = ww > 0 ? (float)dw / (float)ww : 1.0f;
++    s_hit.sy = wh > 0 ? (float)dh / (float)wh : 1.0f;
++    UNLOCK();
++}
++
 +/* ---------------------------------------------------------------------------
 + * Save data screen (rsx_host_ui_save_pick)
 + *
@@ -20366,16 +21041,7 @@ index 00000000..c49b4eb7
 +        }
 +    }
 +    UNLOCK();
-+
-+    if (s_win) {   /* mouse coordinates arrive in window points */
-+        int ww = 0, wh = 0, dw = 0, dh = 0;
-+        SDL_GetWindowSize(s_win, &ww, &wh);
-+        SDL_Vulkan_GetDrawableSize(s_win, &dw, &dh);
-+        LOCK();
-+        s_hit.sx = ww > 0 ? (float)dw / (float)ww : 1.0f;
-+        s_hit.sy = wh > 0 ? (float)dh / (float)wh : 1.0f;
-+        UNLOCK();
-+    }
++    hit_scale();
 +}
 +
 +/* An icon into its sheet cell, scaled to fit (area average) and flattened
@@ -20444,6 +21110,177 @@ index 00000000..c49b4eb7
 +    LOCK(); __atomic_store_n(&s_sv_active, 0, __ATOMIC_RELEASE); UNLOCK();
 +    fprintf(stderr, "[save ui] chose %d%c", r, 10);
 +    return r;
++}
++
++/* ---------------------------------------------------------------------------
++ * Message dialog (rsx_host_ui_msg_open)
++ *
++ * The save screen's look: a navy panel, its top edge cyan, or red for an
++ * error message. It sits in the band below the notices at the top (a trophy
++ * on the right, display_check's in the centre) and, while it is on, the FPS
++ * counter's graphs at the top left, and is drawn before them, so nothing it
++ * adds covers either.
++ * -------------------------------------------------------------------------*/
++
++/* `s` wrapped to `maxw` pixels into `ln`: at most `max` lines, a break in `s`
++ * starts a new one, a word too long for a line is cut. Returns the count; a
++ * text with more lines than that ends the last one in "...". */
++static int md_wrap(const rsx_ui_font* f, const char* s, float maxw, char ln[][MD_LINE], int max)
++{
++    int n = 0;
++    while (*s) {
++        if (n == max) {
++            char t[MD_LINE + 4];
++            snprintf(t, sizeof t, "%s...", ln[max - 1]);
++            fit_text(f, t, maxw, ln[max - 1], MD_LINE);
++            break;
++        }
++        size_t k = 0, brk = 0;   /* brk: the last space that fits, 0 = none */
++        float w = 0.0f;
++        while (s[k] && s[k] != '\n' && k < MD_LINE - 1) {
++            const unsigned c = (unsigned char)s[k];
++            const float cw = (c >= 32 && c < 127) ? (float)f->g[c - 32].adv : 0.0f;
++            if (w + cw > maxw && k > 0) break;
++            if (c == ' ') brk = k;
++            w += cw; k++;
++        }
++        size_t take = k, skip = k;
++        if (s[k] == '\n') skip = k + 1;
++        else if (s[k] && brk > 0) { take = brk; skip = brk + 1; }
++        memcpy(ln[n], s, take); ln[n][take] = 0;
++        n++;
++        s += skip;
++    }
++    return n;
++}
++
++static void md_build(ui_out* o, int sw, int sh, int fps_on)
++{
++    const rsx_ui_font* f = o->f;
++    const float px = (float)f->px, lh = (float)f->line_h;
++    const uint32_t cyan = rgba(90, 205, 255, 255), white = rgba(240, 244, 250, 255), grey = rgba(150, 160, 178, 255);
++    LOCK();
++    if (!s_md.shown) { UNLOCK(); return; }
++    const unsigned type = s_md.type;
++    const int ask = s_md.ask, yesno = (type & MD_BUTTONS) == MD_YESNO;
++    const int nbars = !(type & MD_BARS) ? 0 : (type & MD_BAR_DOUBLE) ? 2 : 1;
++#ifdef __ANDROID__
++    const char* foot = yesno ? "Left/Right  choose     Cross  select     Circle  No"
++                     : (type & MD_NO_CANCEL) ? "Cross  OK" : "Cross  OK     Circle  close";
++#else
++    const char* foot = yesno ? "Left/Right  choose     Enter / Cross  select     Esc / Circle  No"
++                     : (type & MD_NO_CANCEL) ? "Enter / Cross  OK" : "Enter / Cross  OK     Esc / Circle  close";
++#endif
++    const float pad = px * 1.1f;
++    float pw = px * 34.0f;
++    if (ask && pw < text_w(f, foot) + pad * 2.0f) pw = text_w(f, foot) + pad * 2.0f;
++    if (pw > (float)sw * 0.92f) pw = (float)sw * 0.92f;
++    /* The band: below tr_popup and note_popup (top px * 0.8, at most three
++     * lines and their padding) and, when on, racit_perf_overlay's box. */
++    float top = px * 2.6f + lh * 3.0f;
++    if (fps_on && top < px * 9.3f + lh * 4.0f) top = px * 9.3f + lh * 4.0f;
++    const float bottom = (float)sh - px * 0.8f;
++    const float line_h = lh * 1.05f, bar_h = lh * 2.6f, btn_h = lh * 1.4f;
++    const float fixed = pad * 2.0f + (float)nbars * bar_h + (ask ? lh * 0.9f + btn_h + lh * 1.5f : 0.0f);
++    int maxl = (int)((bottom - top - fixed) / line_h);
++    if (maxl > MD_LINES) maxl = MD_LINES;
++    if (maxl < 1) maxl = 1;
++    char ln[MD_LINES][MD_LINE];
++    const int nl = md_wrap(f, s_md.text, pw - pad * 2.0f, ln, maxl);
++    const float ph = fixed + (float)nl * line_h;
++    float y0 = ((float)sh - ph) * 0.5f;
++    if (y0 + ph > bottom) y0 = bottom - ph;
++    if (y0 < top) y0 = top;
++    const float x0 = ((float)sw - pw) * 0.5f, x1 = x0 + pw;
++
++    if (ask) rect(o, 0, 0, (float)sw, (float)sh, rgba(0, 4, 14, 120));   /* the game waits for the answer */
++    rect(o, x0, y0, x1, y0 + ph, rgba(8, 16, 34, 238));
++    rect(o, x0, y0, x1, y0 + px * 0.16f, (type & MD_SE_NORMAL) ? cyan : rgba(240, 90, 70, 255));
++    rect(o, x0, y0 + ph - px * 0.08f, x1, y0 + ph, rgba(90, 205, 255, 120));
++    float y = y0 + pad;
++    for (int i = 0; i < nl; i++) { text(o, x0 + (pw - text_w(f, ln[i])) * 0.5f, y, ln[i], white); y += line_h; }
++    for (int b = 0; b < nbars; b++) {
++        char pct[16], m[160];
++        const int v = clampi(s_md.bar[b], 0, 100);
++        snprintf(pct, sizeof pct, "%d%%", v);
++        fit_text(f, s_md.bar_msg[b], pw - pad * 3.0f - text_w(f, pct), m, sizeof m);
++        y += lh * 0.4f;
++        text(o, x0 + pad, y, m, grey);
++        text(o, x1 - pad - text_w(f, pct), y, pct, cyan);
++        y += lh * 1.15f;
++        rect(o, x0 + pad, y, x1 - pad, y + lh * 0.55f, rgba(30, 40, 60, 230));
++        rect(o, x0 + pad, y, x0 + pad + (pw - pad * 2.0f) * (float)v / 100.0f, y + lh * 0.55f, cyan);
++        y += lh * 1.05f;
++    }
++    s_md.nb = 0;
++    if (ask) {
++        y += lh * 0.9f;
++        const float bw = px * 5.5f, gap = px * 1.2f;
++        const char* lab[2] = { yesno ? "Yes" : "OK", "No" };
++        s_md.nb = yesno ? 2 : 1;
++        s_md.by0 = (int)y; s_md.by1 = (int)(y + btn_h);
++        for (int k = 0; k < s_md.nb; k++) {
++            const float bx = yesno ? (float)sw * 0.5f + (k == 0 ? -(bw + gap * 0.5f) : gap * 0.5f) : ((float)sw - bw) * 0.5f;
++            const int on = !yesno || (k == 0) == (s_md.yes != 0);
++            rect(o, bx, y, bx + bw, y + btn_h, on ? rgba(30, 120, 200, 230) : rgba(30, 40, 60, 230));
++            text(o, bx + (bw - text_w(f, lab[k])) * 0.5f, y + lh * 0.2f, lab[k], on ? white : grey);
++            s_md.bx0[k] = (int)bx; s_md.bx1[k] = (int)(bx + bw);
++        }
++        y += btn_h;
++        char b[160]; fit_text(f, foot, pw - pad * 2.0f, b, sizeof b);
++        text(o, x0 + (pw - text_w(f, b)) * 0.5f, y + lh * 0.3f, b, grey);
++    }
++    UNLOCK();
++    if (ask) hit_scale();
++}
++
++int rsx_host_ui_msg_open(unsigned type, const char* text, int ask)
++{
++    if (!s_win) return 0;
++    LOCK();
++    if (++s_md.next_id <= 0) s_md.next_id = 1;
++    s_md.id = s_md.next_id;
++    s_md.type = type;
++    s_md.shown = 1; s_md.ask = ask != 0; s_md.answer = 0;
++    s_md.yes = !(type & MD_CURSOR_NO);
++    rsx_host_ui_fold_ascii(text ? text : "", s_md.text, sizeof s_md.text, 1);
++    memset(s_md.bar, 0, sizeof s_md.bar);
++    memset(s_md.bar_msg, 0, sizeof s_md.bar_msg);
++    s_md.nb = 0;
++    const int id = s_md.id;
++    md_flags();
++    UNLOCK();
++    fprintf(stderr, "[msg dialog] %d on screen%s%c", id, ask ? ", waiting for the player" : "", 10);
++    return id;
++}
++
++int rsx_host_ui_msg_answer(int id, int* button)
++{
++    LOCK();
++    const int got = id && id == s_md.id && s_md.answer;
++    if (got) { *button = s_md.answer; s_md.answer = 0; }
++    UNLOCK();
++    return got;
++}
++
++void rsx_host_ui_msg_close(int id)
++{
++    LOCK();
++    const int mine = id && id == s_md.id;
++    if (mine) { s_md.id = 0; s_md.shown = 0; s_md.ask = 0; s_md.answer = 0; md_flags(); }
++    UNLOCK();
++    if (mine) fprintf(stderr, "[msg dialog] %d off screen%c", id, 10);
++}
++
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg)
++{
++    if (bar < 0 || bar > 1) return;
++    LOCK();
++    if (id && id == s_md.id) {
++        s_md.bar[bar] = clampi(percent, 0, 100);
++        if (msg) rsx_host_ui_fold_ascii(msg, s_md.bar_msg[bar], sizeof s_md.bar_msg[bar], 0);
++    }
++    UNLOCK();
 +}
 +
 +/* ---------------------------------------------------------------------------
@@ -20716,6 +21553,7 @@ index 00000000..c49b4eb7
 +    const float px = (float)f->px, lh = (float)f->line_h;
 +
 +    if (sv_up()) { sv_build(&o, sw, sh); return o.n; }
++    if (!s_open) md_build(&o, sw, sh, opt.fps);   /* first: the FPS counter and the notices stay on top */
 +    if (opt.fps && !s_open) racit_perf_overlay(&o, f);
 +    if (!s_open) { tr_popup(&o, sw, sh); note_popup(&o, sw, sh); return o.n; }
 +
@@ -20821,16 +21659,7 @@ index 00000000..c49b4eb7
 +    text(&o, x0 + (pw - text_w(f, l1)) * 0.5f, foot_y + foot_h * 0.17f, l1, rgba(150, 150, 160, 255));
 +    text(&o, x0 + (pw - text_w(f, l2)) * 0.5f, foot_y + foot_h * 0.17f + lh, l2, rgba(150, 150, 160, 255));
 +
-+    /* Mouse coordinates arrive in window points; the layout is in pixels. */
-+    if (s_win) {
-+        int ww = 0, wh = 0, dw = 0, dh = 0;
-+        SDL_GetWindowSize(s_win, &ww, &wh);
-+        SDL_Vulkan_GetDrawableSize(s_win, &dw, &dh);
-+        LOCK();
-+        s_hit.sx = ww > 0 ? (float)dw / (float)ww : 1.0f;
-+        s_hit.sy = wh > 0 ? (float)dh / (float)wh : 1.0f;
-+        UNLOCK();
-+    }
++    hit_scale();
 +    tr_popup(&o, sw, sh);
 +    note_popup(&o, sw, sh);
 +    return o.n;
@@ -20931,6 +21760,11 @@ index 00000000..c49b4eb7
 +        if (sscanf(arg, "%d %d", &dx, &dy) == 2) { LOCK(); s_mdx += dx; s_mdy += dy; s_mtest = 1; UNLOCK(); }
 +    } else if (!strcmp(cmd, "wait")) {
 +        next = t + (unsigned long long)atoi(arg);
++    } else if (!strcmp(cmd, "dialog")) {
++        /* "dialog <type, hex> <text>": a message dialog as the title opens one (no callback). */
++        extern int cellMsgDialog_test_open(unsigned type, const char* text);
++        unsigned type = 0; int nn = 0;
++        if (sscanf(arg, "%x %n", &type, &nn) >= 1) cellMsgDialog_test_open(type, arg + nn);
 +    }
 +}
 +
@@ -20980,6 +21814,10 @@ index 00000000..c49b4eb7
 +int  rsx_host_ui_save_pick(int s, rsx_save_entry* e, int n, int a, int i, int (*d)(const char*))
 +{ (void)s; (void)e; (void)n; (void)a; (void)i; (void)d; return RSX_SAVE_PICK_UNAVAILABLE; }
 +int  rsx_host_ui_modal(void) { return 0; }
++int  rsx_host_ui_msg_open(unsigned type, const char* text, int ask) { (void)type; (void)text; (void)ask; return 0; }
++int  rsx_host_ui_msg_answer(int id, int* button) { (void)id; (void)button; return 0; }
++void rsx_host_ui_msg_close(int id) { (void)id; }
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg) { (void)id; (void)bar; (void)percent; (void)msg; }
 +volatile int g_racacit_kbm_on;
 +int  rsx_host_ui_mouse_take(int* dx, int* dy, int* wheel, unsigned* buttons) { *dx = *dy = *wheel = 0; *buttons = 0; return 0; }
 +int  rsx_host_ui_test_key(int key) { (void)key; return 0; }
@@ -20992,10 +21830,10 @@ index 00000000..c49b4eb7
 +#endif
 diff --git a/libs/video/rsx_host_ui.h b/libs/video/rsx_host_ui.h
 new file mode 100644
-index 00000000..604e8759
+index 00000000..7a23cf02
 --- /dev/null
 +++ b/libs/video/rsx_host_ui.h
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,311 @@
 +/*
 + * ps3recomp - host settings menu and on-screen display (RaCACiT)
 + *
@@ -21025,6 +21863,7 @@ index 00000000..604e8759
 +#ifndef PS3RECOMP_RSX_HOST_UI_H
 +#define PS3RECOMP_RSX_HOST_UI_H
 +
++#include <stddef.h>
 +#include <stdint.h>
 +
 +#ifdef __cplusplus
@@ -21203,9 +22042,40 @@ index 00000000..604e8759
 +int rsx_host_ui_save_pick(int is_save, rsx_save_entry* entries, int n, int allow_new, int initial,
 +                          int (*del)(const char* dir));
 +
-+/* The save screen is up: the render loop keeps presenting while it is,
-+ * even if the game stops flipping. */
++/* The save screen, or a message dialog waiting for the player's answer, is
++ * up: the render loop keeps presenting while it is, even if the game stops
++ * flipping. */
 +int rsx_host_ui_modal(void);
++
++/* ---- Message dialog --------------------------------------------------------
++ * The PS3 draws a message box when a title opens one with cellMsgDialog (an
++ * error, a yes/no question, a progress bar); this is the stand-in: the text in
++ * a centred panel, below the FPS counter and the notices at the top, with Yes
++ * and No or OK for the player to answer and the progress bars. Unlike the save
++ * screen it does not block: cellMsgDialog.c opens it from a guest thread, the
++ * event thread takes the player's answer, and cellMsgDialog collects it on the
++ * title's next sysutil poll, the way the system delivers it.
++ *
++ * `type` holds the CellMsgDialogType bits; `text` is the title's UTF-8 message.
++ * `ask`: the player answers its buttons (0: shown only -- no buttons, or a run
++ * that answers by itself). Returns the dialog's id (> 0), or 0 when there is no
++ * window: the caller answers by itself then. A new dialog replaces the one up. */
++int  rsx_host_ui_msg_open(unsigned type, const char* text, int ask);
++/* The player's answer to dialog `id`, once: 1 and *button = RSX_MSG_* (the
++ * CELL_MSGDIALOG_BUTTON_* values), or 0 while there is none. */
++enum { RSX_MSG_YES = 1, RSX_MSG_OK = 1, RSX_MSG_NO = 2, RSX_MSG_ESCAPE = 3 };
++int  rsx_host_ui_msg_answer(int id, int* button);
++/* Takes dialog `id` off the screen (the title closed or aborted it, or its
++ * answer was delivered); nothing when another dialog has replaced it. */
++void rsx_host_ui_msg_close(int id);
++/* Progress bar `bar` (0 or 1) of dialog `id`: its percentage, and its message
++ * (UTF-8) when `msg` is not NULL. */
++void rsx_host_ui_msg_progress(int id, int bar, int percent, const char* msg);
++
++/* `in` (UTF-8) as the overlay's font can draw it: ASCII, accents folded,
++ * typographic marks to plain ones. `keep_newlines`: line breaks stay ('\n'),
++ * otherwise every control character becomes a space. */
++void rsx_host_ui_fold_ascii(const char* in, char* out, size_t n, int keep_newlines);
 +
 +/* Trophies (sceNpTrophy.c sends them): the game's set as the Settings menu's
 + * Trophies page lists it, and a notice in the corner when one unlocks. Text
@@ -21241,7 +22111,8 @@ index 00000000..604e8759
 + * UP|DOWN|LEFT|RIGHT|ENTER|TAB|PGUP|PGDN", "pad GUIDE|A|B|Y|START|UP|DOWN|
 + * LEFT|RIGHT|LB|RB", "hold <ms> <key name|Mouse1-5>" (held for the game's
 + * keyboard bindings), "mouse <dx> <dy>" (captured-mouse motion), "shot
-+ * <path>" (the next composed frame as a PPM), "wait <ms>". */
++ * <path>" (the next composed frame as a PPM), "wait <ms>", "dialog <type, hex>
++ * <text>" (a message dialog, as cellMsgDialogOpen2 opens one, with no callback). */
 +void rsx_host_ui_poll_script(void);
 +
 +/* A pending "shot" request: copies its path into `out` (render worker). */
