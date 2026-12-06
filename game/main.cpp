@@ -876,11 +876,18 @@ static DWORD WINAPI frame_clock(LPVOID)
                 present_guest_frame();
                 last_flip = fc;
             } else if (rsx_host_ui_modal()) {
-                /* The save screen is up and the game may have stopped
-                 * flipping (its save thread waits on the player): keep the
-                 * last frame and the screen on the window at ~30 Hz. */
-                static ULONGLONG s_last_modal = 0;
-                if (now - s_last_modal >= 33) { s_last_modal = now; rsx_backend_present(); }
+                /* The save screen or a message dialog waits on the player,
+                 * and the game may have stopped flipping meanwhile (its save
+                 * thread waits too): keep the last frame and the screen on the
+                 * window at ~30 Hz. Only once no flip has come for 100 ms: a
+                 * game that goes on flipping already shows the screen, and a
+                 * present between its flips repeats a frame -- the title screen
+                 * stuttered behind a dialog, its FPS counter at 64-72 with a
+                 * jagged frame time. */
+                static ULONGLONG s_last_modal = 0, s_flip_ms = 0;
+                static unsigned s_flip_seen = 0;
+                if (last_flip != s_flip_seen) { s_flip_seen = last_flip; s_flip_ms = now; }
+                if (now - s_flip_ms >= 100 && now - s_last_modal >= 33) { s_last_modal = now; rsx_backend_present(); }
             } else if (fc == 0) {
                 /* Pre-flip presents only keep a fresh window from staying
                  * blank. Every 4 ms is free on the null backend but a full
