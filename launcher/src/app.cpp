@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -80,6 +81,11 @@ static Store* g_games[2];        // A Crack in Time, Into the Nexus
 static Screen scr;
 static int focus = 0;
 static float scroll = 0, scroll_to = 0;
+// The list follows the focused row while the keyboard or a controller moves it; the wheel
+// and the mouse scroll it freely. Until 1.3 it always followed: the wheel moved the list a
+// little and the focused row pulled it back, and pointing at a half-hidden row scrolled the
+// list under the pointer (owner: "the launcher itself scrolls awkwardly").
+static bool follow_focus = true;
 static Overlay ov;
 static Progress* prog = nullptr;
 static std::thread worker;
@@ -136,7 +142,7 @@ static void set_screen(std::function<void()> build)
     focus = 0;
     while (focus < (int)scr.items.size() && !focusable(scr.items[focus])) focus++;
     for (int i = 0; i < (int)scr.items.size(); i++) if (scr.items[i].accent && focusable(scr.items[i])) { focus = i; break; }   // the next step
-    scroll = scroll_to = 0;
+    scroll = scroll_to = 0; follow_focus = true;
     redraw();
 }
 
@@ -1771,6 +1777,9 @@ static void overlay_key(int key)   // VK_LEFT/RIGHT/RETURN/ESCAPE
     }
 }
 
+static Rect right_col();
+static bool focus_visible();
+
 static void key(int vk)
 {
     if (ov.type != Overlay::NONE) { overlay_key(vk); return; }
@@ -1779,6 +1788,22 @@ static void key(int vk)
         else if (vk == VK_ESCAPE) { editing = false; redraw(); }
         return;
     }
+    if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
+        // after the wheel: start from the first (or last) row on screen, not one scrolled away
+        if (!follow_focus && !focus_visible()) {
+            const Rect rc = right_col();
+            const bool up = vk == VK_UP || vk == VK_PRIOR;
+            for (int n = 0; n < (int)scr.items.size(); n++) {
+                const int i = up ? (int)scr.items.size() - 1 - n : n;
+                const Rect& f = scr.items[i].rc;
+                if (focusable(scr.items[i]) && f.t >= rc.t - 1 && f.b <= rc.b + 1) { focus = i; editing = false; break; }
+            }
+            follow_focus = true; redraw();
+            return;
+        }
+        follow_focus = true;
+    }
+    if (vk == VK_HOME || vk == VK_END) follow_focus = true;
     switch (vk) {
     case VK_UP: move_focus(-1); break;
     case VK_DOWN: move_focus(+1); break;
@@ -1873,14 +1898,27 @@ static void layout()
     const Rect rc = right_col();
     float y = rc.t - scroll;
     for (auto& i : scr.items) { const float h = item_h(i); i.rc = { rc.l, y, rc.r, y + h }; y += h + 8; }
-    // keep the focused item in view
-    if (focus >= 0 && focus < (int)scr.items.size()) {
-        const Rect& f = scr.items[focus].rc;
-        if (f.b > rc.b - 4) scroll_to = scroll + (f.b - (rc.b - 4));
-        if (f.t < rc.t + 4) scroll_to = scroll - ((rc.t + 4) - f.t);
-        const float content = y + scroll - rc.t;
-        scroll_to = std::max(0.0f, std::min(scroll_to, std::max(0.0f, content - rc.h())));
+    const float content = scr.items.empty() ? 0 : y - 8 + scroll - rc.t;
+    // keep the focused item (and the headers right above it) in view -- where the list is
+    // going, not where it is: a held key or stick moves faster than the list eases
+    if (follow_focus && focus >= 0 && focus < (int)scr.items.size()) {
+        int top = focus;
+        while (top > 0 && !focusable(scr.items[top - 1])) top--;
+        const float shift = scroll - scroll_to;   // target position = current position + shift
+        const float ft = scr.items[top].rc.t + shift, fb = scr.items[focus].rc.b + shift;
+        if (fb > rc.b - 4) scroll_to += fb - (rc.b - 4);
+        else if (ft < rc.t + 4) scroll_to -= (rc.t + 4) - ft;
     }
+    scroll_to = std::max(0.0f, std::min(scroll_to, std::max(0.0f, content - rc.h() + 4)));
+}
+
+// The focused row is on screen (keyboard/controller moves start from it, not from a row
+// the wheel scrolled away).
+static bool focus_visible()
+{
+    if (focus < 0 || focus >= (int)scr.items.size()) return false;
+    const Rect rc = right_col(), &f = scr.items[focus].rc;
+    return f.t >= rc.t - 1 && f.b <= rc.b + 1;
 }
 
 static void draw_glyph_hint(float x, float cy, int which, const char* text)   // 0 cross, 1 circle, 2 dpad, 3 start
@@ -2138,7 +2176,7 @@ static void switch_game(int k)
     S->reload();
     std::error_code ec;
     if (!S->art_current()) { S->refresh_art(); g.forget_images(); }   // the art of the disc it points at (a wrong pick used to stay)
-    focus = 0; scroll = scroll_to = 0; hover = -1; editing = false;
+    focus = 0; scroll = scroll_to = 0; hover = -1; editing = false; follow_focus = true;
 #ifdef __APPLE__
     SDL_SetWindowTitle((SDL_Window*)g_hwnd, S->prof->full_name);
 #else
@@ -2169,11 +2207,24 @@ static void draw_frame()
 static void paint()
 {
     if (!g.begin()) return;
-    // ease the scroll toward its target
-    scroll += (scroll_to - scroll) * 0.35f;
-    if (fabsf(scroll_to - scroll) < 0.5f) scroll = scroll_to;
+    // ease the scroll toward its target, by time: the same glide at any frame rate (it moved
+    // 35% a frame, and the frames came from a 30 Hz timer that Windows rounds to 31-47 ms)
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
+    last = now;
+    if (scroll != scroll_to) {
+        scroll += (scroll_to - scroll) * (1.0f - expf(-dt * 16.0f));
+        if (fabsf(scroll_to - scroll) < 0.5f) scroll = scroll_to;
+    }
     draw_frame();
     g.end();
+#ifdef _WIN32
+    // a moving list gets a frame every ~16 ms; the 33 ms tick is for the focus glow and the clock
+    static bool fast = false;
+    const bool moving = scroll != scroll_to;
+    if (moving != fast) { fast = moving; SetTimer(g_hwnd, TIMER_TICK, moving ? 15 : 33, nullptr); }
+#endif
 }
 
 // ---- test hook --------------------------------------------------------------------------------------
@@ -2307,7 +2358,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (ov.type == Overlay::CONFIRM) { for (int k = 0; k < 2; k++) if (ov.btn[k].in(x, y) && ov.focus != k) { ov.focus = k; redraw(); } return 0; }
         if (ov.type != Overlay::NONE) return 0;
         const int i = hit_item(x, y);
-        if (i >= 0 && i != hover) { hover = i; if (focus != i) { focus = i; editing = false; } redraw(); }
+        if (i >= 0 && i != hover) { hover = i; if (focus != i) { focus = i; editing = false; follow_focus = false; } redraw(); }
         if (i < 0) hover = -1;
         return 0; }
     case WM_LBUTTONUP: {
@@ -2331,7 +2382,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MBUTTONUP: case WM_XBUTTONUP: s_swallow_up = false; break;
     case WM_MOUSEWHEEL:
         if (ov.type == Overlay::CAPTURE) { capture_done(GET_WHEEL_DELTA_WPARAM(w) > 0 ? "WheelUp" : "WheelDown"); return 0; }
-        if (ov.type == Overlay::NONE) { scroll_to -= GET_WHEEL_DELTA_WPARAM(w) / 120.0f * 90.0f; if (scroll_to < 0) scroll_to = 0; redraw(); }
+        if (ov.type == Overlay::NONE) {   // layout() keeps it within the list
+            follow_focus = false; hover = -1;
+            scroll_to -= GET_WHEEL_DELTA_WPARAM(w) / 120.0f * 90.0f; if (scroll_to < 0) scroll_to = 0; redraw();
+        }
         return 0;
 #ifdef _WIN32
     case WM_APP_PAD:   // from the controller thread
