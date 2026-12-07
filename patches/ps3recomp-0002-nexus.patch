@@ -1732,7 +1732,7 @@ index 9684667..e5a10f1 100644
  /* NID: 0xDB23E867 (disambiguation by context) */
  s32 cellGcmUnmapEaIoAddress(u32 ea);
 diff --git a/libs/video/rsx_be_proxy.c b/libs/video/rsx_be_proxy.c
-index 7b32a3f..504668c 100644
+index 7b32a3f..497b5cd 100644
 --- a/libs/video/rsx_be_proxy.c
 +++ b/libs/video/rsx_be_proxy.c
 @@ -45,7 +45,7 @@ enum {
@@ -1884,7 +1884,18 @@ index 7b32a3f..504668c 100644
      default: break;
      }
  }
-@@ -749,6 +829,8 @@ static void p_depth_bias(void* user, float units, float factor)
+@@ -462,7 +542,9 @@ static void px_worker_loop(void)
+             /* Briefly spin (batches arrive microseconds apart), then sleep. Under 16 CPU
+              * threads, more briefly: this was 40% of the worker's time, a CPU the others need. */
+             static int s_spin = -1;
+-            if (s_spin < 0) { extern int racacit_few_cpus(void); s_spin = racacit_few_cpus() ? 300 : 2000; }
++            /* 3.6 us or 24 us: the old 300 / 2000 pauses on the dev PC, in this CPU's pauses (RACiT v125). */
++            if (s_spin < 0) { extern int racacit_few_cpus(void); extern unsigned racacit_spin_count(unsigned, unsigned);
++                              s_spin = (int)(racacit_few_cpus() ? racacit_spin_count(300, 3600) : racacit_spin_count(2000, 24000)); }
+             for (int i = 0; i < s_spin && r == w; i++) { YieldProcessor(); w = atomic_load_explicit(&s_w, memory_order_acquire); }
+             if (r == w) {
+                 AcquireSRWLockExclusive(&s_lk);
+@@ -749,6 +831,8 @@ static void p_depth_bias(void* user, float units, float factor)
      sent = 1; lu = units; lf = factor;
      PX_SIMPLE(OP_DEPTH_BIAS, r_bias, units, factor);
  }
@@ -1893,7 +1904,7 @@ index 7b32a3f..504668c 100644
  static void p_blend_color(void* user, const float* rgba)
  {
      (void)user;
-@@ -788,6 +870,12 @@ static void p_present(void* user, u32 s)
+@@ -788,6 +872,12 @@ static void p_present(void* user, u32 s)
          ReleaseSRWLockExclusive(&s_lk);
          if (s_stats > 0) { st_thr++; st_thr_us += px_us() - t0; }
      }
@@ -1906,7 +1917,7 @@ index 7b32a3f..504668c 100644
      static unsigned n_presents; static unsigned long long t_last;
      if (s_stats > 0 && ++n_presents % 240u == 0) {
          const unsigned long long now = px_us(), span = t_last ? now - t_last : 1;
-@@ -872,6 +960,7 @@ const rsx_draw_backend* rsx_be_proxy_wrap(const rsx_draw_backend* real)
+@@ -872,6 +962,7 @@ const rsx_draw_backend* rsx_be_proxy_wrap(const rsx_draw_backend* real)
          .bind_vs_constants_delta = p_vs_delta,
          .set_depth_bias = real->set_depth_bias ? p_depth_bias : NULL,
          .set_blend_color = real->set_blend_color ? p_blend_color : NULL,
@@ -2031,7 +2042,7 @@ index 6132681..4840992 100644
  
  /* ---- lifecycle -------------------------------------------------------- */
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index 1aa5414..d6e7e9b 100644
+index 1aa5414..1f646f6 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -12,6 +12,9 @@
@@ -2428,8 +2439,9 @@ index 1aa5414..d6e7e9b 100644
                  eng_geom_entry* x = &s_geom[i];
 -                if (x->state == 2 && x != e && x->frame + 300u < g.frames) { eng_geom_free(x); x->state = 0; s_geom_swept++; }
 +                if (x->state == 2 && x != e && x->frame + 300u < g.frames) { eng_geom_free(x); x->state = 0; eng_geom_tag(x); s_geom_swept++; }
-+            }
-+        }
+             }
+         }
+-        if (s_geom_bytes + need <= ENG_GEOM_BUDGET && vbytes) {
 +        /* Straight to the GPU side from this draw's converted data (the upload
 +         * copies it out, as it did from the copies below): a promotion used to
 +         * malloc two buffers, copy into them, upload and free them at once --
@@ -2447,9 +2459,8 @@ index 1aa5414..d6e7e9b 100644
 +                s_geom_bytes += need;
 +                e->state = 2;
 +                e->gpu = direct;
-             }
-         }
--        if (s_geom_bytes + need <= ENG_GEOM_BUDGET && vbytes) {
++            }
++        }
 +        if (!direct && s_geom_bytes + need <= ENG_GEOM_BUDGET && vbytes) {
              e->verts = (u8*)malloc(vbytes);
              e->indices = o->indices ? (u32*)malloc((size_t)o->n_draw * 4u) : NULL;
@@ -2643,22 +2654,24 @@ index 1aa5414..d6e7e9b 100644
            } }
      }
      return mask;
-@@ -4394,19 +4695,24 @@ static void eng_stage_report(void)
+@@ -4394,19 +4695,25 @@ static void eng_stage_report(void)
                g_rsx_ww_polls, (double)g_rsx_ww_poll_us / 1000.0, g_rsx_ww_pages,
                (unsigned long long)s_tex_ww_skips, (unsigned long long)s_geom_ww_skips, 10);
        extern unsigned long long g_rsx_ww_heap_us, g_rsx_ww_heap_polls, g_rsx_ww_range_us[3];
 -      extern unsigned rsx_ww_heap_span_mb(void);
 -      fprintf(stderr, "[rsx engine] write watch split: %llu heap polls %.1f ms (span %u MB); full polls by range %.1f / %.1f / %.1f ms%c",
 -              g_rsx_ww_heap_polls, (double)g_rsx_ww_heap_us / 1000.0, rsx_ww_heap_span_mb(), (double)g_rsx_ww_range_us[0] / 1000.0,
+-              (double)g_rsx_ww_range_us[1] / 1000.0, (double)g_rsx_ww_range_us[2] / 1000.0, 10);
 +      extern unsigned rsx_ww_heap_span_mb(void), rsx_ww_heap_polled_mb(void), rsx_ww_heap_runs(void);
-+      extern unsigned long long g_rsx_ww_spu_puts, g_rsx_ww_spu_pages, g_rsx_ww_bumps;
-+      fprintf(stderr, "[rsx engine] write watch split: %llu heap polls %.1f ms (span %u MB, written pieces %u MB in %u runs); %llu semaphore epochs without a poll, SPU PUTs stamped %llu (%llu pages); full polls by range %.1f / %.1f / %.1f ms%c",
++      extern unsigned long long g_rsx_ww_spu_puts, g_rsx_ww_spu_pages, g_rsx_ww_bumps, g_rsx_ww_demand_pulls;
++      /* "span" is the heap's chunks in the interest set when RACACIT_WW_INTEREST is on (the default). */
++      fprintf(stderr, "[rsx engine] write watch split: %llu heap polls %.1f ms (span %u MB, written pieces %u MB in %u runs); %llu semaphore epochs without a poll, SPU PUTs stamped %llu (%llu pages); full polls by range %.1f / %.1f / %.1f ms; %llu chunks read at their first check%c",
 +              g_rsx_ww_heap_polls, (double)g_rsx_ww_heap_us / 1000.0, rsx_ww_heap_span_mb(), rsx_ww_heap_polled_mb(), rsx_ww_heap_runs(),
 +              g_rsx_ww_bumps, g_rsx_ww_spu_puts, g_rsx_ww_spu_pages,
 +              (double)g_rsx_ww_range_us[0] / 1000.0,
-               (double)g_rsx_ww_range_us[1] / 1000.0, (double)g_rsx_ww_range_us[2] / 1000.0, 10);
++              (double)g_rsx_ww_range_us[1] / 1000.0, (double)g_rsx_ww_range_us[2] / 1000.0, g_rsx_ww_demand_pulls, 10);
        g_rsx_ww_heap_us = g_rsx_ww_heap_polls = g_rsx_ww_range_us[0] = g_rsx_ww_range_us[1] = g_rsx_ww_range_us[2] = 0;
-+      g_rsx_ww_bumps = g_rsx_ww_spu_puts = g_rsx_ww_spu_pages = 0;
++      g_rsx_ww_bumps = g_rsx_ww_spu_puts = g_rsx_ww_spu_pages = g_rsx_ww_demand_pulls = 0;
        g_rsx_ww_polls = g_rsx_ww_poll_us = g_rsx_ww_pages = 0; s_tex_ww_skips = s_geom_ww_skips = 0; }
      fprintf(stderr, "[rsx engine] depth snapshots %llu, depth-as-colour builds %llu, unit memo hits %llu%c",
              (unsigned long long)s_snap_builds, (unsigned long long)s_ascolor_builds, (unsigned long long)s_memo_hits, 10);
@@ -2673,7 +2686,7 @@ index 1aa5414..d6e7e9b 100644
      memset(s_tsub, 0, sizeof s_tsub); s_tsub_n = 0;
      /* RSX_ENG_LIST_DUMP=1: what fills the surface and depth lists (once). */
      { static int done = 0;
-@@ -4442,6 +4748,13 @@ static int eng_draw_diag(void)
+@@ -4442,6 +4749,13 @@ static int eng_draw_diag(void)
      return on;
  }
  
@@ -2687,7 +2700,7 @@ index 1aa5414..d6e7e9b 100644
  static void sink_end(void* user, const rsx_dispatch* r)
  {
      u64 _st = eng_tsc();
-@@ -4449,6 +4762,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4449,6 +4763,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
      s_sink_calls++;
      (void)user; (void)r;
      if (!g.ready || !dc.n_packets) return;
@@ -2696,7 +2709,7 @@ index 1aa5414..d6e7e9b 100644
  
      const u32 prim = g.rsx.current_primitive;
      /* Alpha test on with NEVER: every fragment fails it, and a failed
-@@ -4466,7 +4781,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4466,7 +4782,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
       * v85; the cause was not found: remap, condition codes and vertex data
       * all read as the hardware documents them). This exact draw is skipped;
       * the subtitle text is a different draw. */
@@ -2709,7 +2722,7 @@ index 1aa5414..d6e7e9b 100644
        rsx_dsp_texture t0; rsx_dsp_get_texture(&g.rsx, 0, &t0);
        if (t0.enabled && t0.location == 0u && t0.offset == 0u && (t0.format & 0x9Fu) == 0x86u &&
            t0.width == 16u && t0.height == 16u && (t0.remap & 0xFFFFu) == 0x55FFu) {
-@@ -4518,6 +4837,21 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4518,6 +4838,21 @@ static void sink_end(void* user, const rsx_dispatch* r)
            if (s_dbg & 64) rs.color_mask = 0x01010101u;
            if (s_dbg & 128) rs.depth_func = 0x0207u;   /* depth test ALWAYS: writes kept, every draw's depth seen */
        } }
@@ -2731,7 +2744,7 @@ index 1aa5414..d6e7e9b 100644
  
      u32 targets[RSX_BE_MAX_COLOR_TARGETS];
      const u32 n_targets = eng_current_target_set(targets);
-@@ -4595,6 +4929,24 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4595,6 +4930,24 @@ static void sink_end(void* user, const rsx_dispatch* r)
                                            n_targets, &pipeline_is_fixed);
      STAGE(3);
      u64 _ct = _st;
@@ -2756,7 +2769,7 @@ index 1aa5414..d6e7e9b 100644
      if (!pipeline) { ENG_DROP(7); return; }
      ENG_DROP(8);                                   /* not a drop: reached the backend */
  
-@@ -4624,6 +4976,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4624,6 +4977,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
      if (s_dbias_host < 0) s_dbias_host = getenv("RSX_ENG_DBIAS_HOST") ? 1 : 0;
      if (!s_dbias_host && rs.poly_bias != 0.0f)
          xf[6] += rs.poly_bias * (sf.depth_format == 1 ? (1.0f / 65536.0f) : (1.0f / 16777216.0f));
@@ -2764,7 +2777,7 @@ index 1aa5414..d6e7e9b 100644
      /* Only the slots uploaded since the last draw: g.vp_cb keeps the rest.
       * The whole 8 KB block per draw was most of the RSX thread's memcpy. */
      if (g.rsx.const_dirty_hi > g.rsx.const_dirty_lo) {
-@@ -4814,6 +5167,23 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4814,6 +5168,23 @@ static void sink_end(void* user, const rsx_dispatch* r)
            for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++)
                if ((tex_mask >> u) & 1u)
                    fprintf(stderr, "[rsx trace]     texp%u sub %.4f %.4f reint 0x%X%c", u, s_tex_sub[u][0], s_tex_sub[u][1], s_tex_reint[u], 10);
@@ -2788,7 +2801,7 @@ index 1aa5414..d6e7e9b 100644
        } }
      }
  
-@@ -4856,6 +5226,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4856,6 +5227,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
               * character. A signed read of gamma-packed bytes means nothing,
               * so this cannot change a pass that reads colour. */
              if (((s_tm_biased >> u) & 1u) && ((s_tex_srgb_src >> u) & 1u)) gam |= 7u;
@@ -2800,7 +2813,7 @@ index 1aa5414..d6e7e9b 100644
              tp[2] = s_tex_reint[u] ? (float)s_tex_reint[u] : (float)gam;
              tp[3] = (float)((s_tm_biased >> u) & 1u);
          }
-@@ -4976,6 +5351,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4976,6 +5352,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
      STAGE(4);
      g.surfaces[target].draws_since_present++;
      g.surfaces[target].last_clip = (sf.clip_w << 16) | sf.clip_h;
@@ -2810,7 +2823,7 @@ index 1aa5414..d6e7e9b 100644
      if (geo.vb)
          g.be->draw_cached_vi(g.be->user, topology, geo.gpu, geo.n_upload, layout.stride, geo.indices, n_draw, geo.vofs);
      else if (geo.gpu && g.be->draw_cached)
-@@ -4983,6 +5361,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4983,6 +5362,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
      else
          g.be->draw(g.be->user, topology, geo.verts, geo.n_upload, layout.stride,
                     geo.indices, indexed ? n_draw : 0);
@@ -2818,7 +2831,7 @@ index 1aa5414..d6e7e9b 100644
      STAGE(5);
      s_hf.draws++; s_hf.sink_cyc += eng_hf_tsc() - hf0_;
      if (__builtin_expect(eng_draw_diag(), 0)) {   /* the per-draw diagnostics below, all off unless asked for */
-@@ -4998,7 +5377,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4998,7 +5378,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
            if (gf) { fclose(gf); remove(gate); log_frame = g.frames + 1u; nd = 0;
                      fprintf(stderr, "[framelog] armed for frame %u%c", log_frame, 10); }
        }
@@ -2828,7 +2841,7 @@ index 1aa5414..d6e7e9b 100644
            char line[2000];
            int p = snprintf(line, sizeof line, "[framelog] f%u d%u prim %u n %u tgt %u:%08X %ux%u fmt %d cm %X z %08X pipe %016llx |",
                             g.frames, nd++, (unsigned)prim, n_draw, g.surfaces[target].location, g.surfaces[target].offset,
-@@ -5282,6 +5662,45 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -5282,6 +5663,45 @@ static void sink_end(void* user, const rsx_dispatch* r)
      s_n_own_read = 0;
  }
  
@@ -2874,7 +2887,7 @@ index 1aa5414..d6e7e9b 100644
  static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
  {
      (void)user; (void)r;
-@@ -5295,8 +5714,25 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+@@ -5295,8 +5715,25 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                    g.frames, mask, rsx_dsp_clear_color(&g.rsx), rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR),
                    n_targets ? g.surfaces[targets[0]].offset : 0u, n_targets,
                    n_targets ? g.surfaces[targets[0]].w : 0u, n_targets ? g.surfaces[targets[0]].h : 0u,
@@ -2901,7 +2914,7 @@ index 1aa5414..d6e7e9b 100644
  
      if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G |
                  RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) {
-@@ -5310,8 +5746,28 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+@@ -5310,8 +5747,28 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
          /* Every target the set names, not only A: a deferred pass clears its
           * whole G-buffer in one CLEAR_SURFACE, and B, C and D would otherwise
           * keep whatever the last frame left in them. */
@@ -2931,8 +2944,132 @@ index 1aa5414..d6e7e9b 100644
              g.surfaces[targets[i]].last_write = ++g.surf_serial;
              g.surfaces[targets[i]].ww_epoch = rsx_ww_epoch();   /* eng_surface_overwritten */
          }
-@@ -5851,7 +6307,41 @@ static void eng_budget_enforce(void)
-         n_z_ev += eng_zdepth_shadow_sweep(s_frame_serial_hist[(g.frames - 2u) & 63u]);
+@@ -5688,6 +6145,13 @@ static int eng_lru_cmp(const void* a, const void* b)
+  * back. */
+ volatile int g_rsx_vram_pressure;
+ 
++/* Where a slow budget pass went (the [present-slow] line): textures, colour,
++ * depth, in us, and how many of each it dropped. */
++static unsigned long long s_be_us[3]; static u32 s_be_n[3];
++/* Inside those: release calls (textures, colour, depth), colour write-backs
++ * (readbacks: a GPU wait each) and their count; whether it was a pressure pass. */
++static unsigned long long s_be_rel_us[3], s_be_wb_us; static u32 s_be_wb_n; static int s_be_pressure;
++
+ static void eng_budget_enforce(void)
+ {
+     static u64 tex_budget, rt_budget, z_budget; static u32 tex_max; static int memlog = -1;
+@@ -5736,6 +6200,33 @@ static void eng_budget_enforce(void)
+         static u32 logs;
+         if (logs < 16) { logs++; fprintf(stderr, "[rsx mem] frame %u: video memory ran out: evicting below the budgets%c", g.frames, 10); }
+     }
++    extern unsigned long long ps3_qpc_us(void);
++    const unsigned long long be0 = ps3_qpc_us();
++    s_be_n[0] = s_be_n[1] = s_be_n[2] = 0;
++    s_be_rel_us[0] = s_be_rel_us[1] = s_be_rel_us[2] = s_be_wb_us = 0; s_be_wb_n = 0; s_be_pressure = pressure;
++    /* A pressure pass writes no colour target back. Each write-back is a
++     * readback: the front waits for the backend worker to replay every queued
++     * frame (up to two) and then for the GPU. The owner's v108 Yerek
++     * (2026-12-06) made one, of a 512x600 target idle for minutes, in a
++     * ~20k-draw scene: a 71 ms budget pass and a 113 ms game frame; the same
++     * pass without one takes under a millisecond (HANDOFF 5w). Such a target
++     * stays until an ordinary pass over the budget, or the hard limit.
++     * RSX_ENG_PRESSURE_WB=1: as before. RSX_ENG_PRESSURE_WB_PROBE=1 (test):
++     * each pressure pass times one readback of the shown target, what a
++     * write-back costs in that scene. */
++    static int s_pwb = -1, s_pwb_probe;
++    if (s_pwb < 0) { const char* e = getenv("RSX_ENG_PRESSURE_WB"); s_pwb = e && *e == '1';
++                     e = getenv("RSX_ENG_PRESSURE_WB_PROBE"); s_pwb_probe = e && *e == '1'; }
++    unsigned long long probe_us = 0;
++    if (pressure && s_pwb_probe && g.be->readback && g.last_present_surface < g.n_surfaces &&
++        g.surfaces[g.last_present_surface].handle) {
++        const eng_surface* ps = &g.surfaces[g.last_present_surface];
++        const u32 w = ps->w < 512u ? ps->w : 512u, h = ps->h < 512u ? ps->h : 512u;
++        u8* px = (u8*)malloc((size_t)w * h * 4u);
++        if (px) { const unsigned long long w0 = ps3_qpc_us();
++                  g.be->readback(g.be->user, ps->handle, 0, 0, w, h, px, w * 4u);
++                  probe_us = ps3_qpc_us() - w0; s_be_wb_us += probe_us; s_be_wb_n++; free(px); }
++    }
+ 
+     /* Textures. */
+     u64 tex_bytes = 0;
+@@ -5756,12 +6247,14 @@ static void eng_budget_enforce(void)
+             static u8 drop[ENG_MAX_TEXTURES];
+             memset(drop, 0, sizeof drop);
+             u32 left = g.n_textures, k = 0;
++            const unsigned long long r0 = ps3_qpc_us();
+             for (; k < n && (tex_bytes > tgt_b || left > tgt_n); k++) {
+                 eng_texture* e = &g.textures[lru[k].idx];
+                 eng_tex_gone(e);
+                 if (e->handle) { g.be->texture_release(g.be->user, e->handle); tex_bytes -= e->span; }
+                 drop[lru[k].idx] = 1; left--;
+             }
++            s_be_rel_us[0] += ps3_qpc_us() - r0;
+             if (!k) continue;
+             u32 j = 0;
+             for (u32 i = 0; i < g.n_textures; i++) if (!drop[i]) { if (j != i) g.textures[j] = g.textures[i]; j++; }
+@@ -5769,7 +6262,7 @@ static void eng_budget_enforce(void)
+              * down; an append must find empty slots there. */
+             memset(&g.textures[j], 0, (size_t)(g.n_textures - j) * sizeof g.textures[0]);
+             g.n_textures = j;
+-            n_tex_ev += k;
++            n_tex_ev += k; s_be_n[0] += k;
+             eng_tex_index_rebuild();
+             g.bind_epoch++;
+         }
+@@ -5792,6 +6285,7 @@ static void eng_budget_enforce(void)
+      * RSX_ENG_DEAD_SWEEP=0: only over the budgets, as before. */
+     static int s_dead_sweep = -1;
+     if (s_dead_sweep < 0) { const char* e = getenv("RSX_ENG_DEAD_SWEEP"); s_dead_sweep = !(e && *e == '0'); }
++    const unsigned long long be1 = ps3_qpc_us();
+     static u32 s_rt_scan, s_z_scan;
+     u64 rt_bytes = 0;
+     for (u32 i = 0; i < g.n_surfaces; i++) if (g.surfaces[i].handle) rt_bytes += eng_surface_bytes(&g.surfaces[i]);
+@@ -5809,7 +6303,7 @@ static void eng_budget_enforce(void)
+             if (!s->color_written || eng_superseded(s->location, s->offset, eng_surface_span(s), s->last_write, s) ||
+                 eng_surface_overwritten(i)) tier = 0;
+             else if (rt_sweep) continue;
+-            else if (eng_surface_writes_back(s)) tier = 1;
++            else if (eng_surface_writes_back(s) && (!pressure || s_pwb)) tier = 1;
+             else if (rt_bytes > rt_hard) tier = 2;
+             else continue;
+             lru[n].key = (tier << 60) | (s->last_use & ((1ull << 60) - 1u)); lru[n].idx = i; n++;
+@@ -5822,9 +6316,16 @@ static void eng_budget_enforce(void)
+             const u32 i = lru[k].idx;
+             /* Tier 0 loses nothing and is not written back (a superseded
+              * target's pixels are older than what was drawn over them). */
+-            if ((lru[k].key >> 60) && eng_surface_retire(i)) continue;   /* pixels not saved: keep it */
++            if (lru[k].key >> 60) {
++                const unsigned long long w0 = ps3_qpc_us();
++                const int keep = eng_surface_retire(i);
++                s_be_wb_us += ps3_qpc_us() - w0; s_be_wb_n++;
++                if (keep) continue;                                      /* pixels not saved: keep it */
++            }
+             rt_bytes -= eng_surface_bytes(&g.surfaces[i]);
+-            g.be->color_target_release(g.be->user, g.surfaces[i].handle);
++            { const unsigned long long r0 = ps3_qpc_us();
++              g.be->color_target_release(g.be->user, g.surfaces[i].handle);
++              s_be_rel_us[1] += ps3_qpc_us() - r0; }
+             drop[i] = 1; ev++;
+         }
+         if (ev) {
+@@ -5841,17 +6342,54 @@ static void eng_budget_enforce(void)
+              * VK_ERROR_DEVICE_LOST). */
+             memset(&g.surfaces[j], 0, (size_t)(g.n_surfaces - j) * sizeof g.surfaces[0]);
+             g.n_surfaces = j; g.last_present_surface = lp;
+-            n_rt_ev += ev;
++            n_rt_ev += ev; s_be_n[1] += ev;
+             g.addr_dirty = 1;
+             g.bind_epoch++;
+         }
+     }
+ 
+-    if (s_dead_sweep && g_rsx_shadow_scale > g_rsx_res_scale && !(g.frames & 1u))
+-        n_z_ev += eng_zdepth_shadow_sweep(s_frame_serial_hist[(g.frames - 2u) & 63u]);
++    const unsigned long long be2 = ps3_qpc_us();
++    if (s_dead_sweep && g_rsx_shadow_scale > g_rsx_res_scale && !(g.frames & 1u)) {
++        const u32 sw = eng_zdepth_shadow_sweep(s_frame_serial_hist[(g.frames - 2u) & 63u]);
++        n_z_ev += sw; s_be_n[2] += sw;
++    }
      u64 z_bytes = 0;
      for (u32 i = 0; i < g.n_zdepths; i++) if (g.zdepths[i].handle) z_bytes += eng_zdepth_bytes(&g.zdepths[i]);
 -    const u64 z_hard = z_budget * 2u;
@@ -2974,7 +3111,7 @@ index 1aa5414..d6e7e9b 100644
      const int z_sweep = s_dead_sweep && !pressure && z_bytes <= z_budget && g.frames - s_z_scan >= 60u;
      if ((z_bytes > z_budget && (z_bytes > z_hard || g.frames - s_z_scan >= 30u)) || (pressure && z_bytes) || z_sweep) {
          s_z_scan = g.frames;
-@@ -5860,9 +6350,11 @@ static void eng_budget_enforce(void)
+@@ -5860,9 +6398,11 @@ static void eng_budget_enforce(void)
          u32 n = 0;
          for (u32 i = 0; i < g.n_zdepths; i++) {
              const eng_zdepth* z = &g.zdepths[i];
@@ -2988,7 +3125,38 @@ index 1aa5414..d6e7e9b 100644
              else if (z_sweep) continue;
              else if (z_bytes > z_hard) tier = 1;
              else continue;
-@@ -5904,6 +6396,7 @@ static void eng_budget_enforce(void)
+@@ -5872,6 +6412,7 @@ static void eng_budget_enforce(void)
+         static u8 drop[ENG_MAX_ZDEPTHS];
+         memset(drop, 0, sizeof drop);
+         u32 ev = 0;
++        const unsigned long long r0 = ps3_qpc_us();
+         for (u32 k = 0; k < n && z_bytes > tgt; k++) {
+             eng_zdepth* z = &g.zdepths[lru[k].idx];
+             if (lru[k].key >> 60) eng_note_lossy_depth(z, "over the hard limit");
+@@ -5881,6 +6422,7 @@ static void eng_budget_enforce(void)
+             if (z->as_color_spare) g.be->color_target_release(g.be->user, z->as_color_spare);
+             drop[lru[k].idx] = 1; ev++;
+         }
++        s_be_rel_us[2] += ps3_qpc_us() - r0;
+         if (ev) {
+             u32 j = 0;
+             for (u32 i = 0; i < g.n_zdepths; i++) if (!drop[i]) { if (j != i) g.zdepths[j] = g.zdepths[i]; j++; }
+@@ -5888,11 +6430,13 @@ static void eng_budget_enforce(void)
+              * depth-as-colour targets. */
+             memset(&g.zdepths[j], 0, (size_t)(g.n_zdepths - j) * sizeof g.zdepths[0]);
+             g.n_zdepths = j;
+-            n_z_ev += ev;
++            n_z_ev += ev; s_be_n[2] += ev;
+             g.addr_dirty = 1;
+             g.bind_epoch++;
+         }
+     }
++    { const unsigned long long be3 = ps3_qpc_us();
++      s_be_us[0] = be1 - be0 - probe_us; s_be_us[1] = be2 - be1; s_be_us[2] = be3 - be2; }
+ 
+     if ((memlog && g.frames % 120u == 0) || g.frames % 3600u == 0)
+         fprintf(stderr, "[rsx mem] frame %u: textures %u (%.0f MB / %.0f), targets %u (%.0f MB / %.0f), depth %u (%.0f MB / %.0f); evicted %llu / %llu / %llu; evicted textures decoded again %llu%c",
+@@ -5904,6 +6448,7 @@ static void eng_budget_enforce(void)
  
  static void eng_present(u32 buffer_id)
  {
@@ -2996,7 +3164,7 @@ index 1aa5414..d6e7e9b 100644
      if (!g.ready) return;
      const u32 target = eng_present_surface(buffer_id);
      if (target == ENG_INVALID) return;
-@@ -5933,6 +6426,8 @@ static void eng_present(u32 buffer_id)
+@@ -5933,6 +6478,8 @@ static void eng_present(u32 buffer_id)
      const unsigned long long pt1 = ps3_qpc_us();
      if (pt1 - pt0 >= 20000ull) { static int n; if (n++ < 100)
          fprintf(stderr, "[present-slow] frame %u: small-target writeback %.1f ms%c", g.frames, (pt1 - pt0) / 1e3, 10); }
@@ -3005,7 +3173,22 @@ index 1aa5414..d6e7e9b 100644
      g.be->present(g.be->user, g.surfaces[target].handle);
      g.frames++;
      s_frame_serial = g.surf_serial;
-@@ -5967,6 +6462,239 @@ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
+@@ -5954,8 +6501,12 @@ static void eng_present(u32 buffer_id)
+     { const unsigned long long bt0 = ps3_qpc_us();
+       eng_budget_enforce();
+       const unsigned long long bt1 = ps3_qpc_us();
+-      if (bt1 - bt0 >= 20000ull) { static int n; if (n++ < 100)
+-          fprintf(stderr, "[present-slow] frame %u: memory budget enforcement %.1f ms%c", g.frames, (bt1 - bt0) / 1e3, 10); } }
++      if (bt1 - bt0 >= 20000ull || s_be_pressure) { static int n; if (n++ < 100)
++          fprintf(stderr, "[present-slow] frame %u: memory budget enforcement %.1f ms%s (textures %.1f ms, %u dropped, "
++                  "release %.1f; colour %.1f ms, %u, release %.1f, write-back %.1f ms in %u; depth %.1f ms, %u, release %.1f)%c",
++                  g.frames, (bt1 - bt0) / 1e3, s_be_pressure ? " [pressure]" : "", s_be_us[0] / 1e3, s_be_n[0], s_be_rel_us[0] / 1e3,
++                  s_be_us[1] / 1e3, s_be_n[1], s_be_rel_us[1] / 1e3, s_be_wb_us / 1e3, s_be_wb_n,
++                  s_be_us[2] / 1e3, s_be_n[2], s_be_rel_us[2] / 1e3, 10); } }
+     g.last_guest_draws = g.guest_draws;
+     g.guest_draws = 0;
+ }
+@@ -5967,6 +6518,239 @@ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
      eng_present(g.last_flip_buffer);
  }
  
@@ -3245,7 +3428,7 @@ index 1aa5414..d6e7e9b 100644
  /* ---- public API ---------------------------------------------------------- */
  
  void rsx_draw_engine_set_backend(const rsx_draw_backend* backend)
-@@ -6021,6 +6749,13 @@ int rsx_draw_engine_init(u32 width, u32 height)
+@@ -6021,6 +6805,13 @@ int rsx_draw_engine_init(u32 width, u32 height)
      sink.inline_array     = sink_inline_array;
      sink.flip             = sink_flip;
      rsx_dispatch_init(&g.rsx, &sink);
@@ -3259,7 +3442,7 @@ index 1aa5414..d6e7e9b 100644
      g.ready = 1;
      fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u)\n",
              g.width, g.height);
-@@ -6029,6 +6764,7 @@ int rsx_draw_engine_init(u32 width, u32 height)
+@@ -6029,6 +6820,7 @@ int rsx_draw_engine_init(u32 width, u32 height)
  
  void rsx_draw_engine_shutdown(void)
  {
@@ -3267,7 +3450,7 @@ index 1aa5414..d6e7e9b 100644
      if (!g.be) return;
      if (g.ready && g.be->submit_and_wait)
          g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
-@@ -6047,7 +6783,7 @@ void rsx_draw_engine_shutdown(void)
+@@ -6047,7 +6839,7 @@ void rsx_draw_engine_shutdown(void)
      rsx_vertex_remap_destroy(&dc.ref_remap);
      if (s_geom) {
          for (u32 i = 0; i < ENG_GEOM_SETS * ENG_GEOM_WAYS; i++) if (s_geom[i].state == 2) eng_geom_free(&s_geom[i]);
@@ -3276,7 +3459,7 @@ index 1aa5414..d6e7e9b 100644
          free(s_vb); s_vb = NULL; s_vb_on = -1; s_vb_held = 0;
      }
      memset(&dc, 0, sizeof dc);
-@@ -6057,9 +6793,278 @@ void rsx_draw_engine_shutdown(void)
+@@ -6057,9 +6849,278 @@ void rsx_draw_engine_shutdown(void)
      g.be = be;
  }
  
@@ -3556,7 +3739,7 @@ index 1aa5414..d6e7e9b 100644
      /* The subchannel is a binding slot, not an engine selector, and a title
       * whose SPU-built command lists bind NV4097 elsewhere would otherwise
       * store its state in the wrong register bank.  Standard NV4097 methods
-@@ -6067,24 +7072,38 @@ void rsx_draw_engine_method(u32 method, u32 arg)
+@@ -6067,24 +7128,38 @@ void rsx_draw_engine_method(u32 method, u32 arg)
       * (0xE9xx, 0xEBxx) encode the subchannel bits as part of the address;
       * preserve them with the wider mask. */
      u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
@@ -3598,7 +3781,7 @@ index 1aa5414..d6e7e9b 100644
          i++;
      }
  }
-@@ -6104,12 +7123,14 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
+@@ -6104,12 +7179,14 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
  
  void rsx_draw_engine_flush(void)
  {
@@ -3613,7 +3796,7 @@ index 1aa5414..d6e7e9b 100644
      /* A host that drives the flip itself gets whichever buffer the guest's
       * own last flip named, and display buffer 0 before there has been one:
       * a runner that both consumes 0xE944 and calls here would otherwise
-@@ -6157,6 +7178,7 @@ static u32 eng_surface_containing(u32 loc, u32 off, u32 pitch, u32* x, u32* y)
+@@ -6157,6 +7234,7 @@ static u32 eng_surface_containing(u32 loc, u32 off, u32 pitch, u32* x, u32* y)
   * target holds the address. */
  int rsx_draw_engine_sync_region(u32 loc, u32 off, u32 pitch, u32 x, u32 y, u32 w, u32 h)
  {
@@ -3621,7 +3804,7 @@ index 1aa5414..d6e7e9b 100644
      if (!g.ready || !g.be->readback || !w || !h) return 0;
      u32 ix = 0, iy = 0;
      u32 cs = eng_surface_find(loc, off, 0, 0);
-@@ -6205,6 +7227,7 @@ int rsx_draw_engine_sync_region(u32 loc, u32 off, u32 pitch, u32 x, u32 y, u32 w
+@@ -6205,6 +7283,7 @@ int rsx_draw_engine_sync_region(u32 loc, u32 off, u32 pitch, u32 x, u32 y, u32 w
   * (NV0039). Returns how many were synced. */
  int rsx_draw_engine_sync_range(u32 loc, u32 off, u32 bytes)
  {
@@ -3629,7 +3812,7 @@ index 1aa5414..d6e7e9b 100644
      if (!g.ready || !g.be->readback || !bytes) return 0;
      int n = 0;
      /* RSX_ENG_MOVE_LOG=1: what each CPU copy out of VRAM carries -- every
-@@ -6274,8 +7297,10 @@ int rsx_draw_engine_sync_range(u32 loc, u32 off, u32 bytes)
+@@ -6274,8 +7353,10 @@ int rsx_draw_engine_sync_range(u32 loc, u32 off, u32 bytes)
   * present time (the rest of the frame it waited on the game). */
  unsigned long long g_rt_drain_total_us, g_rt_present_total_us;
  unsigned long long g_rsx_gpu_wait_us;   /* the backend's waits on the GPU (fences), for [hitch] */
@@ -3640,7 +3823,7 @@ index 1aa5414..d6e7e9b 100644
      static long thr = -2;
      if (thr == -2) { const char* e = getenv("RSX_HITCH"); thr = e ? atol(e) : -1; }
      static unsigned long long drain0, pres0;
-@@ -6289,16 +7314,18 @@ void rsx_draw_engine_frame_mark(unsigned long long frame_us)
+@@ -6289,16 +7370,18 @@ void rsx_draw_engine_frame_mark(unsigned long long frame_us)
        s_last_tsc = now; }
      const unsigned long long drain = g_rt_drain_total_us - drain0, pres = g_rt_present_total_us - pres0;
      static unsigned long long gw0; const unsigned long long gw0_prev = gw0; gw0 = g_rsx_gpu_wait_us;
@@ -3661,7 +3844,7 @@ index 1aa5414..d6e7e9b 100644
                      drain / 1e3, pres / 1e3, frame_us > drain + pres ? (frame_us - drain - pres) / 1e3 : 0.0, 10);
      }
      memset(&s_hf, 0, sizeof s_hf);
-@@ -6331,12 +7358,14 @@ static int eng_surface_rows_stale(u32 i, u32 y, u32 h)
+@@ -6331,12 +7414,14 @@ static int eng_surface_rows_stale(u32 i, u32 y, u32 h)
  int rsx_draw_engine_blit(u32 src_loc, u32 src_off, u32 sx, u32 sy, u32 sw, u32 sh,
                           u32 dst_loc, u32 dst_off, u32 dx, u32 dy, u32 dw, u32 dh)
  {
@@ -3676,7 +3859,7 @@ index 1aa5414..d6e7e9b 100644
      if (!g.ready || !g.be->blit) return 0;
      /* A depth buffer copied as 32-bit pixels is a depth copy: the bytes are
       * D24S8 either way. A Crack in Time builds its half-res effects pass's
-@@ -6474,6 +7503,7 @@ int rsx_draw_engine_blit_pitched(u32 src_loc, u32 src_off, u32 src_pitch, u32 sx
+@@ -6474,6 +7559,7 @@ int rsx_draw_engine_blit_pitched(u32 src_loc, u32 src_off, u32 src_pitch, u32 sx
  
  void rsx_draw_engine_present_buffer(u32 buffer_id)
  {
@@ -3684,7 +3867,7 @@ index 1aa5414..d6e7e9b 100644
      g.last_flip_buffer = buffer_id & 7u;
      eng_present(g.last_flip_buffer);
  }
-@@ -6485,6 +7515,7 @@ u32 rsx_draw_engine_guest_draws(void)
+@@ -6485,6 +7571,7 @@ u32 rsx_draw_engine_guest_draws(void)
  
  u32 rsx_draw_engine_readback_center(void)
  {
@@ -3755,10 +3938,10 @@ index 74e64fe..7be08b9 100644
   * itself rather than through the FIFO's 0xE944. */
 diff --git a/libs/video/rsx_engine_split.c b/libs/video/rsx_engine_split.c
 new file mode 100644
-index 0000000..ddbbf92
+index 0000000..e99a60a
 --- /dev/null
 +++ b/libs/video/rsx_engine_split.c
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,321 @@
 +/*
 + * The split walker's queue and sink thread (RSX_WALKER_SPLIT, on by default;
 + * see rsx_draw_engine.c "split walker").
@@ -3772,8 +3955,8 @@ index 0000000..ddbbf92
 + * Kept out of rsx_draw_engine.c so that file does not take in <windows.h>.
 + *
 + * Ported to Into the Nexus from RACiT (2026-11-26) without the
-+ * quiet-core placement (RSX_SPLIT_PLACE): Nexus has no CPU roles, so the
-+ * sink thread runs where Windows puts it, like the walker.
++ * quiet-core placement (RSX_SPLIT_PLACE): Nexus had no CPU roles then. Added
++ * 2026-12-04 with RACiT's quiet cores (sys_timer.c racacit_cpu_role).
 + */
 +#include "rsx_engine_split.h"
 +#include "../../runtime/platform/win32_compat.h"
@@ -3800,8 +3983,8 @@ index 0000000..ddbbf92
 + * _Alignas on single variables: s_r shared its line with s_ring, the lock and
 + * the producer's word counter, and that line crossed between the two cores at
 + * every record -- the sink thread ran its draws ~1.5x slower than inline.) */
-+static struct { _Alignas(64) uint32_t* ring; rsx_sq_consume_fn consume; int running; uint32_t words; }
-+    s_ro = { NULL, NULL, 0, 0 };                                    /* set once at start */
++static struct { _Alignas(64) uint32_t* ring; rsx_sq_consume_fn consume; int running; int place; uint32_t words; }
++    s_ro = { NULL, NULL, 0, -1, 0 };                                /* set once at start */
 +static struct { _Alignas(64) _Atomic unsigned long long v; } s_w_;  /* published by the producer */
 +static struct { _Alignas(64) _Atomic unsigned long long v; } s_r_;  /* published by the consumer */
 +static struct { _Alignas(64) _Atomic int v; } s_idle_;              /* consumer asleep, everything before s_r done */
@@ -3812,6 +3995,7 @@ index 0000000..ddbbf92
 +#define s_ring    s_ro.ring
 +#define s_consume s_ro.consume
 +#define s_running s_ro.running
++#define s_place   s_ro.place
 +#define s_w       s_w_.v
 +#define s_r       s_r_.v
 +#define s_idle    s_idle_.v
@@ -3829,6 +4013,27 @@ index 0000000..ddbbf92
 +void rsx_sq_stats(unsigned long long out[4])
 +{
 +    out[0] = s_prod.syncs; out[1] = s_prod.sync_us; out[2] = s_prod.room_waits; out[3] = s_prod.words;
++}
++
++/* RSX_SPLIT_PLACE: where the two threads run on a CPU with a quiet core for
++ * the walker (sys_timer.c racacit_cpu_role). none (Nexus default): the walker
++ * keeps it and Windows places the sink thread; swap (RACiT's default): the
++ * sink thread, the heavier one, takes it and the walker joins the other
++ * threads; share: both on it. Nexus default measured 2026-12-04 (Thram
++ * 95 s, 12 cores / 24 threads, 2 L3 groups): swap made the sink ~1.3x
++ * slower a draw (4-5 vs 3 kcycles, 58-68% vs ~50% of its thread) and doubled
++ * the hitch frames; none matched quiet cores off. */
++/* s_place: 0 none, 1 swap, 2 share (-1 not read yet) */
++#ifdef _WIN32
++extern void racacit_cpu_role(int role);
++#endif
++static int sq_place(void)
++{
++    if (s_place < 0) {
++        const char* e = getenv("RSX_SPLIT_PLACE");
++        s_place = e && !strcmp(e, "swap") ? 1 : e && !strcmp(e, "share") ? 2 : 0;
++    }
++    return s_place;
 +}
 +
 +static unsigned long long sq_us(void)
@@ -3974,6 +4179,7 @@ index 0000000..ddbbf92
 +#ifdef _WIN32
 +    /* PS3_SAMPLE_SINK=1: the sampler profiles this thread (as PS3_SAMPLE_RSX does the walker). */
 +    { extern void ps3_samp_only_tid(unsigned long tid); if (getenv("PS3_SAMPLE_SINK")) ps3_samp_only_tid(GetCurrentThreadId()); }
++    if (sq_place()) racacit_cpu_role(0);
 +#endif
 +    { char hb[160]; snprintf(hb, sizeof hb, "[hosttid] %lu rsx engine sink (split walker)%c", (unsigned long)GetCurrentThreadId(), 10); fputs(hb, stderr); }
 +    unsigned long long r = atomic_load_explicit(&s_r, memory_order_relaxed), w = r, r_pub = r;
@@ -4047,6 +4253,14 @@ index 0000000..ddbbf92
 +    if (s_running) pthread_detach(th);
 +#endif
 +    if (!s_running) { free(s_ring); s_ring = NULL; }
++#ifdef _WIN32
++    else if (sq_place() == 1) racacit_cpu_role(1);   /* the caller is the walker: give its core up */
++#endif
++    if (s_running)
++        fprintf(stderr, "[rsx engine] split walker placement: %s%c",
++                sq_place() == 1 ? "sink thread on the walker's quiet core (if it has one), walker with the rest" :
++                sq_place() == 2 ? "both on the walker's quiet core (if it has one)" :
++                "walker keeps its core, sink thread placed by Windows (RSX_SPLIT_PLACE=swap|share to change)", 10);
 +    return s_running;
 +}
 diff --git a/libs/video/rsx_engine_split.h b/libs/video/rsx_engine_split.h
@@ -4197,6 +4411,76 @@ index 7bd56b6..5ed520d 100644
  #ifdef __ANDROID__
              if (id == R_DISPLAY || id == R_WINSIZE || id == R_DISCORD || id == R_DSSPK || id == R_DSVOL ||
                  id == R_DSHAP || id == R_DSHVOL || id == R_MSENS || id == R_MINV) continue;
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+index a92a63a..3fc3635 100644
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -37,6 +37,7 @@
+ #include <unordered_map>
+ #include <vector>
+ #include <stdlib.h>
++#include <SDL2/SDL.h>
+ 
+ namespace {
+ 
+@@ -209,6 +210,8 @@ void put_record(FILE* f, const Key& k, const u32* w, u32 n)
+     fwrite(w, 4, n, f);
+ }
+ 
++void cache_warm(const char* path);
++
+ void cache_load()
+ {
+     s_loaded = true;
+@@ -287,6 +290,48 @@ void cache_load()
+     if (s_file) for (const auto& r : recs) s_index.emplace(r.first, r.second);
+     fprintf(stderr, "[spirv-cache] %s: %zu programs indexed%s%c", path, s_index.size(),
+             s_file ? "" : " (cannot open: in-memory only)", 10);
++    if (s_file && !s_index.empty()) cache_warm(path);
++}
++
++/* Ported from RACiT v126 (2026-11-23; to Into the Nexus 2026-12-04): a hit
++ * reads its words from the file on the render path, under s_mu. Cold -- the
++ * first start after a reboot, the cache on a hard disk -- that is a seek per
++ * stage, ~10 ms apiece, and an area that brings in dozens of programs the run
++ * has not seen yet waits hundreds of ms: the 0.4-1.7 s freezes with idle CPUs
++ * in an i5 + GTX 1660 player's RACiT v124 log (backend worker in cache_read,
++ * walker waiting on it, no flip). So the file is read through once in the
++ * background as soon as it is indexed: the OS file cache then holds it and a
++ * hit is a copy from memory. Nothing extra is kept in the process (the
++ * index-only design stays); if Windows drops the pages under memory pressure
++ * a hit just reads the disk again, as before. RSX_SHADER_CACHE_WARM=0: off. */
++int warm_thread(void* arg)
++{
++    std::string* path = (std::string*)arg;
++    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
++    const Uint64 t0 = SDL_GetPerformanceCounter();
++    long long total = 0;
++    if (FILE* f = fopen(path->c_str(), "rb")) {
++        std::vector<char> buf(1u << 20);
++        setvbuf(f, nullptr, _IONBF, 0);
++        size_t n;
++        while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) total += (long long)n;
++        fclose(f);
++    }
++    const double ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 /
++                      (double)SDL_GetPerformanceFrequency();
++    fprintf(stderr, "[spirv-cache] warmed %.1f MB in %.0f ms (read once, so hits do not wait on the disk)%c",
++            (double)total / 1048576.0, ms, 10);
++    delete path;
++    return 0;
++}
++
++void cache_warm(const char* path)
++{
++    const char* e = getenv("RSX_SHADER_CACHE_WARM");
++    if (e && *e == '0') return;
++    std::string* p = new std::string(path);
++    if (SDL_Thread* t = SDL_CreateThread(warm_thread, "spirv-cache-warm", p)) SDL_DetachThread(t);
++    else delete p;
+ }
+ 
+ /* The words of an indexed program; false when the file read fails. */
 diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
 index 1d3ea97..55a62bf 100644
 --- a/libs/video/rsx_texture_layout.c
@@ -4451,7 +4735,7 @@ index e5b6d85..05edc84 100644
          snprintf(decl, sizeof(decl),
              "Texture2D rsx_vtex%u : register(t%u);\n"
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index e5162a1..31d424d 100644
+index e5162a1..b0f2b65 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -99,7 +99,7 @@ static const char* dlerror(void)
@@ -6147,7 +6431,7 @@ index e5162a1..31d424d 100644
                              s_vk.eng_depth_aspect)) {
              vk_destroy_image(&o->im); return 0;
          }
-@@ -4214,11 +5353,34 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -4214,11 +5353,70 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
      vk_defer();
  }
  
@@ -6172,6 +6456,42 @@ index e5162a1..31d424d 100644
 +    snprintf(out, n, "depth census: %u live targets %llu MB (%u of 2M+ pixels), recycle bin %u depth %llu MB, %u images awaiting their batch",
 +             live, (unsigned long long)(live_b >> 20), live_big, rb, (unsigned long long)(rb_b >> 20), pend);
 +}
++/* The same for colour (2026-12-06, owner's v108 Yerek log: "colour targets" went 555 MB
++ * in 40 images -> 1810 MB in 164 within ~15 s, and the card ran out): the live COLOUR
++ * objects with an image, those of their own allocation (over the pool's piece size), the
++ * three guest sizes holding the most, and the recycle bin's colour images. */
++static void vk_color_census(char* out, size_t n)
++{
++    struct { u32 w, h, bpp, cnt; u64 b; } grp[16]; u32 ng = 0;
++    u32 live = 0, own = 0; u64 live_b = 0, own_b = 0;
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
++        const vk_eng_obj* o = &s_eobj[i];
++        if (o->kind != VK_ENG_COLOR || o->lazy || !o->im.img) continue;
++        const u64 b = (u64)o->w * o->h * (o->bpp ? o->bpp : 4u);
++        live++; live_b += b;
++        if (!o->im.sub) { own++; own_b += b; }
++        const u32 gw = o->lw ? o->lw : o->w, gh = o->lh ? o->lh : o->h;
++        u32 g = 0;
++        while (g < ng && !(grp[g].w == gw && grp[g].h == gh && grp[g].bpp == o->bpp)) g++;
++        if (g == ng) {
++            if (ng < 16) { ng++; grp[g].w = gw; grp[g].h = gh; grp[g].bpp = o->bpp; grp[g].cnt = 0; grp[g].b = 0; }
++            else continue;
++        }
++        grp[g].cnt++; grp[g].b += b;
++    }
++    u32 rb = 0; u64 rb_b = 0;
++    for (u32 i = 0; i < s_rbin_n; i++) if (s_rbin[i].kind == VK_ENG_COLOR) { rb++; rb_b += s_rbin[i].bytes; }
++    int at = snprintf(out, n, "colour census: %u live targets %llu MB (%u of their own allocation, %llu MB), recycle bin %u colour %llu MB; most:",
++                      live, (unsigned long long)(live_b >> 20), own, (unsigned long long)(own_b >> 20), rb, (unsigned long long)(rb_b >> 20));
++    for (int k = 0; k < 3 && at > 0 && (size_t)at < n; k++) {
++        u32 best = ng;
++        for (u32 g = 0; g < ng; g++) if (grp[g].cnt && (best == ng || grp[g].b > grp[best].b)) best = g;
++        if (best == ng) break;
++        at += snprintf(out + at, n - (size_t)at, " %ux%u x%u bpp %u: %llu MB", grp[best].w, grp[best].h, grp[best].cnt,
++                       grp[best].bpp, (unsigned long long)(grp[best].b >> 20));
++        grp[best].cnt = 0;
++    }
++}
  /* The named surface becomes the frame: blit it onto the display image, then
   * the existing present does the readback, the PPM dump and the window. */
  static void vk_eng_present(void* user, u32 surface)
@@ -6182,9 +6502,18 @@ index e5162a1..31d424d 100644
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
      extern unsigned long long ps3_qpc_us(void);
      const unsigned long long b0 = ps3_qpc_us();
-@@ -4229,19 +5391,35 @@ static void vk_eng_present(void* user, u32 surface)
+@@ -4228,20 +5426,46 @@ static void vk_eng_present(void* user, u32 surface)
+     { static unsigned long long last, last_ev; unsigned u, bd;
        extern volatile int g_rsx_vram_tight;
        if (b0 - last >= 500000ull && !vk_vram_mb(&u, &bd) && bd) { last = b0;
++          /* RSX_VRAM_BUDGET_MB=<n> (test only): these checks see a card of at
++           * most n MB, so a scene that never fills this card still reaches
++           * the 88% and 95% paths (Yerek dips, HANDOFF 5w). The engine's own
++           * budgets are unchanged. */
++          { static long fake = -1;
++            if (fake < 0) { const char* e = getenv("RSX_VRAM_BUDGET_MB"); fake = e ? atol(e) : 0; if (fake < 0) fake = 0;
++                            if (fake) VK_LOG("RSX_VRAM_BUDGET_MB: video memory checks use a %ld MB budget (test)\n", fake); }
++            if (fake && bd > (unsigned)fake) bd = (unsigned)fake; }
            const int was = g_rsx_vram_tight;
 -          if ((unsigned long long)u * 100u > (unsigned long long)bd * 88u) g_rsx_vram_tight = 1;
 -          else if ((unsigned long long)u * 100u < (unsigned long long)bd * 78u) g_rsx_vram_tight = 0;
@@ -6205,8 +6534,9 @@ index e5162a1..31d424d 100644
 +            if (u >= peak_logged + 512u && u >= 2048u) { peak_logged = u; char mk[512]; vk_mk_format(mk, sizeof mk);
 +                unsigned long long pl = 0, pc = 0; unsigned pb = 0; rsx_vk_pool_stats(&pl, &pc, &pb);
 +                char dc[256]; vk_depth_census(dc, sizeof dc);
-+                VK_LOG("video memory high %u MB of %u MB budget: ours: %s; image pool %llu of %llu MB in use; recycle bin %llu MB; %s%c",
-+                       u, bd, mk, pl >> 20, pc >> 20, (unsigned long long)(s_rbin_bytes >> 20), dc, 10); } }
++                char cc[384]; vk_color_census(cc, sizeof cc);
++                VK_LOG("video memory high %u MB of %u MB budget: ours: %s; image pool %llu of %llu MB in use; recycle bin %llu MB; %s; %s%c",
++                       u, bd, mk, pl >> 20, pc >> 20, (unsigned long long)(s_rbin_bytes >> 20), dc, cc, 10); } }
            if ((unsigned long long)u * 100u > (unsigned long long)bd * 95u && b0 - last_ev >= 5000000ull) {
                last_ev = b0; g_rsx_vram_pressure = 1; } } }
      {   /* Once a minute: how full the GPU's memory is (vk_vram_mb). */
@@ -6219,14 +6549,15 @@ index e5162a1..31d424d 100644
 +            if (!vk_vram_mb(&u, &b)) { char mk[512]; vk_mk_format(mk, sizeof mk);
 +                char gs[256]; vk_geo_stats(gs, sizeof gs);
 +                char dc[256]; vk_depth_census(dc, sizeof dc);
++                char cc[384]; vk_color_census(cc, sizeof cc);
 +                VK_LOG("VRAM: %u MB used of %u MB budget, %u pool blocks of 64 MB, %ld allocations alive; "
 +                       "render targets recycled %llu of %llu released; shadow maps at their own scale "
-+                       "%llu made, %llu back to the scene's; ours: %s; recycle bin %llu MB; %s; %s%c", u, b, s_pool_blocks, (long)s_live_allocs,
-+                       s_rbin_hits, s_rbin_parked, s_zhi_made, s_zhi_demoted, mk, (unsigned long long)(s_rbin_bytes >> 20), gs, dc, 10); } }
++                       "%llu made, %llu back to the scene's; ours: %s; recycle bin %llu MB; %s; %s; %s%c", u, b, s_pool_blocks, (long)s_live_allocs,
++                       s_rbin_hits, s_rbin_parked, s_zhi_made, s_zhi_demoted, mk, (unsigned long long)(s_rbin_bytes >> 20), gs, dc, cc, 10); } }
      }
      if (o && !vk_begin()) {
          vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-@@ -4280,6 +5458,7 @@ static int vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+@@ -4280,6 +5504,7 @@ static int vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
      (void)user;
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
      if (!o) o = vk_eng_get(surface, VK_ENG_TEXTURE);    /* a depth snapshot (R32F) */
@@ -6234,7 +6565,7 @@ index e5162a1..31d424d 100644
      if (!o || !out || !out_pitch || !w || !h ||
          (u64)x + w > vk_lw(o) || (u64)y + h > vk_lh(o)) return -1;
      const size_t tight = (size_t)w * o->bpp;
-@@ -4371,15 +5550,31 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+@@ -4371,15 +5596,31 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
      s_img_why[2]++;
      o->im.sub = 0; o->im.mem = VK_NULL_HANDLE;
      if ((s_vkc[0]++, pvkCreateImage(s_vk.device, &ici, NULL, &o->im.img)) != VK_SUCCESS) goto fail;
@@ -6268,7 +6599,7 @@ index e5162a1..31d424d 100644
      return hd;
  fail:
      vk_destroy_image(&o->im);
-@@ -4392,9 +5587,37 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+@@ -4392,9 +5633,37 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
  {
      (void)user;
      vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
@@ -6308,7 +6639,7 @@ index e5162a1..31d424d 100644
      vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
  }
  
-@@ -4438,6 +5661,7 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
+@@ -4438,6 +5707,7 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
   * full-screen pass that reads 0x880000 at 1920x704 and writes it at 960x704.
   * Reading the target itself is undefined; reading guest memory instead (the
   * old fallback) read black and blacked out every frame of gameplay. */
@@ -6316,7 +6647,7 @@ index e5162a1..31d424d 100644
  static u32 vk_eng_color_snapshot(void* user, u32 color, u32 w, u32 h)
  {
      s_sync_calls[6]++;
-@@ -4450,6 +5674,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 color, u32 w, u32 h)
+@@ -4450,6 +5720,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 color, u32 w, u32 h)
      w = vk_rs(w); h = vk_rs(h);
      if (w > c->w) w = c->w;
      if (h > c->h) h = c->h;
@@ -6324,7 +6655,7 @@ index e5162a1..31d424d 100644
      u32 snap = c->surface;
      vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
      if (!t || t->w != w || t->h != h || t->fmt != c->fmt) {
-@@ -4479,13 +5704,90 @@ static u32 vk_eng_color_snapshot(void* user, u32 color, u32 w, u32 h)
+@@ -4479,13 +5750,90 @@ static u32 vk_eng_color_snapshot(void* user, u32 color, u32 w, u32 h)
      VkImageCopy rg = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                         .extent = { w, h, 1 } };
@@ -6416,7 +6747,7 @@ index e5162a1..31d424d 100644
      vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
      if (!z) return 0;
      if (s_vk.eng_depth_format != VK_FORMAT_D32_SFLOAT && s_vk.eng_depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
-@@ -4509,6 +5811,14 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
+@@ -4509,6 +5857,14 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
      if (w > tw) w = tw;
      if (h > th) h = th;
  
@@ -6431,7 +6762,7 @@ index e5162a1..31d424d 100644
      u32 snap = z->surface;
      vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
      if (t && (t->w != tw || t->h != th)) {
-@@ -4582,6 +5892,7 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
+@@ -4582,6 +5938,7 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
      vk_buffer st = s_zscratch;
      int rc = vk_begin();
      if (!rc) {
@@ -6439,7 +6770,7 @@ index e5162a1..31d424d 100644
          vk_barrier_image(z->im.img, s_vk.eng_depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
          vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
          if (w < tw || h < th) {                    /* outside the drawn area: far plane */
-@@ -4603,6 +5914,7 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
+@@ -4603,6 +5960,7 @@ static u32 vk_eng_depth_snapshot_sized(void* user, u32 depth, u32 w, u32 h, u32
          VkBufferImageCopy in = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                                   .imageExtent = { w, h, 1 } };
          pvkCmdCopyBufferToImage(s_vk.cmd, st.buf, t->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
@@ -6447,7 +6778,7 @@ index e5162a1..31d424d 100644
          rc = vk_defer();
      }
      /* RSX_VK_ZSNAP_DUMP=<dir>[,<skip>]: after <skip> snapshots (default
-@@ -5089,11 +6401,9 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out, u6
+@@ -5089,11 +6447,9 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out, u6
                 stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment", s_g.log);
          return -1;
      }
@@ -6461,7 +6792,7 @@ index e5162a1..31d424d 100644
  }
  
  static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
-@@ -5484,10 +6794,8 @@ static VkShaderModule vk_pw_module(FILE* f, const vk_pw_spv* s, u32* buf)
+@@ -5484,10 +6840,8 @@ static VkShaderModule vk_pw_module(FILE* f, const vk_pw_spv* s, u32* buf)
  {
      if (fseek(f, s->off + 24L, SEEK_SET) != 0 || fread(buf, 4, s->words, f) != s->words ||
          vk_spv_hash(buf, s->words) != s->hash) return VK_NULL_HANDLE;
@@ -6473,7 +6804,7 @@ index e5162a1..31d424d 100644
  }
  
  static int SDLCALL vk_prewarm_thread(void* arg)
-@@ -5988,7 +7296,8 @@ static int vk_eng_depth_demote(u32 handle, u32 why_mask, u32 why_n, u32 why_wpos
+@@ -5988,7 +7342,8 @@ static int vk_eng_depth_demote(u32 handle, u32 why_mask, u32 why_n, u32 why_wpos
      if (!vk_rbin_take(VK_ENG_DEPTH, z->fmt, pw, ph, &nd.im) &&
          vk_create_image(&nd.im, z->fmt, pw, ph,
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -6483,7 +6814,7 @@ index e5162a1..31d424d 100644
                          s_vk.eng_depth_aspect)) {
          vk_destroy_image(&nd.im); return -1;
      }
-@@ -6020,6 +7329,18 @@ static int vk_eng_depth_demote(u32 handle, u32 why_mask, u32 why_n, u32 why_wpos
+@@ -6020,6 +7375,18 @@ static int vk_eng_depth_demote(u32 handle, u32 why_mask, u32 why_n, u32 why_wpos
          VK_LOG("engine: shadow-scale depth %ux%u (x%.2f) back to the scene's scale: drawn with colour mask %08X, %u targets%s%c",
                 z->lw, z->lh, (double)z->sc, why_mask, why_n, why_wpos ? ", WPOS read" : "", 10);
      z->im = nd.im; z->w = pw; z->h = ph; z->sc = 0.0f;
@@ -6502,7 +6833,7 @@ index e5162a1..31d424d 100644
      return 0;
  }
  
-@@ -6282,20 +7603,108 @@ static void vk_geo_free_now(u32 h)
+@@ -6282,20 +7649,108 @@ static void vk_geo_free_now(u32 h)
      s_geo_hstk[s_geo_nhstk++] = h;
  }
  
@@ -6615,7 +6946,7 @@ index e5162a1..31d424d 100644
              if (vk_geo_init(lim)) s_geo_state = -1;
          }
          if (s_geo_state < 0) { vk_destroy_buffer(&s_geo_heap); VK_LOG("engine: no geometry heap; cached geometry is copied per draw%c", 10); }
-@@ -6319,7 +7728,16 @@ static u32 vk_eng_geom_upload(void* user, const void* vertices, u32 vbytes, cons
+@@ -6319,7 +7774,16 @@ static u32 vk_eng_geom_upload(void* user, const void* vertices, u32 vbytes, cons
      h = s_geo_nhstk ? s_geo_hstk[--s_geo_nhstk] : s_geo_nh++;
      s_geo[h].off = (VkDeviceSize)off; s_geo[h].cls = cls;
      s_geo_top += 256ull << cls;
@@ -6632,7 +6963,7 @@ index e5162a1..31d424d 100644
      memcpy((u8*)s_geo_heap.ptr + s_geo[h].off, vertices, vbytes);
      if (ibytes && indices) memcpy((u8*)s_geo_heap.ptr + s_geo[h].ioff, indices, ibytes);
      return h;
-@@ -6379,13 +7797,17 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
+@@ -6379,13 +7843,17 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
      const VkDeviceSize ibytes = gidx ? (index_count ? (VkDeviceSize)index_count * 4u : 0)
                                       : (indices && index_count) ? (VkDeviceSize)index_count * 4u : 0;
      const u32 vsb = s_e2.vs_bytes ? s_e2.vs_bytes : 16u, psb = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
@@ -6653,7 +6984,7 @@ index e5162a1..31d424d 100644
      {
          static int s_every = -1;
          if (s_every < 0) { const char* e = getenv("RACACIT_GPU_SUBMIT_DRAWS"); s_every = e && *e ? atoi(e) : 1024; }
-@@ -6394,14 +7816,21 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
+@@ -6394,14 +7862,21 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
              vk_bt_submit(0, VK_NULL_HANDLE, VK_NULL_HANDLE);
          s_bt_draws++;
      }
@@ -6678,7 +7009,7 @@ index e5162a1..31d424d 100644
          if (s_vk_foreign_bind) { s_vk_foreign_bind = 0; s_e2.reuse_epoch = 0; s_e2.dyn_epoch = 0; }
          const int same = s_e2.reuse_epoch == s_bt.epoch;
          const int vs_keep = same && !s_e2.vs_dirty && s_e2.last_vsb == vsb;
-@@ -6419,16 +7848,41 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
+@@ -6419,16 +7894,41 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
              if (attempt == 0 && vk_bt_submit(0, VK_NULL_HANDLE, VK_NULL_HANDLE) == 0) continue;
              return;
          }
@@ -6721,7 +7052,7 @@ index e5162a1..31d424d 100644
          if (!s_bt.in_pass || s_bt.rp != rp || s_bt.fb != fb || s_bt.w != w || s_bt.h != h) {
              vk_bt_end_pass();
              vk_full_barrier();
-@@ -6470,12 +7924,22 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
+@@ -6470,12 +7970,22 @@ static void vk_eng_draw_batched(VkPipeline pipe, VkRenderPass rp, VkFramebuffer
              s_e2.bound_set = set; s_e2.bound_uvo = uvo; s_e2.bound_upo = upo;
          }
          pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &vo);
@@ -6745,7 +7076,7 @@ index e5162a1..31d424d 100644
          return;
      }
  }
-@@ -6512,10 +7976,29 @@ void rsx_vulkan_engine_stats_report(void)
+@@ -6512,10 +8022,29 @@ void rsx_vulkan_engine_stats_report(void)
  }
  
  static u32 s_draw_geom;          /* vk_eng_draw_cached's block for the vk_eng_draw it calls */
@@ -6775,7 +7106,7 @@ index e5162a1..31d424d 100644
      if (!s_e2.pipeline || !vertices || !vertex_count || !stride) { VK_DRAW_EXIT(0); return; }
      if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) { VK_DRAW_EXIT(1); return; }
      vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
-@@ -6570,6 +8053,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+@@ -6570,6 +8099,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                                                                                 : vk_eng_scratch_depth(w, h);
      if (!dview) { VK_DRAW_EXIT(5); return; }
      const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
@@ -6783,7 +7114,7 @@ index e5162a1..31d424d 100644
  
      VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u);
      s_e2.blend_c_on = vk_rs_blend_const(&P->rs);
-@@ -6638,7 +8122,26 @@ static void vk_eng_draw_cached_vi(void* user, rsx_topology topology, u32 geom, u
+@@ -6638,7 +8168,26 @@ static void vk_eng_draw_cached_vi(void* user, rsx_topology topology, u32 geom, u
      s_draw_geom = 0; s_draw_geom_vi = 0; s_draw_vofs = 0;
  }
  
@@ -6810,7 +7141,7 @@ index e5162a1..31d424d 100644
      .user                 = NULL,
      .init                 = vk_eng_init,
      .shutdown             = vk_eng_shutdown,
-@@ -6732,7 +8235,20 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6732,7 +8281,20 @@ static int vk_init_all(u32 width, u32 height, const char* title)
          ci.enabledExtensionCount   = s_vk.inst_ext_count;
          ci.ppEnabledExtensionNames = s_vk.inst_exts;
      }
@@ -6832,7 +7163,7 @@ index e5162a1..31d424d 100644
      if (ir != VK_SUCCESS && s_vk.windowed) {
          vk_window_drop("vkCreateInstance with the surface extensions failed");
          ci.enabledExtensionCount = 0;
-@@ -6741,6 +8257,9 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6741,6 +8303,9 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      }
      if (ir != VK_SUCCESS) { VK_LOG("vkCreateInstance failed (VkResult %d)\n", (int)ir); return -1; }
      if (vk_load_instance_functions()) return -1;
@@ -6842,7 +7173,7 @@ index e5162a1..31d424d 100644
      if (s_vk.windowed) {
          if (vk_load_wsi_instance_functions()) {
              vk_window_drop("the driver has no surface functions");
-@@ -6784,7 +8303,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6784,7 +8349,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                      .queueFamilyIndex = s_vk.queue_family,
                                      .queueCount = 1, .pQueuePriorities = &prio };
@@ -6851,7 +7182,7 @@ index e5162a1..31d424d 100644
      if (s_vk.windowed) dev_exts[n_dev_exts++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
      const int fault_ext = vk_has_device_extension(s_vk.phys, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
      VkPhysicalDeviceFaultFeaturesEXT fault_feat = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
-@@ -6807,6 +8326,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6807,6 +8372,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
       * mandatory-to-support in Vulkan 1.0, so this only turns it on. */
      want.robustBufferAccess = have.robustBufferAccess;
      want.depthClamp = have.depthClamp;
@@ -6862,7 +7193,7 @@ index e5162a1..31d424d 100644
      /* RACACIT_ANISO=2..16: anisotropic filtering on mipmapped textures, which
       * the RSX did not have -- ground and walls at a glancing angle stay sharp
       * instead of blurring into their smallest mips. */
-@@ -6822,15 +8345,52 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6822,15 +8391,52 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                 .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                                 .pEnabledFeatures = &want };
@@ -6917,7 +7248,7 @@ index e5162a1..31d424d 100644
      if (!s_vk.device) {
          dci.pNext = NULL;
          dci.enabledExtensionCount = n_dev_exts; dci.ppEnabledExtensionNames = n_dev_exts ? dev_exts : NULL;
-@@ -6841,6 +8401,13 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6841,6 +8447,13 @@ static int vk_init_all(u32 width, u32 height, const char* title)
              VK_LOG("device fault reporting on (VK_EXT_device_fault)\n");
          }
          if (s_vk_pcc) VK_LOG("new pipelines compile in the background (VK_EXT_pipeline_creation_cache_control)\n");
@@ -6931,7 +7262,7 @@ index e5162a1..31d424d 100644
      }
      if (vk_load_device_functions()) return -1;
      if (s_vk.windowed && vk_load_wsi_device_functions())
-@@ -6897,8 +8464,13 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6897,8 +8510,13 @@ static int vk_init_all(u32 width, u32 height, const char* title)
  
      if (s_vk.windowed) {
          VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -6948,21 +7279,52 @@ index e5162a1..31d424d 100644
      }
      return 0;
 diff --git a/libs/video/rsx_writewatch.c b/libs/video/rsx_writewatch.c
-index a747877..98c5441 100644
+index a747877..5226e8a 100644
 --- a/libs/video/rsx_writewatch.c
 +++ b/libs/video/rsx_writewatch.c
-@@ -39,6 +39,7 @@ static unsigned* s_page;          /* epoch at which each page was last seen writ
+@@ -39,6 +39,34 @@ static unsigned* s_page;          /* epoch at which each page was last seen writ
  static unsigned* s_self;          /* ...by the engine itself (rsx_ww_self_end) */
  static void**    s_buf;
  
++/* ---- Interest (RACiT v126, 2026-11-23; to Into the Nexus 2026-12-04) --------
++ * GetWriteWatch costs the range it walks, not the pages it finds. At Thram
++ * (2026-11-25 perf run) the FIFO walker spent ~1.25 ms of every frame here: one
++ * full poll a frame (three 256 MB ranges, ~0.47 ms) and three heap polls at
++ * PPU-released semaphores (184 MB of written pieces each, ~0.78 ms). Most of
++ * that memory holds nothing the engine caches. So a poll walks only the 1 MB
++ * chunks some check asked about lately (s_int). A chunk's first check reads its
++ * pages there and then (ww_int_pull), stamped one past the current epoch --
++ * later than any epoch a reader has recorded -- so a write left pending on a
++ * chunk no poll walked is still seen (at worst a copy is rechecked once for
++ * nothing). The set is cleared every WW_INT_DECAY full polls (~10 s at one a
++ * frame), so it follows the level and cannot grow back to the whole ranges; a
++ * chunk cleared is read again by its next check, the same way.
++ * Nexus differences from RACiT: the first-check read stamps epoch + 1 instead
++ * of moving the epoch (only the walker moves it, as before), and checks keep
++ * Nexus's lock-free path -- only a first check takes s_ww_lk, to serialize its
++ * read with the walker's polls. In this mode heap polls walk the heap's chunks
++ * in the set instead of the pieces full polls have seen written.
++ * RACACIT_WW_INTEREST=0: whole ranges (and the written-pieces heap poll) again. */
++#define WW_INT_SHIFT   20u
++#define WW_INT_CHUNKS  (unsigned)(WW_SPACE >> WW_INT_SHIFT)
++#define WW_INT_DECAY   600u
++static int      s_int_on;
++static volatile uint8_t s_int[WW_INT_CHUNKS];
++static unsigned s_int_n;                    /* chunks in the set */
++unsigned long long g_rsx_ww_demand_pulls;   /* RSX_ENG_STATS: chunks read by their first check */
++
 +static void ww_wg_start(void);      /* RSX_WW_GUARD, below */
  int rsx_ww_on(void)
  {
      if (s_on >= 0) return s_on;
-@@ -57,11 +58,136 @@ int rsx_ww_on(void)
+@@ -56,49 +84,449 @@ int rsx_ww_on(void)
+         return 0;
      }
      s_on = 1;
-     fprintf(stderr, "[rsx ww] write watch on: cached geometry and textures are rechecked only when written%c", 10);
+-    fprintf(stderr, "[rsx ww] write watch on: cached geometry and textures are rechecked only when written%c", 10);
++    { const char* ie = getenv("RACACIT_WW_INTEREST"); s_int_on = !(ie && *ie == '0'); }
++    fprintf(stderr, "[rsx ww] write watch on: cached geometry and textures are rechecked only when written%s%c",
++            s_int_on ? " (polls walk only the memory the caches use)" : "", 10);
 +    ww_wg_start();                         /* RSX_WW_GUARD (diagnostic) */
      return 1;
  }
@@ -7097,11 +7459,20 @@ index a747877..98c5441 100644
  /* Only s_ranges[0], the heap, and of it only the span full polls have seen
   * written (in Axiom a fraction of the 256 MB; the scan's cost is the span). A
   * page written outside it, or in another range, is stamped by the next full
-@@ -69,36 +195,232 @@ void rsx_ww_poll(void) { ww_poll_ranges(sizeof s_ranges / sizeof s_ranges[0]); }
+  * poll instead, with a later epoch: still after any check made in between, as
   * it was without this poll. */
  static uint64_t s_heap_lo = ~0ull, s_heap_hi;
- unsigned rsx_ww_heap_span_mb(void) { return s_heap_lo < s_heap_hi ? (unsigned)((s_heap_hi - s_heap_lo) >> 20) : 0u; }
+-unsigned rsx_ww_heap_span_mb(void) { return s_heap_lo < s_heap_hi ? (unsigned)((s_heap_hi - s_heap_lo) >> 20) : 0u; }
 -void rsx_ww_poll_heap(void) { ww_poll_ranges(1); }
++unsigned rsx_ww_heap_span_mb(void)
++{
++    if (s_int_on) {   /* the heap's chunks in the interest set */
++        unsigned n = 0;
++        for (unsigned c = s_ranges[0].ea >> WW_INT_SHIFT; c < (s_ranges[0].ea + s_ranges[0].size) >> WW_INT_SHIFT; c++) n += s_int[c];
++        return n;
++    }
++    return s_heap_lo < s_heap_hi ? (unsigned)((s_heap_hi - s_heap_lo) >> 20) : 0u;
++}
 +void rsx_ww_poll_heap(void)
 +{
 +    AcquireSRWLockExclusive(&s_ww_lk);
@@ -7178,14 +7549,75 @@ index a747877..98c5441 100644
 +    if (*q < e) *q = e;
 +    if (s_mw_n > 0) ww_mw_check(p, e);
 +}
-+static void ww_stamp(ULONG_PTR n)
++static void ww_stamp_at(ULONG_PTR n, unsigned e)
 +{
 +    for (ULONG_PTR i = 0; i < n; i++) {
 +        const uint64_t off = (uint64_t)((uint8_t*)s_buf[i] - vm_base);
-+        if (off < WW_SPACE) ww_raise((unsigned)(off >> WW_PAGE_SHIFT), s_epoch);
-+        if (off < WW_SPACE && rsx_ww_trace_hit((unsigned)off, 4096u)) rsx_ww_trace("poll stamps page 0x%08X", (unsigned)off);
++        if (off < WW_SPACE) ww_raise((unsigned)(off >> WW_PAGE_SHIFT), e);
++        if (off < WW_SPACE && rsx_ww_trace_hit((unsigned)off, 4096u)) rsx_ww_trace("poll stamps page 0x%08X (%u)", (unsigned)off, e);
 +    }
 +    g_rsx_ww_pages += n;
++}
++static void ww_stamp(ULONG_PTR n) { ww_stamp_at(n, s_epoch); }
++
++/* Interest (see the top): GetWriteWatch(RESET) over guest [off, off + size),
++ * every page it reports stamped `e`; pieces of at most WW_BUF pages, so a call
++ * can never overflow s_buf (and lose pages). Caller holds s_ww_lk. */
++static void ww_int_scan(uint64_t off, uint64_t size, unsigned e)
++{
++    const uint64_t most = (uint64_t)WW_BUF << WW_PAGE_SHIFT;
++    for (uint64_t done = 0; done < size; done += most) {
++        ULONG_PTR n = WW_BUF; DWORD gran = 0;
++        const uint64_t piece = size - done < most ? size - done : most;
++        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, vm_base + off + done, (SIZE_T)piece, s_buf, &n, &gran) != 0)
++            continue;   /* not committed (or not watched) there: nothing to report */
++        ww_stamp_at(n, e);
++    }
++}
++/* A poll with the interest set on: each range's runs of chunks in the set,
++ * stamped with the poll's (new) epoch. */
++static void ww_poll_interest(unsigned nr, const LARGE_INTEGER* f)
++{
++    for (unsigned r = 0; r < nr; r++) {
++        LARGE_INTEGER r0; QueryPerformanceCounter(&r0);
++        const unsigned c0 = s_ranges[r].ea >> WW_INT_SHIFT;
++        const unsigned c1 = c0 + (s_ranges[r].size >> WW_INT_SHIFT);
++        for (unsigned c = c0; c < c1; ) {
++            if (!s_int[c]) { c++; continue; }
++            unsigned e = c;
++            while (e < c1 && s_int[e]) e++;
++            ww_int_scan((uint64_t)c << WW_INT_SHIFT, (uint64_t)(e - c) << WW_INT_SHIFT, s_epoch);
++            c = e;
++        }
++        if (nr > 1) { LARGE_INTEGER r1; QueryPerformanceCounter(&r1);
++                      g_rsx_ww_range_us[r] += (unsigned long long)((r1.QuadPart - r0.QuadPart) * 1000000 / f->QuadPart); }
++    }
++    if (nr > 1) {
++        static unsigned s_full;
++        if (++s_full % WW_INT_DECAY == 0) { memset((void*)s_int, 0, sizeof s_int); s_int_n = 0; }
++    }
++}
++/* A check met chunks c..c1 not in the set: read them now (whatever the OS kept
++ * pending there since that chunk was last walked, stamped one past the current
++ * epoch) and add them, so every poll walks them from now on. Under s_ww_lk: no
++ * poll runs meanwhile, and s_buf is the polls' buffer. Never called inside a
++ * self_begin..self_end window (that thread holds the lock): the engine runs no
++ * check there (rsx_draw_engine.c eng_retire_write_back). */
++static void ww_int_pull(unsigned c, unsigned c1)
++{
++    AcquireSRWLockExclusive(&s_ww_lk);
++    const char* kind = s_mw_kind;
++    s_mw_kind = "a first check (write-watch interest)";
++    const unsigned e = s_epoch + 1u;
++    for (; c <= c1; c++) {
++        if (s_int[c]) continue;   /* a poll or another check added it */
++        const uint64_t co = (uint64_t)c << WW_INT_SHIFT;
++        if (!((WW_POLLED_MASK >> (co >> 28)) & 1u)) continue;   /* not a polled range: never trusted anyway */
++        ww_int_scan(co, 1ull << WW_INT_SHIFT, e);
++        s_int[c] = 1; s_int_n++; g_rsx_ww_demand_pulls++;
++    }
++    s_mw_kind = kind;
++    ReleaseSRWLockExclusive(&s_ww_lk);
 +}
 +
 +/* SPU PUTs stamp their pages themselves (Into the Nexus, Thram):
@@ -7287,6 +7719,14 @@ index a747877..98c5441 100644
      LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
      s_epoch++;
 +    const int heap = nr == 1;
++    if (s_int_on) {                         /* interest: only the chunks the caches use (see the top) */
++        ww_poll_interest(nr, &f);
++        QueryPerformanceCounter(&t1);
++        g_rsx_ww_poll_us += (unsigned long long)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
++        g_rsx_ww_polls++;
++        if (heap) { g_rsx_ww_heap_us += (unsigned long long)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart); g_rsx_ww_heap_polls++; }
++        return;
++    }
 +    static int s_span = -1;
 +    if (s_span < 0) { const char* e = getenv("RSX_WW_HEAP_SPAN"); s_span = e && *e == '1'; }
 +    if (heap && !s_span) {
@@ -7342,7 +7782,7 @@ index a747877..98c5441 100644
          { static unsigned long long per[32]; static unsigned polls; static int lg = -1; per[r] += n;
            if (lg < 0) lg = getenv("RSX_WW_LOG") ? 1 : 0;
            if (lg && ++polls % 2000 == 0)
-@@ -108,7 +430,7 @@ static void ww_poll_ranges(unsigned nr)
+@@ -108,7 +536,7 @@ static void ww_poll_ranges(unsigned nr)
      QueryPerformanceCounter(&t1);
      g_rsx_ww_poll_us += (unsigned long long)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
      g_rsx_ww_polls++;
@@ -7351,7 +7791,23 @@ index a747877..98c5441 100644
  }
  
  unsigned int rsx_ww_epoch(void) { return s_epoch; }
-@@ -185,6 +507,9 @@ void rsx_ww_self_begin(const void* host, unsigned int len)
+@@ -151,6 +579,15 @@ static int ww_since(const void* host, unsigned int len, unsigned int epoch, int
+     if (off >= WW_SPACE || off + len > WW_SPACE) return 1;
+     if (!((WW_POLLED_MASK >> (off >> 28)) & 1u) || !((WW_POLLED_MASK >> ((off + len - 1u) >> 28)) & 1u))
+         return 1;
++    if (s_int_on) {
++        /* Chunks no poll walks yet: read now (ww_int_pull) and walked by every
++         * poll from then on (until the set is next cleared). All in the set:
++         * nothing to do -- the lock-free path, as before. */
++        const unsigned c0 = (unsigned)(off >> WW_INT_SHIFT), c1 = (unsigned)((off + len - 1u) >> WW_INT_SHIFT);
++        unsigned c = c0;
++        while (c <= c1 && s_int[c]) c++;
++        if (c <= c1) ww_int_pull(c, c1);
++    }
+     const unsigned first = (unsigned)(off >> WW_PAGE_SHIFT);
+     const unsigned last  = (unsigned)((off + len - 1u) >> WW_PAGE_SHIFT);
+     for (unsigned p = first; p <= last; p++)
+@@ -185,6 +622,9 @@ void rsx_ww_self_begin(const void* host, unsigned int len)
  {
      uint8_t* base; SIZE_T size;
      if (!ww_pages_of(host, len, &base, &size)) return;
@@ -7361,7 +7817,7 @@ index a747877..98c5441 100644
      void* buf[256];
      const SIZE_T most = (SIZE_T)256 << WW_PAGE_SHIFT;   /* buf can never overflow */
      for (SIZE_T done = 0; done < size; done += most) {
-@@ -192,7 +517,7 @@ void rsx_ww_self_begin(const void* host, unsigned int len)
+@@ -192,7 +632,7 @@ void rsx_ww_self_begin(const void* host, unsigned int len)
          if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, base + done, size - done < most ? size - done : most,
                            buf, &n, &gran) != 0) continue;
          for (ULONG_PTR i = 0; i < n; i++)
@@ -7370,7 +7826,7 @@ index a747877..98c5441 100644
      }
  }
  
-@@ -203,12 +528,62 @@ void rsx_ww_self_end(const void* host, unsigned int len)
+@@ -203,12 +643,63 @@ void rsx_ww_self_end(const void* host, unsigned int len)
      ResetWriteWatch(base, size);
      const unsigned first = (unsigned)((uint64_t)(base - vm_base) >> WW_PAGE_SHIFT);
      for (unsigned p = first; p < first + (unsigned)(size >> WW_PAGE_SHIFT); p++) s_self[p] = s_epoch + 1u;
@@ -7420,6 +7876,7 @@ index a747877..98c5441 100644
  unsigned long long g_rsx_ww_poll_us, g_rsx_ww_polls, g_rsx_ww_pages;   /* RSX_ENG_STATS */
  unsigned long long g_rsx_ww_heap_us, g_rsx_ww_heap_polls, g_rsx_ww_range_us[3];
 +unsigned long long g_rsx_ww_spu_puts, g_rsx_ww_spu_pages, g_rsx_ww_bumps;
++unsigned long long g_rsx_ww_demand_pulls;
 +int          rsx_ww_spu_stamp_on(void) { return 0; }
 +void         rsx_ww_spu_put(uint32_t ea, uint32_t size) { (void)ea; (void)size; }
 +void         rsx_ww_bump(void) {}
@@ -7924,13 +8381,38 @@ index 48278e7..6bf73b5 100644
       * sys_net NID LBP imports so none fall to the unresolved-NID default. */
      ps3_hle_register_ctx(0x6005CDE1u, "_sys_net_errno_loc",     hle_net_errno_loc);
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 1cbaf69..26c0ec0 100644
+index 1cbaf69..0f32447 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -353,8 +353,16 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+@@ -39,6 +39,7 @@ static inline void spu_fpcr_set(unsigned long long v) { __asm__ volatile("msr fp
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stdatomic.h>   /* the SPU idle wait's spin/yield limits (public RACiT PR #126) */
+ #include "../platform/ps3_setjmp.h"   /* setjmp/longjmp that never unwind (Windows) */
+ 
+ /* Byte-range inequality, 8 bytes a step. The toolchain's memcmp (zig's
+@@ -352,51 +353,108 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+  *     state -- one SPU's tag wait satisfied by the other SPU's transfer.
   * ===========================================================================*/
  #define SPU_MAX_CONTEXTS 8
- 
+-
++/* Overflow slots (2026-12-04). The persistent SPURS policy-module contexts (one
++ * per workload and SPU) never give their slot back, so the eight above fill up
++ * once enough workloads have run: "[SPU] more than 8 contexts hold an MFC
++ * engine at once; the rest share one" is in Into the Nexus owner logs (v96,
++ * v98) as it was in every A Crack in Time log. From then on every further
++ * context (1) shared ONE engine's command queue and tag mask with the others --
++ * one SPU's tag wait could be satisfied by another SPU's transfer -- and (2)
++ * never hit the per-thread memo below, so it scanned all eight slots and took
++ * the claim lock on EVERY MFC channel access, five to a transfer. RACiT fixed
++ * this with an engine per context (in the context on Windows v122-v128 and
++ * Android .36+; a growable registry since 1.2). Here, so spu_context's layout
++ * (and every lifted SPU job) stays as it is: contexts past the table take a
++ * slot of their own from this pool, found by the same lookup, memo included.
++ * Only if the pool is full too do the rest share one engine, as before. */
++#define SPU_MFC_MORE 56
++
 +/* A cache line of its own at the start: mfc_engine is 520 bytes, so packed, one
 + * slot's tag_completed (written on every DMA) shared a line with the next slot's
 + * ctx, which mfc_for reads on every channel access. */
@@ -7945,7 +8427,10 @@ index 1cbaf69..26c0ec0 100644
      mfc_engine   mfc;
  } spu_mfc_slot;
  
-@@ -363,9 +371,21 @@ static SRWLOCK      s_mfc_claim_lock = SRWLOCK_INIT;
+ static spu_mfc_slot s_mfc_slots[SPU_MAX_CONTEXTS];
++static spu_mfc_slot s_mfc_more[SPU_MFC_MORE];
++static volatile long s_mfc_nmore;       /* overflow slots handed out so far (never shrinks; released ones are reused) */
+ static SRWLOCK      s_mfc_claim_lock = SRWLOCK_INIT;
  
  static mfc_engine* mfc_for(spu_context* ctx)
  {
@@ -7956,19 +8441,114 @@ index 1cbaf69..26c0ec0 100644
 +     * checked against the slot itself, so a released or re-claimed slot falls
 +     * through to the scan. SPU_DMA_FAST=0 = the scan every time. */
 +    static SPU_TLS spu_context* t_ctx;
-+    static SPU_TLS int t_slot = -1;
-+    if (t_ctx == ctx && t_slot >= 0 && s_mfc_slots[t_slot].ctx == ctx && spu_dma_fast())
-+        return &s_mfc_slots[t_slot].mfc;
++    static SPU_TLS spu_mfc_slot* t_slot;
++    if (t_ctx == ctx && t_slot && t_slot->ctx == ctx && spu_dma_fast())
++        return &t_slot->mfc;
      for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
 -        if (s_mfc_slots[i].ctx == ctx)
 +        if (s_mfc_slots[i].ctx == ctx) {
-+            t_ctx = ctx; t_slot = i;
++            t_ctx = ctx; t_slot = &s_mfc_slots[i];
              return &s_mfc_slots[i].mfc;
++        }
++    for (long i = 0, n = s_mfc_nmore; i < n; i++)
++        if (s_mfc_more[i].ctx == ctx) {
++            t_ctx = ctx; t_slot = &s_mfc_more[i];
++            return &s_mfc_more[i].mfc;
 +        }
  
      /* No slot yet: take one. The engine is initialized before the slot is
       * published, so it is never visible to anyone in a half-reset state. */
-@@ -479,6 +499,10 @@ static void spu_linewatch_note(const spu_context* ctx, uint32_t ea, const uint8_
+-    mfc_engine* e = NULL;
++    spu_mfc_slot* got = NULL;
+     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+-    for (int i = 0; i < SPU_MAX_CONTEXTS && !e; i++) {
+-        if (s_mfc_slots[i].ctx != NULL) continue;
+-        mfc_engine_init(&s_mfc_slots[i].mfc);
+-        s_mfc_slots[i].ctx = ctx;
+-        e = &s_mfc_slots[i].mfc;
+-    }
+-    if (!e) {
+-        /* Out of slots: fall back to a shared engine (correct for single-SPU).
+-         * Reachable only with more than SPU_MAX_CONTEXTS contexts running at
+-         * the same time, which is more SPUs than the machine has -- and the
+-         * sharing is silent, so say it once. Its one-time init is inside the
+-         * lock as well, or two threads arriving together would each memset an
+-         * engine the other is already using. */
+-        static mfc_engine fallback;
+-        static int fallback_init = 0;
+-        if (!fallback_init) {
+-            mfc_engine_init(&fallback);
+-            fallback_init = 1;
+-            fprintf(stderr, "[SPU] more than %d contexts hold an MFC engine at "
+-                    "once; the rest share one\n", SPU_MAX_CONTEXTS);
+-            fflush(stderr);
+-        }
+-        e = &fallback;
++    for (int i = 0; i < SPU_MAX_CONTEXTS && !got; i++)
++        if (s_mfc_slots[i].ctx == NULL) got = &s_mfc_slots[i];
++    for (long i = 0; i < s_mfc_nmore && !got; i++)
++        if (s_mfc_more[i].ctx == NULL) got = &s_mfc_more[i];
++    if (!got && s_mfc_nmore < SPU_MFC_MORE) {
++        got = &s_mfc_more[s_mfc_nmore];
++        mfc_engine_init(&got->mfc);
++        got->ctx = ctx;
++        MemoryBarrier();                    /* the slot is owned before the count shows it */
++        InterlockedIncrement(&s_mfc_nmore);
++        const long n = s_mfc_nmore;
++        if ((n & (n - 1)) == 0)
++            fprintf(stderr, "[SPU] more than %d contexts hold an MFC engine at once: each has its own (%ld overflow slot%s in use)\n",
++                    SPU_MAX_CONTEXTS, n, n == 1 ? "" : "s");
++        ReleaseSRWLockExclusive(&s_mfc_claim_lock);
++        t_ctx = ctx; t_slot = got;
++        return &got->mfc;
++    }
++    if (got) {
++        mfc_engine_init(&got->mfc);
++        got->ctx = ctx;
++        ReleaseSRWLockExclusive(&s_mfc_claim_lock);
++        t_ctx = ctx; t_slot = got;
++        return &got->mfc;
++    }
++    /* Out of slots: fall back to a shared engine (correct for single-SPU).
++     * Reachable only with more than SPU_MAX_CONTEXTS + SPU_MFC_MORE contexts
++     * holding an engine at once -- and the sharing is silent, so say it once.
++     * Its one-time init is inside the lock as well, or two threads arriving
++     * together would each memset an engine the other is already using. */
++    static mfc_engine fallback;
++    static int fallback_init = 0;
++    if (!fallback_init) {
++        mfc_engine_init(&fallback);
++        fallback_init = 1;
++        fprintf(stderr, "[SPU] more than %d contexts hold an MFC engine at "
++                "once; the rest share one\n", SPU_MAX_CONTEXTS + SPU_MFC_MORE);
++        fflush(stderr);
+     }
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+-    return e;
++    return &fallback;
+ }
+ 
+ /* Give the slot `ctx` holds back to the table, called when its context is done.
+@@ -412,10 +470,16 @@ void spu_mfc_release(spu_context* ctx)
+ {
+     if (!ctx) return;
+     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+-    for (int i = 0; i < SPU_MAX_CONTEXTS; i++) {
++    int done = 0;
++    for (int i = 0; i < SPU_MAX_CONTEXTS && !done; i++) {
+         if (s_mfc_slots[i].ctx != ctx) continue;
+         s_mfc_slots[i].ctx = NULL;
+-        break;
++        done = 1;
++    }
++    for (long i = 0; i < s_mfc_nmore && !done; i++) {
++        if (s_mfc_more[i].ctx != ctx) continue;
++        s_mfc_more[i].ctx = NULL;
++        done = 1;
+     }
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+ }
+@@ -479,6 +543,10 @@ static void spu_linewatch_note(const spu_context* ctx, uint32_t ea, const uint8_
      static int64_t s_lw = -2;
      if (s_lw == -2) { const char* e = getenv("SPU_LINEWATCH"); s_lw = e ? (int64_t)(strtoul(e, 0, 16) & ~127u) : -1; }
      if (s_lw < 0 || (ea & ~127u) != (uint32_t)s_lw) return;
@@ -7979,7 +8559,66 @@ index 1cbaf69..26c0ec0 100644
      static int n, nmax = -1; if (nmax < 0) { const char* m = getenv("SPU_LINEWATCH_MAX"); nmax = m ? atoi(m) : 400; }
      if (n++ >= nmax) return;
      uint32_t w[16];
-@@ -614,7 +638,9 @@ found:
+@@ -549,24 +617,41 @@ found:
+      * SPU<->SPU and PPU->SPU hand-offs (Bink's two decode lanes meet every
+      * slice) see sub-microsecond latency instead of a 50-100 us timer sleep;
+      * on a small host the waiting thread must step aside for the one it is
+-     * waiting on. */
+-    static int s_spin = 0, s_yield = 0;
+-    if (!s_spin) {
++     * waiting on.
++     * The spin is a time (RACiT v125, 2026-11-21; here 2026-12-04) -- 240 us,
++     * or 3 us with RACACIT_CPU_WAITS=sleep (racacit_short_spins, sys_timer.c):
++     * the old 20000 / 256 pauses on the dev PC, converted to this CPU's pauses
++     * (racacit_spin_count; a pause lasts ~2.5x longer on recent Intel cores);
++     * the yields after it stay counts. */
++    /* s_yield is stored before s_spin is published (release), and read after
++     * s_spin is (acquire): a thread that sees the spin set sees the yield set too
++     * (public RACiT PR #126; as plain ints the compiler could reorder them, and a
++     * thread seeing s_spin before s_yield slept on its first idle instead of
++     * yielding). */
++    static atomic_int s_spin, s_yield;
++    int spin = atomic_load_explicit(&s_spin, memory_order_acquire);
++    if (!spin) {
+ #ifdef _WIN32
+         SYSTEM_INFO si; GetSystemInfo(&si); long ncpu = (long)si.dwNumberOfProcessors;
+ #else
+         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+ #endif
+-        s_spin  = ncpu >= 8 ? 20000 : 256;
+-        s_yield = ncpu >= 8 ? 40000 : 1024;
+-    }
+-    if (++t_idle < (unsigned)s_spin) {
++        extern int racacit_short_spins(void);
++        extern unsigned racacit_spin_count(unsigned legacy, unsigned ns);
++        const int big = ncpu >= 8 && !racacit_short_spins();
++        const int sp = (int)(big ? racacit_spin_count(20000, 240000) : racacit_spin_count(256, 3000));
++        atomic_store_explicit(&s_yield, sp + (big ? 20000 : 768), memory_order_relaxed);
++        atomic_store_explicit(&s_spin, sp, memory_order_release);
++        spin = sp;
++    }
++    const int yield = atomic_load_explicit(&s_yield, memory_order_relaxed);
++    if (++t_idle < (unsigned)spin) {
+ #if defined(__x86_64__) || defined(_M_X64)
+         __builtin_ia32_pause();
+ #endif
+         return;
+     }
+-    if (t_idle < (unsigned)s_yield) {
++    if (t_idle < (unsigned)yield) {
+ #ifdef _WIN32
+         SwitchToThread();
+ #else
+@@ -574,7 +659,7 @@ found:
+ #endif
+         return;
+     }
+-    unsigned over = t_idle - (unsigned)s_yield;
++    unsigned over = t_idle - (unsigned)yield;
+     unsigned us = 20u << ((over >> 9) > 3 ? 3 : (over >> 9));   /* 20..160 */
+     if (us > 200) us = 200;
+ #ifdef _WIN32
+@@ -614,7 +699,9 @@ found:
   * who, pc/lr and the line's first 64 bytes afterwards. racacit_ring_dump()
   * prints it (the stall watch calls it): the interleaving behind a lost
   * update, which no single snapshot can show. */
@@ -7990,7 +8629,7 @@ index 1cbaf69..26c0ec0 100644
  typedef struct { unsigned long long t; uint32_t ea, id, pc; char op; uint8_t line[64]; } ring_ent;
  static ring_ent s_ring[512]; static volatile long s_ring_n;
  static int ring_on(void)
-@@ -1091,6 +1117,9 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -1091,6 +1178,9 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
       * work descriptor or is waiting on a channel we never satisfy; the channel
       * mix distinguishes those. */
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
@@ -8000,7 +8639,71 @@ index 1cbaf69..26c0ec0 100644
        if (s_c) { static unsigned long long w[128]; static unsigned long long n;
            w[channel & 127]++;
            if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
-@@ -1486,7 +1515,18 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1249,9 +1339,35 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
+ 
+ /* Signal the per-SPU wait CV so a blocked spu_rdch re-checks its predicate.
+  * MUST be called by every producer AFTER it makes a read predicate true. */
++/* Only a context that is ASLEEP on its channel CV needs the CV broadcast
++ * (public RACiT PR #58, in RACiT's Windows builds since v122; here 2026-12-04).
++ * spu_ch_wake runs on every notify -- every PPU store / stwcx. into a reserved
++ * line and every committing PUTLLC, under the lock-line lock -- and the
++ * broadcast (the CV object's mutex plus the broadcast) was paid there even
++ * though the waiter was spinning, which is where it almost always is
++ * (SPU_LR_STATS: no wait ever ended by a notify after sleeping). Sleepers count
++ * themselves in a small table hashed by context (a collision only costs a
++ * needless broadcast); the waker publishes its predicate, then fences and reads
++ * the count, the sleeper bumps the count, then fences and re-reads the
++ * predicate -- one of the two always sees the other. The sleeps are also
++ * bounded, so nothing can hang on a missed wake.
++ * SPU_WAKE_ALWAYS=1: broadcast on every wake as before. */
++static volatile long s_ch_sleepers[256];
++static inline volatile long* spu_ch_sleep_slot(const spu_context* c)
++{ const uintptr_t p = (uintptr_t)c; return &s_ch_sleepers[((p >> 6) ^ (p >> 14)) & 255u]; }
++static void spu_ch_sleep_enter(const spu_context* c)
++{ InterlockedIncrement(spu_ch_sleep_slot(c)); MemoryBarrier(); }
++static void spu_ch_sleep_leave(const spu_context* c)
++{ InterlockedDecrement(spu_ch_sleep_slot(c)); }
+ void spu_ch_wake(spu_context* ctx)
+ {
+     if (!ctx) return;
++    static int s_always = -1;
++    if (s_always < 0) { const char* e = getenv("SPU_WAKE_ALWAYS"); s_always = (e && *e && *e != '0') ? 1 : 0; }
++    if (!s_always) {
++        MemoryBarrier();
++        if (!*spu_ch_sleep_slot(ctx)) return;
++    }
+     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
+ }
+ 
+@@ -1271,11 +1387,13 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+     {
+         unsigned long long start = GetTickCount64(), next_hb = 2000;
+         while (!spu_ch_ready(ctx, channel)) {
++            spu_ch_sleep_enter(ctx);
+             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+             if (!spu_ch_ready(ctx, channel))
+                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
+             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
++            spu_ch_sleep_leave(ctx);
+             unsigned long long waited = GetTickCount64() - start;
+             if (waited >= next_hb) {
+                 fprintf(stderr, "[ch-wait] spu=%X pc=0x%05X ch=%u waited=%llums evstat=0x%X evmask=0x%X resv[valid=%d ea=0x%08X]\n",
+@@ -1399,11 +1517,13 @@ extern _Thread_local unsigned long long t_spu_job_wait_us;   /* spu_drain.c, SPU
+             return; }
+         if (t.QuadPart - t0.QuadPart < spin) { YieldProcessor(); continue; }
+         yz_lockstep_block_begin(ctx);
++        spu_ch_sleep_enter(ctx);
+         AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+         if (!(ctx->event_status & ctx->event_mask) && ctx->resv_valid)
+             SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                       (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
+         ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
++        spu_ch_sleep_leave(ctx);
+         yz_lockstep_block_end(ctx);
+         slept = 1;
+     }
+@@ -1486,7 +1606,18 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
      }
      case SPU_RdEventMask:   v = ctx->event_mask;                        break;
      case SPU_RdEventStat:   spu_resv_lost_poll(ctx); v = ctx->event_status; break;
@@ -8020,7 +8723,7 @@ index 1cbaf69..26c0ec0 100644
      case SPU_RdSRR0:        v = ctx->srr0;                              break;
      default:
          v = 0;
-@@ -2133,7 +2173,11 @@ spu_fn spu_lookup_ctx(const spu_context* ctx, uint32_t addr, int image_id)
+@@ -2133,7 +2264,11 @@ spu_fn spu_lookup_ctx(const spu_context* ctx, uint32_t addr, int image_id)
          fn = spu_lookup_reloc(ctx, addr, &delta);
          if (fn) { ((spu_context*)ctx)->ls_delta = delta; return fn; }
      }
@@ -8033,7 +8736,7 @@ index 1cbaf69..26c0ec0 100644
          spu_dump_unknown_job(ctx, addr);
      return NULL;
  }
-@@ -2147,6 +2191,58 @@ void spu_register_overlay_image(int image_id, uint32_t base, const uint8_t* byte
+@@ -2147,6 +2282,58 @@ void spu_register_overlay_image(int image_id, uint32_t base, const uint8_t* byte
  }
  
  /* As above, identified by the 16 bytes at `anchor` into the image. */
@@ -8092,7 +8795,7 @@ index 1cbaf69..26c0ec0 100644
  void spu_register_overlay_image_at(int image_id, uint32_t base, const uint8_t* bytes, uint32_t size, uint32_t anchor)
  {
      if (s_ovl_count >= SPU_OVL_MAX || size < anchor + 16 || base + size > SPU_LS_SIZE) return;
-@@ -2191,6 +2287,7 @@ void spu_register_overlay_image_at(int image_id, uint32_t base, const uint8_t* b
+@@ -2191,6 +2378,7 @@ void spu_register_overlay_image_at(int image_id, uint32_t base, const uint8_t* b
            }
            free(ix);
        } }
@@ -8100,6 +8803,22 @@ index 1cbaf69..26c0ec0 100644
      (void)n;
  }
  
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index f2a694a..88533ae 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -55,7 +55,10 @@ void spu_lockline_lock(void)
+         extern int racacit_few_cpus(void);
+         HMODULE m = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
+         if (m) { s_woa = (woa_fn)(void*)GetProcAddress(m, "WaitOnAddress"); s_wba = (wba_fn)(void*)GetProcAddress(m, "WakeByAddressSingle"); }
+-        if (racacit_few_cpus()) s_ll_spin = 128;
++        /* 1.5 us or 49 us: the old 128 / 4096 pauses on the dev PC, in this CPU's
++         * pauses (RACiT v125; sys_timer.c racacit_spin_count). */
++        extern unsigned racacit_spin_count(unsigned legacy, unsigned ns);
++        s_ll_spin = (int)(racacit_few_cpus() ? racacit_spin_count(128, 1500) : racacit_spin_count(4096, 49000));
+         s_ll_init = 1;
+     }
+     unsigned spins = 0, rounds = 0;
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
 index 8de0b2c..84a6d93 100644
 --- a/runtime/spu/spu_context.h
@@ -8545,10 +9264,353 @@ index b89c4c9..11c9aae 100644
      if (g_ppu_thread_entry_trampoline) {
          s_exit_armed = 1;
 diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
-index c4ff4f6..5c8ab59 100644
+index c4ff4f6..4dfb6e4 100644
 --- a/runtime/syscalls/sys_timer.c
 +++ b/runtime/syscalls/sys_timer.c
-@@ -375,9 +375,32 @@ static int usleep_real_sleep(uint32_t lr, uint64_t usec, int64_t now)
+@@ -337,17 +337,333 @@ void ps3_tl(char ev, uint32_t a, uint32_t b)
+     ps3_tl_at(ps3_qpc_us(), ev, a, b);
+ }
+ 
++#ifndef _WIN32
++/* The Windows build's core-class rules (see there); unchanged here. */
++int racacit_short_spins(void) { return 0; }
++unsigned racacit_spin_count(unsigned legacy, unsigned ns) { (void)ns; return legacy; }
++#endif
+ #ifdef _WIN32
+-/* Under 16 CPU threads the runtime stops spinning where it can: see the callers. */
+-int racacit_few_cpus(void)
+-{
+-    static int s_few = -1;
+-    if (s_few < 0) {
+-        DWORD_PTR pm = 0, sm = 0; unsigned n = 0;
+-        if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) for (; pm; pm >>= 1) n += (unsigned)(pm & 1u);
+-        s_few = n > 0 && n < 16;
++/* ---- CPU topology and the wait style ---------------------------------------
++ * Ported from RACiT v125/v126 (2026-11-21/23) to Into the Nexus 2026-12-04.
++ *
++ * The runtime's waits come in two styles. With CPUs to spare a thread waiting
++ * on another spins for a while (the lowest hand-off latency); on a small CPU it
++ * steps aside early and sleeps, freeing the CPU the other thread needs (the
++ * racacit_few_cpus() callers). The rule is 16 logical processors, as before.
++ *
++ * NEXUS DIFFERENCE: RACiT also puts every hybrid CPU (Intel P + E cores) on the
++ * sleeping side and keeps the game on its P-cores. That path has never been
++ * shown to help: the one real hybrid log (i9-13900F, RACiT v129, 2026-11-28)
++ * ran badly and it is the main suspect. So here a hybrid CPU keeps the old
++ * thread-count rule and Windows' placement unless a setting asks:
++ * RACACIT_CPU_WAITS=spin|sleep forces a style; RACACIT_FAST_CORES=1 keeps the
++ * game on a hybrid CPU's fast cores (and then gives it quiet cores among them),
++ * =0 never does. A process affinity the player set (Task Manager, start
++ * /affinity) is kept, and only its CPUs are counted. */
++typedef struct {            /* SYSTEM_CPU_SET_INFORMATION with its CpuSet member, Windows 10+ (32 bytes) */
++    DWORD Size, Type;
++    DWORD Id; WORD Group;
++    BYTE  LogicalProcessorIndex, CoreIndex, LastLevelCacheIndex, NumaNodeIndex, EfficiencyClass, AllFlags;
++    DWORD Reserved; DWORD64 AllocationTag;
++} rc_cpu_set;
++typedef BOOL (WINAPI* rc_gscsi_fn)(void*, ULONG, PULONG, HANDLE, ULONG);
++typedef BOOL (WINAPI* rc_scs_fn)(HANDLE, const ULONG*, ULONG);
++static struct {
++    int ok;                          /* the CPU set list was read */
++    int lps, cores, llcs, classes;   /* within the process affinity */
++    int fast_lps, fast_cores;        /* the highest efficiency class */
++    int user_mask;                   /* the process affinity is narrower than the system's */
++    ULONG fast_ids[256]; int nfast;
++    /* Every CPU set within the affinity, for racacit_cpu_setup's quiet cores. */
++    struct { ULONG id; BYTE core, llc, fast; } cs[256]; int ncs;
++} s_topo;
++static volatile long s_topo_state;   /* 0 not read, 1 reading, 2 read */
++static void topo_read(void)
++{
++    DWORD_PTR pm = 0, sm = 0;
++    if (!GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) pm = sm = 0;
++    s_topo.user_mask = pm && sm && pm != sm;
++    { unsigned n = 0; for (DWORD_PTR m = pm; m; m >>= 1) n += (unsigned)(m & 1u); s_topo.lps = (int)n; }
++    HMODULE k32 = GetModuleHandleA("kernel32.dll");
++    rc_gscsi_fn gs = k32 ? (rc_gscsi_fn)(void*)GetProcAddress(k32, "GetSystemCpuSetInformation") : NULL;
++    if (!gs) return;                 /* before Windows 10: thread count only */
++    ULONG len = 0;
++    gs(NULL, 0, &len, GetCurrentProcess(), 0);
++    if (!len || len > (1u << 20)) return;
++    unsigned char* buf = (unsigned char*)malloc(len);
++    if (!buf) return;
++    if (!gs(buf, len, &len, GetCurrentProcess(), 0)) { free(buf); return; }
++    unsigned char seen_core[256] = { 0 }, seen_llc[256] = { 0 }, seen_class[256] = { 0 };
++    int top = -1, sets = 0;
++    for (int pass = 0; pass < 2; pass++)       /* the fastest class first, then the counts */
++        for (ULONG off = 0; off + sizeof(rc_cpu_set) <= len; ) {
++            const rc_cpu_set* c = (const rc_cpu_set*)(buf + off);
++            if (c->Size < sizeof(rc_cpu_set)) break;
++            off += c->Size;
++            if (c->Type != 0 /* CpuSetInformation */) continue;
++            if (c->Group == 0 && pm && c->LogicalProcessorIndex < 64 && !((pm >> c->LogicalProcessorIndex) & 1u)) continue;
++            if (pass == 0) { if ((int)c->EfficiencyClass > top) top = (int)c->EfficiencyClass; continue; }
++            const int fast = (int)c->EfficiencyClass == top;
++            sets++;
++            if (!seen_class[c->EfficiencyClass]) { seen_class[c->EfficiencyClass] = 1; s_topo.classes++; }
++            if (!seen_llc[c->LastLevelCacheIndex]) { seen_llc[c->LastLevelCacheIndex] = 1; s_topo.llcs++; }
++            if (!seen_core[c->CoreIndex]) { seen_core[c->CoreIndex] = 1; s_topo.cores++; if (fast) s_topo.fast_cores++; }
++            if (fast) { s_topo.fast_lps++; if (s_topo.nfast < 256) s_topo.fast_ids[s_topo.nfast++] = c->Id; }
++            if (s_topo.ncs < 256) {
++                s_topo.cs[s_topo.ncs].id = c->Id; s_topo.cs[s_topo.ncs].core = c->CoreIndex;
++                s_topo.cs[s_topo.ncs].llc = c->LastLevelCacheIndex; s_topo.cs[s_topo.ncs].fast = (BYTE)fast;
++                s_topo.ncs++;
++            }
++        }
++    free(buf);
++    if (sets) { s_topo.ok = 1; s_topo.lps = sets; }
++}
++static void topo_get(void)
++{
++    if (s_topo_state == 2) return;
++    if (InterlockedCompareExchange(&s_topo_state, 1, 0) == 0) { topo_read(); InterlockedExchange(&s_topo_state, 2); return; }
++    while (s_topo_state != 2) SwitchToThread();
++}
++/* The wait style, decided once: 1 = sleep early (racacit_few_cpus). */
++static volatile int s_waits = -1;
++static volatile int s_short_spins;   /* the sleeping style for a reason other than the thread count */
++static const char* s_waits_why = "";
++static int waits_decide(void)
++{
++    if (s_waits >= 0) return s_waits;
++    topo_get();
++    const char* e = getenv("RACACIT_CPU_WAITS");
++    int w, sh = 0; const char* why;
++    if (e && !strcmp(e, "spin"))                { w = 0; why = "spin (RACACIT_CPU_WAITS)"; }
++    else if (e && !strcmp(e, "sleep"))          { w = 1; sh = 1; why = "sleep (RACACIT_CPU_WAITS)"; }
++    else if (s_topo.lps > 0 && s_topo.lps < 16) { w = 1; why = "sleep (under 16 CPU threads)"; }
++    else                                        { w = 0; why = "spin (16+ CPU threads)"; }
++    s_short_spins = sh; s_waits_why = why;
++    s_waits = w;
++    return w;
++}
++/* The sleeping style: under 16 CPU threads, or by setting. */
++int racacit_few_cpus(void) { return waits_decide(); }
++/* The SPU idle wait's short form (spu_channels.c): only by setting here (RACiT
++ * also takes it on every hybrid CPU), not the thread count -- a small
++ * one-class CPU keeps the old rule there. */
++int racacit_short_spins(void) { waits_decide(); return s_short_spins; }
++
++/* Spin limits were counts of pause instructions, tuned on the dev PC's Ryzen
++ * (11.9 ns a pause). A pause lasts far longer on recent Intel cores, so the same
++ * count was a different wait on every CPU. A limit is now its time on the dev
++ * PC (`ns`) divided by this CPU's pause, kept within 1/8 to 2x of the old count.
++ * RACACIT_SPIN_TIMED=0 restores the counts. */
++static volatile double s_pause_ns;
++static double pause_ns(void)
++{
++    double p = s_pause_ns;
++    if (p > 0.0) return p;
++    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
++    double best = 0.0;
++    for (int r = 0; r < 7; r++) {    /* the fastest of a few: a preempted timing reads slow */
++        QueryPerformanceCounter(&a);
++        for (int i = 0; i < 2000; i++) YieldProcessor();
++        QueryPerformanceCounter(&b);
++        const double ns = (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / 2000.0;
++        if (ns > 0.0 && (best == 0.0 || ns < best)) best = ns;
+     }
+-    return s_few;
++    if (!(best > 0.0)) best = 11.9;
++    s_pause_ns = best;
++    return best;
++}
++unsigned racacit_spin_count(unsigned legacy, unsigned ns)
++{
++#if defined(__x86_64__) || defined(_M_X64)
++    static int s_timed = -1;
++    if (s_timed < 0) { const char* e = getenv("RACACIT_SPIN_TIMED"); s_timed = !(e && *e == '0'); }
++    if (!s_timed || !ns || !legacy) return legacy;
++    double n = (double)ns / pause_ns();
++    const double lo = legacy / 8.0 > 8.0 ? legacy / 8.0 : 8.0, hi = legacy * 2.0;
++    if (n < lo) n = lo;
++    if (n > hi) n = hi;
++    return (unsigned)(n + 0.5);
++#else
++    (void)ns; return legacy;
++#endif
++}
++
++/* ---- Quiet cores (RACiT v126, 2026-11-23) ---------------------------------
++ * Two threads set the frame rate on most PCs: the RSX FIFO walker (it decodes
++ * the game's command buffer and, with the split walker, hands every draw to the
++ * engine's sink thread -- Into the Nexus's Thram is walker-bound) and the PPU
++ * main thread. Both ran wherever Windows put them, among ~10 busy threads (SPU
++ * lanes, the SPURS kernels, the backend worker, the pipeline builder, audio).
++ * On a 6-core / 12-thread CPU that means sharing a core with another busy
++ * thread through hyper-threading, and the walker then runs slower: in RACiT's
++ * Axiom City 15.7 -> 21.0 ms a frame with its sibling kept busy; with quiet
++ * cores the walker went 16.5 -> 14.8 ms a frame and on-time presents 59-90% ->
++ * 89-100% (A/B, 6 cores / 12 threads).
++ *
++ * With SMT and 6+ cores, each of the two gets a physical core of its own: the
++ * process default CPU sets leave those cores out (every other thread, the
++ * driver's included, stays off them) and the walker and the main thread are
++ * given one each (racacit_cpu_role / here). With the split walker the walker
++ * keeps its core in Nexus and Windows places the sink thread (rsx_engine_split.c
++ * RSX_SPLIT_PLACE; RACiT's swap measured slower here). On 6+
++ * cores without SMT the walker is raised one priority step instead, so SPU
++ * lanes do not preempt it. RACACIT_QUIET_CORES=0 leaves placement to Windows;
++ * =1 applies it even with a hand-set process affinity (within it) and on 4-5
++ * cores (the walker only). */
++static struct {
++    int mode;                         /* 0 none, 1 quiet cores, 2 walker priority */
++    ULONG walker[4]; int nwalker;     /* the walker's core (its logical processors) */
++    int walker_core, main_core;
++} s_quiet;
++
++/* The fastest class's cores (or all, on a one-class CPU), grouped. */
++typedef struct { BYTE core, llc; ULONG ids[4]; int n; } rc_core;
++static int quiet_cores_list(rc_core* out, int most, int fast_only)
++{
++    int n = 0;
++    for (int i = 0; i < s_topo.ncs; i++) {
++        if (fast_only && !s_topo.cs[i].fast) continue;
++        int k = 0;
++        while (k < n && out[k].core != s_topo.cs[i].core) k++;
++        if (k == n) { if (n == most) continue; out[n].core = s_topo.cs[i].core; out[n].llc = s_topo.cs[i].llc; out[n].n = 0; n++; }
++        if (out[k].n < 4) out[k].ids[out[k].n++] = s_topo.cs[i].id;
++    }
++    return n;
++}
++
++static void quiet_cores_setup(int fast_only, char* place, size_t place_size)
++{
++    const char* qe = getenv("RACACIT_QUIET_CORES");
++    const int force = qe && *qe == '1';
++    if (qe && *qe == '0') { snprintf(place, place_size, "; quiet cores off (RACACIT_QUIET_CORES=0)"); return; }
++    if (!s_topo.ok) return;
++    if (s_topo.user_mask && !force) return;
++    rc_core cores[128];
++    const int nc = quiet_cores_list(cores, 128, fast_only);
++    int smt = 0;
++    for (int i = 0; i < nc; i++) if (cores[i].n > 1) smt = 1;
++    const int quiet = smt ? (nc >= 6 ? 2 : (force && nc >= 4) ? 1 : 0) : 0;
++    if (!quiet) {
++        if (nc >= 6 || (force && nc >= 4)) {
++            s_quiet.mode = 2;
++            snprintf(place, place_size, "; walker raised a priority step (%d cores, no SMT)", nc);
++        }
++        return;
++    }
++    /* From the L3 group with the most cores, its last ones (core 0 takes most
++     * of the system's interrupts). */
++    int best_llc = cores[0].llc, best_n = 0;
++    for (int i = 0; i < nc; i++) {
++        int c = 0;
++        for (int j = 0; j < nc; j++) c += cores[j].llc == cores[i].llc;
++        if (c > best_n) { best_n = c; best_llc = cores[i].llc; }
++    }
++    int pick[2] = { -1, -1 };
++    for (int q = 0; q < quiet; q++)
++        for (int i = 0; i < nc; i++) {
++            if (cores[i].llc != best_llc || i == pick[0]) continue;
++            if (pick[q] < 0 || cores[i].core > cores[pick[q]].core) pick[q] = i;
++        }
++    if (pick[0] < 0 || (quiet == 2 && pick[1] < 0)) return;
++    ULONG rest[256]; ULONG nrest = 0;
++    for (int i = 0; i < nc; i++)
++        if (i != pick[0] && i != pick[1])
++            for (int k = 0; k < cores[i].n && nrest < 256; k++) rest[nrest++] = cores[i].ids[k];
++    HMODULE k32 = GetModuleHandleA("kernel32.dll");
++    rc_scs_fn sp = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetProcessDefaultCpuSets") : NULL;
++    rc_scs_fn st = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetThreadSelectedCpuSets") : NULL;
++    if (!sp || !st || !nrest || !sp(GetCurrentProcess(), rest, nrest)) {
++        snprintf(place, place_size, "; quiet cores not set (error %lu)", (unsigned long)GetLastError());
++        return;
++    }
++    s_quiet.mode = 1;
++    s_quiet.walker_core = cores[pick[0]].core;
++    s_quiet.nwalker = cores[pick[0]].n;
++    memcpy(s_quiet.walker, cores[pick[0]].ids, sizeof s_quiet.walker);
++    /* This thread runs the game's main thread (main.cpp: ppu_run after setup). */
++    if (quiet == 2) {
++        s_quiet.main_core = cores[pick[1]].core;
++        st(GetCurrentThread(), cores[pick[1]].ids, (ULONG)cores[pick[1]].n);
++        snprintf(place, place_size, "; quiet cores: walker core %d, main core %d", s_quiet.walker_core, s_quiet.main_core);
++    } else {
++        s_quiet.main_core = -1;
++        st(GetCurrentThread(), rest, nrest);
++        snprintf(place, place_size, "; quiet core: walker core %d", s_quiet.walker_core);
++    }
++}
++
++/* Called by a thread with a role, from that thread (role 0: the FIFO walker,
++ * main.cpp frame_clock; with the split walker, the engine's sink thread takes
++ * it instead -- role 1 hands it back: process default placement and normal
++ * priority again, rsx_engine_split.c). */
++void racacit_cpu_role(int role)
++{
++    if (role == 1) {
++        if (s_quiet.mode == 1) {
++            HMODULE k32 = GetModuleHandleA("kernel32.dll");
++            rc_scs_fn st = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetThreadSelectedCpuSets") : NULL;
++            if (st) st(GetCurrentThread(), NULL, 0);
++        } else if (s_quiet.mode == 2) {
++            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
++        }
++        return;
++    }
++    if (role != 0) return;
++    if (s_quiet.mode == 1) {
++        HMODULE k32 = GetModuleHandleA("kernel32.dll");
++        rc_scs_fn st = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetThreadSelectedCpuSets") : NULL;
++        if (!st || !st(GetCurrentThread(), s_quiet.walker, (ULONG)s_quiet.nwalker))
++            fprintf(stderr, "[racacit] walker could not take its quiet core (error %lu)\n", (unsigned long)GetLastError());
++    } else if (s_quiet.mode == 2) {
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++    }
++}
++
++/* At start (main.cpp), before the game's threads: read the topology, give the
++ * walker and main thread quiet cores, and say all of it in the log. On a hybrid
++ * CPU the game is kept on the fast cores only with RACACIT_FAST_CORES=1 (see the
++ * top of this section). */
++void racacit_cpu_setup(int allow_placement)
++{
++    topo_get();
++    waits_decide();
++    const double p = pause_ns();
++    char place[256] = "";
++    int on_fast = 0;
++    if (s_topo.classes > 1) {
++        const char* fe = getenv("RACACIT_FAST_CORES");
++        const int force = fe && *fe == '1';
++        if (!allow_placement) snprintf(place, sizeof place, "; threads placed by Windows");
++        else if (!force) snprintf(place, sizeof place, "; threads placed by Windows (hybrid CPU; RACACIT_FAST_CORES=1 keeps the game on the fast cores)");
++        else if (s_topo.user_mask) snprintf(place, sizeof place, "; threads placed by Windows (process affinity set by hand)");
++        else {
++            HMODULE k32 = GetModuleHandleA("kernel32.dll");
++            rc_scs_fn sp = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetProcessDefaultCpuSets") : NULL;
++            rc_scs_fn st = k32 ? (rc_scs_fn)(void*)GetProcAddress(k32, "SetThreadSelectedCpuSets") : NULL;
++            if (sp && s_topo.nfast && sp(GetCurrentProcess(), s_topo.fast_ids, (ULONG)s_topo.nfast)) {
++                if (st) st(GetCurrentThread(), s_topo.fast_ids, (ULONG)s_topo.nfast);   /* this thread was made before */
++                snprintf(place, sizeof place, "; game kept on the fast cores (RACACIT_FAST_CORES=1)");
++                on_fast = 1;
++            } else snprintf(place, sizeof place, "; could not keep the game on the fast cores (error %lu)", (unsigned long)GetLastError());
++        }
++    }
++    /* Quiet cores: on a one-class CPU, or among a hybrid CPU's fast cores once
++     * the game is kept there (otherwise Windows places the threads). */
++    if (allow_placement && (s_topo.classes <= 1 || on_fast)) {
++        const size_t used = strlen(place);
++        quiet_cores_setup(on_fast, place + used, sizeof place - used);
++    }
++    if (!s_topo.ok)
++        fprintf(stderr, "[racacit] CPU: %d threads (no core details from Windows); waits: %s; pause %.1f ns\n",
++                s_topo.lps, s_waits_why, p);
++    else if (s_topo.classes > 1)
++        fprintf(stderr, "[racacit] CPU: %d fast cores (%d threads) + %d efficiency cores (%d threads), %d L3 cache group%s; "
++                "waits: %s; pause %.1f ns%s\n", s_topo.fast_cores, s_topo.fast_lps, s_topo.cores - s_topo.fast_cores,
++                s_topo.lps - s_topo.fast_lps, s_topo.llcs, s_topo.llcs == 1 ? "" : "s", s_waits_why, p, place);
++    else
++        fprintf(stderr, "[racacit] CPU: %d cores (%d threads), %d L3 cache group%s; waits: %s; pause %.1f ns%s%s\n",
++                s_topo.cores, s_topo.lps, s_topo.llcs, s_topo.llcs == 1 ? "" : "s", s_waits_why, p,
++                s_topo.user_mask ? "; process affinity set by hand" : "", place);
+ }
+ 
+ /* A run of short polls from one place: 1 if this one really slept. */
+@@ -375,9 +691,32 @@ static int usleep_real_sleep(uint32_t lr, uint64_t usec, int64_t now)
   *
   * r3 = microseconds
   * -----------------------------------------------------------------------*/
