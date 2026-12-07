@@ -1241,17 +1241,41 @@ extern "C" uint32_t racacit_equip_skin(uint32_t skin)
     return skin;
 }
 
+/* The level change itself (func_0029A4F4, right after this hook) turns a trip to
+ * space sector 2, 3 or 4 (6, 10, 15) into Great Clock B, C or D (5, 9, 14) while
+ * that Clank level's record lacks bit 0x2, the bit finishing it sets (USA code at
+ * 332984 marks the level being left; 21FF48 marks all five at once). A skip never
+ * plays the level, so the bit stayed clear and the game sent the player straight
+ * back in: only Great Clock A could be skipped. Player log 2026-11-13: "Clank level
+ * 5 skipped -> 6", then great_clock_b loaded anyway ("can't get past the Vela
+ * Sector"). So the skip marks the level done before the level change reads it.
+ * The level records are in the player record at 0x00E248E0 (kChPlayer below; the
+ * level change reaches it through r30-0x7FD8): one per level id, 0x6C8 bytes
+ * apart, flags at +0xCB8. The European disc has the same layout and retarget.py
+ * moves the address. The mark goes into the save, as finishing the level would. */
+static void clank_level_mark_done(uint32_t clank_level, uint32_t next)
+{
+    const uint32_t ea = 0x00E248E0u + 0xCB8u + clank_level * 0x6C8u;
+    const uint32_t f = vm_read32(ea);
+    if (f & 2u) return;
+    vm_write32(ea, f | 2u);
+    fprintf(stderr, "[racacit] Clank level %u marked done, so level %u loads (Settings: Clank levels = Skip)\n", clank_level, next);
+}
+
 static uint32_t skip_clank_level(uint32_t level)
 {
     rsx_host_options o; rsx_host_ui_options(&o);
     if (!o.skip_clank) return level;
     /* great_clock_a..d and the level each one exits to. */
     static const uint32_t from[] = { 1, 5, 9, 14 }, to[] = { 2, 6, 10, 15 };
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++) {
         if (level == from[i]) {
             fprintf(stderr, "[racacit] Clank level %u skipped -> %u (Settings: Clank levels = Skip)\n", level, to[i]);
+            if (i) clank_level_mark_done(from[i], to[i]);      /* A has no such turn-back */
             return to[i];
         }
+        if (i && level == to[i]) clank_level_mark_done(from[i], to[i]);   /* the trip there */
+    }
     return level;
 }
 
