@@ -291,6 +291,9 @@ static const std::vector<Opt>& opts()
         { "Image", "RACACIT_SHARPNESS", "Sharpness", "5", { { "0", "0%" }, { "1", "10%" }, { "2", "20%" }, { "3", "30%" }, { "4", "40%" }, { "5", "50%" }, { "6", "60%" }, { "7", "70%" }, { "8", "80%" }, { "9", "90%" }, { "10", "100%" } } },
         { "Image", "RACACIT_BRIGHTNESS", "Brightness", "0", { { "-5", "-5" }, { "-4", "-4" }, { "-3", "-3" }, { "-2", "-2" }, { "-1", "-1" }, { "0", "Default" }, { "1", "+1" }, { "2", "+2" }, { "3", "+3" }, { "4", "+4" }, { "5", "+5" } } },
         { "Image", "RACACIT_BLOOM", "Bloom", "on", { { "on", "On" }, { "off", "Off" } } },
+        // A Crack in Time only for now (add_options): its 2x scene pass at the sample grid (rsx_draw_engine.c
+        // eng_aa_grid), the PS3's edge anti-aliasing. Also in the in-game menu (rsx_host_ui.c R_MSAA).
+        { "Image", "RACACIT_MSAA", "Anti-aliasing (MSAA)", "on", { { "off", "Off" }, { "on", "On (2x, as on the PS3)" } } },
         { "Image", "RACACIT_ANISO", "Anisotropic filtering", "0", { { "0", "Off" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { "16", "16x" } } },
         { "Image", "RACACIT_TRILINEAR", "Trilinear filtering", "0", { { "0", "Off" }, { "1", "On" } } },
         { "Image", "RACACIT_TEX_QUALITY", "Texture quality", "high", { { "high", "High (original)" }, { "medium", "Medium" }, { "low", "Low" } } },
@@ -621,6 +624,7 @@ static void add_options(const std::vector<std::string>& sections)
         if (!strncmp(o.key, "NEXUS_", 6) && g_prof != &kNexusProfile) continue;   /* Into the Nexus's own */
         if (!strcmp(o.key, "RACACIT_GAME_UPDATE") && g_prof != &kRacitProfile) continue;   /* A Crack in Time's own */
         if (!strcmp(o.key, "RACACIT_FPS_CAP") && g_prof != &kRacitProfile) continue;
+        if (!strcmp(o.key, "RACACIT_MSAA") && g_prof != &kRacitProfile) continue;   /* not in Into the Nexus yet */
         if ((!strcmp(o.key, "RACACIT_FOV") || !strcmp(o.key, "RACACIT_CAM_DIST")) && g_prof != &kRacitProfile) continue;   /* A Crack in Time's camera hooks */
         if (section != o.section) {
             section = o.section; scr.items.push_back(header(section));
