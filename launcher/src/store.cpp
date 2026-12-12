@@ -49,7 +49,7 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 #else
 const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank Future: A Crack in Time", "RATCHET & CLANK FUTURE", L"",
     { { "BCUS98124", "USA", L"RaCACiT.exe", L"RaCACiT_compat.exe", "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592" },
-      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.4" };
+      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.3" };
 const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank: Into the Nexus", "RATCHET & CLANK", L"nexus",
     { { "BCUS99245", "USA", L"RaCNexus.exe", nullptr, "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.3" };
 #endif
@@ -72,6 +72,115 @@ static const GameDisc* disc_of(const std::string& id)
     return nullptr;
 }
 static bool supported_title(const std::string& id) { return disc_of(id) != nullptr; }
+
+// ---- which program EBOOT.elf is ----------------------------------------------------
+// A build runs only the program it was lifted from: its code has that program's data
+// addresses built in. Another program in the disc's place (update 1.20's EBOOT.elf, another
+// region's, another version's) puts its data elsewhere, and the game starts to a black
+// window (a player's log, 2026-12-12: update 1.20's EBOOT.elf, entry 0x00CA6B98, run by the
+// USA disc's build). So the program's layout is checked, not its hash: a patched copy of
+// the right program keeps its layout and still plays.
+struct ElfLayout {
+    uint32_t entry = 0, tls = 0, loads = 0;   // entry OPD, PT_TLS address, how many PT_LOADs
+    uint32_t load[6][2] = {};                 // the PT_LOADs with memory: address, size
+};
+static const struct { const char* sha256; ElfLayout l; } kElfLayouts[] = {
+    // A Crack in Time, USA BCUS98124 1.00
+    { "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592",
+      { 0x00CA6C90, 0x00D33458, 2, { { 0x00010000, 0x00C0AAE0 }, { 0x00C20000, 0x00519FB0 } } } },
+    // A Crack in Time, Europe BCES00511 1.00
+    { "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1",
+      { 0x00CA6D48, 0x00D33518, 2, { { 0x00010000, 0x00C0B2E0 }, { 0x00C20000, 0x0051A0B0 } } } },
+    // Into the Nexus, USA BCUS99245
+    { "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f",
+      { 0x00D7BF98, 0x00D8B3D0, 3, { { 0x00010000, 0x00D30BE8 }, { 0x00D50000, 0x004383A8 }, { 0x10000000, 0x0004C800 } } } },
+    // Tools of Destruction, USA BCUS98127
+    { "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c",
+      { 0x00859418, 0x008AD4E0, 4, { { 0x00010000, 0x0082C648 }, { 0x00840000, 0x0006D4E8 }, { 0x10000000, 0x00056B80 },
+                                     { 0x10060000, 0x0082C570 } } } },
+};
+static const char* kElf120 = "dd304912f85cb9afc344f4a0d4e071d05a08b2af8de216d458b26060417549ad";   // update 1.20 (USA)
+
+// A big-endian 64-bit PS3 ELF's entry, TLS and loaded segments, from its first 4 KB.
+static bool read_elf_layout(const fs::path& p, ElfLayout* l)
+{
+    const std::string h = read_text(p, 4096);
+    if (h.size() < 0x40 || h.compare(0, 4, "\x7F" "ELF") != 0 || h[4] != 2 || h[5] != 2) return false;
+    auto u16 = [&](size_t o) { return (uint32_t)(unsigned char)h[o] << 8 | (unsigned char)h[o + 1]; };
+    auto u32 = [&](size_t o) { return u16(o) << 16 | u16(o + 2); };
+    auto a64 = [&](size_t o) { return u32(o) ? 0xFFFFFFFFu : u32(o + 4); };   // PS3 addresses fit in 32 bits
+    *l = ElfLayout();
+    l->entry = a64(0x18);
+    const size_t phoff = a64(0x20), phent = u16(0x36), phnum = u16(0x38);
+    if (phent < 56 || phoff > h.size() || phnum * phent > h.size() - phoff) return false;
+    for (size_t i = 0; i < phnum; i++) {
+        const size_t o = phoff + i * phent;
+        const uint32_t type = u32(o), vaddr = a64(o + 0x10), memsz = a64(o + 0x28);
+        if (type == 7) l->tls = vaddr;   // PT_TLS
+        else if (type == 1 && memsz) {   // PT_LOAD
+            if (l->loads == 6) return false;
+            l->load[l->loads][0] = vaddr; l->load[l->loads][1] = memsz; l->loads++;
+        }
+    }
+    return true;
+}
+static bool same_layout(const ElfLayout& a, const ElfLayout& b)
+{
+    if (a.entry != b.entry || a.tls != b.tls || a.loads != b.loads) return false;
+    for (uint32_t i = 0; i < a.loads; i++)
+        if (a.load[i][0] != b.load[i][0] || a.load[i][1] != b.load[i][1]) return false;
+    return true;
+}
+static const ElfLayout* layout_of(const GameDisc& d)
+{
+    for (auto& k : kElfLayouts) if (!strcmp(k.sha256, d.elf_sha256)) return &k.l;
+    return nullptr;
+}
+// Can a build of `prof` play the program at p in the disc slot of a `title_id` game folder?
+// No layout of its own to check against, or an ELF whose layout this does not read: yes, as
+// before. When not, what the program is instead ("EBOOT.elf is update 1.20's, not the disc's").
+static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path& p, const std::string& title_id)
+{
+    ElfLayout have;
+    if (!read_elf_layout(p, &have)) return {};
+    const GameDisc* own = nullptr;
+    for (auto& d : prof.discs) if (title_id == d.id) own = &d;
+    for (auto& d : prof.discs) {
+        if (own && &d != own) continue;
+        const ElfLayout* want = layout_of(d);
+        if (!want || same_layout(have, *want)) return {};
+    }
+    const std::string sum = sha256_file(p);
+    if (sum == kElf120) return "EBOOT.elf is update 1.20's, not the disc's";
+    for (auto& d : prof.discs) {
+        const ElfLayout* l = layout_of(d);
+        if (&d != own && (sum == d.elf_sha256 || (l && same_layout(have, *l))))
+            return "EBOOT.elf is the " + std::string(d.region) + " disc's (" + d.id + "), not " + title_id + "'s";
+    }
+    return "EBOOT.elf is another version's, not the disc's version 1.00 (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
+}
+// The same, worked out once per file: the home screen asks each time it is drawn.
+static std::string elf_mismatch(const GameProfile& prof, const fs::path& p, const std::string& title_id)
+{
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(p, ec);
+    const fs::file_time_type time = fs::last_write_time(p, ec);
+    struct Seen { const GameProfile* prof = nullptr; fs::path path; std::string title; uintmax_t size = 0; fs::file_time_type time{}; std::string why; };
+    static std::mutex mu;
+    static std::vector<Seen> seen;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& s : seen) if (s.prof == &prof && s.path == p && s.title == title_id && s.size == size && s.time == time) return s.why;
+    }
+    const std::string why = elf_mismatch_uncached(prof, p, title_id);
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& s : seen) if (s.prof == &prof) { s = Seen{ &prof, p, title_id, size, time, why }; return why; }
+    seen.push_back(Seen{ &prof, p, title_id, size, time, why });
+    return why;
+}
+static const char* kElfFix = "Play needs the disc's own program. In RPCS3 (Utilities > Decrypt PS3 Binaries), unlock the "
+                             "EBOOT.BIN in the game's PS3_GAME/USRDIR (Set up > Show EBOOT.BIN), not an update's from RPCS3's "
+                             "dev_hdd0/game folder, then add the EBOOT.elf it makes in Set up, step 2.";
 static bool is_save_folder_of(const GameProfile& game, const std::string& n)
 {
     for (const char* id : game.save_ids) if (n.rfind(id, 0) == 0) return true;
@@ -355,6 +464,18 @@ GameInfo Store::game() const
         g.status = head.size() < 4 ? "No EBOOT.elf yet" : "EBOOT.elf is still encrypted";
         return g;
     }
+    // Another version's program in the disc's place starts to a black window (elf_mismatch).
+    // Update 1.20, when it plays, runs its own EBOOT.elf: the disc's is not used then.
+    if (head.compare(0, 4, "\x7F" "ELF") == 0) {
+        const std::string why = elf_mismatch(*prof, eb, g.title_id);
+        if (!why.empty() && !plays_update(g.title_id)) {
+            g.need_decrypt = true;
+            g.wrong_elf = true;
+            g.status = why;
+            g.fix = kElfFix;
+            return g;
+        }
+    }
     g.ok = true;
     g.status = "Ready";
     return g;
@@ -467,8 +588,6 @@ std::string Store::import_iso(const fs::path& iso, Progress* p, std::string* sum
     return {};
 }
 
-static const char* kElf120 = "dd304912f85cb9afc344f4a0d4e071d05a08b2af8de216d458b26060417549ad";
-
 std::string Store::check_elf(const fs::path& elf, bool* known, int* version)
 {
     *known = false;
@@ -482,6 +601,13 @@ std::string Store::check_elf(const fs::path& elf, bool* known, int* version)
     int v = 0;
     for (auto& d : g_prof->discs) if (sum == d.elf_sha256) v = 100;
     if (sum == kElf120) v = 120;   // update 1.20 (USA): builds\vNN-u120
+    if (!v) {   // a patched copy keeps a disc program's layout; another version's cannot play (elf_mismatch)
+        ElfLayout have;
+        bool fits = !read_elf_layout(elf, &have);
+        for (auto& d : g_prof->discs) { const ElfLayout* l = layout_of(d); if (!l || same_layout(have, *l)) fits = true; }
+        if (!fits) return "This EBOOT.elf is another version's: this build plays the disc's version 1.00 (" + g_prof->disc_list() +
+                          "). " + kElfFix;
+    }
     *known = v != 0;
     if (version) *version = v;
     return {};
@@ -2040,7 +2166,7 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
     *process = nullptr;
     reload();
     const GameInfo g = game();
-    if (!g.ok) return "The game is not ready: " + g.status;
+    if (!g.ok) return "The game is not ready: " + g.status + (g.fix.empty() ? std::string() : ". " + g.fix);
     const bool u120 = plays_update(g.title_id);
     const BuildInfo b = build_for(u120, g.title_id);
     if (!b.version) return "No build installed: reinstall the launcher.";

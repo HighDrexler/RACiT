@@ -437,8 +437,8 @@ static void add_elf_picked(const fs::path& p)
         else set_screen(import_screen);
     };
     if (known) put();
-    else confirm("A different EBOOT.elf", "This is a PS3 program, but not the EBOOT.elf of a disc this build is made "
-                 "from (" + S->prof->disc_list() + ", version 1.00) or of the USA disc's update 1.20. The game may not start with it.", "Use it anyway", put);
+    else confirm("A different EBOOT.elf", "This is not the exact EBOOT.elf of a disc this build is made from (" + S->prof->disc_list() +
+                 ", version 1.00), though its layout does not rule it out: it may be a changed copy. The game may not start with it.", "Use it anyway", put);
 }
 
 // An earlier launcher's folder (Store::migrate_from_launcher).
@@ -481,6 +481,7 @@ static void import_screen()
     scr.back = [] { set_screen(home); };
     if (gi.ok) scr.info.push_back({ "Ready", u8(gi.root), col::TEXT_GOOD });
     else if (wrong) scr.info.push_back({ "Problem", gi.status, col::TEXT_BAD });
+    else if (gi.wrong_elf) scr.info.push_back({ "Problem", gi.status + ". " + gi.fix, col::TEXT_BAD });
     else if (have_game) scr.info.push_back({ "Game found", (gi.title.empty() ? std::string() : gi.title + " " + gi.app_ver + "\n") + u8(gi.root), col::TEXT_GOOD });
     scr.info.push_back({ "What you need", "Your own copy of " + std::string(P.name) + " (" + discs + "):\n"
                                           "1. The game: its disc image (.iso), or the dumped game's folder -- pick "
@@ -524,6 +525,7 @@ static void import_screen()
         const GameInfo g = S->game();
         if (!r.empty()) message("Game folder", r);
         else if (g.ok) { message("Ready to play", "Found your game and its EBOOT.elf. Press Play."); set_screen(home); return; }
+        else if (g.wrong_elf) message("Game found", g.status + ". " + g.fix);
         else if (g.need_decrypt) message("Game found", g.status + ". Add EBOOT.elf (step 2).");
         else message("Game folder", "Found it, but: " + g.status);
         set_screen(import_screen);
@@ -1811,11 +1813,12 @@ static void home()
     const bool no_nexus_build = (S == g_games[1] && nexus_missing()) || (S == g_games[2] && tod_missing());
     if (!gi.ok) scr.info.push_back({ "Status", "Set up the game to play", col::TEXT_BAD });
     else if (!b.version) scr.info.push_back({ "Status", no_nexus_build ? std::string(S->prof->name) + " is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
+    else scr.info.push_back({ "Status", S->plays_update() ? "Ready to play (version 1.20)" : "Ready to play", col::TEXT_GOOD });
+    if (gi.wrong_elf) scr.info.push_back({ "EBOOT.elf", gi.status + ". " + gi.fix, col::TEXT_BAD });
     if (no_nexus_build)
         scr.info.push_back({ S->prof->name, "The launcher you updated from did not install it. " +
                              std::string(g_update_ready ? "Update available downloads this release again and puts it in."
                                                         : "Check for updates (under More) downloads the release again and puts it in."), col::TEXT_BAD });
-    else scr.info.push_back({ "Status", S->plays_update() ? "Ready to play (version 1.20)" : "Ready to play", col::TEXT_GOOD });
     if (!slots.empty()) {
         fs::path newest; for (auto& sl : slots) { std::error_code ec; if (newest.empty() || fs::last_write_time(sl / L"GAME.SAV", ec) > fs::last_write_time(newest / L"GAME.SAV", ec)) newest = sl; }
         std::error_code ec;
