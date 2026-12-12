@@ -31,7 +31,7 @@
 #include "gfx.h"
 #include "store.h"
 
-static const char* kLauncherVersion = "1.3";
+static const char* kLauncherVersion = "1.4";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs
@@ -1439,7 +1439,7 @@ static bool nexus_missing()
  * releases carry it from 1.4 (Store::install_release takes tod\builds). A 1.3 launcher's installer does
  * not, so an install updated from 1.3 has the Tools of Destruction tab but no build: tod_missing()
  * offers the same release once more, as nexus_missing() does. */
-static const int kTodBuild = 5;
+static const int kTodBuild = 6;
 #ifdef __APPLE__
 static const bool kReleaseHasTod = false;
 #else
