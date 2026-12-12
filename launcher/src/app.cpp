@@ -1435,9 +1435,25 @@ static bool nexus_missing()
 {
     return kReleaseHasNexus && newest_build_in(g_games[1]->builds_dir(), kNexusProfile) == 0;
 }
-/* Tools of Destruction (tod\builds\vN, tod.exe): the build that ships with this launcher. Test
- * packages only so far: no release carries it and Store::install_release does not install it. */
+/* Tools of Destruction (tod\builds\vN, tod.exe): the build that ships with this launcher. Windows
+ * releases carry it from 1.4 (Store::install_release takes tod\builds). A 1.3 launcher's installer does
+ * not, so an install updated from 1.3 has the Tools of Destruction tab but no build: tod_missing()
+ * offers the same release once more, as nexus_missing() does. */
 static const int kTodBuild = 5;
+#ifdef __APPLE__
+static const bool kReleaseHasTod = false;
+#else
+static const bool kReleaseHasTod = true;
+#endif
+static bool tod_behind()
+{
+    const int top = newest_build_in(g_games[2]->builds_dir(), kTodProfile);
+    return top > 0 && top < kTodBuild;
+}
+static bool tod_missing()
+{
+    return kReleaseHasTod && newest_build_in(g_games[2]->builds_dir(), kTodProfile) == 0;
+}
 /* macOS releases ship A Crack in Time's update 1.20 build too (builds/vNN-u120, mac/package_macos.sh
  * --game120). A 1.0.1 launcher's installer drops that folder, so the same release is offered once more
  * when there is a disc build but no 1.20 build (looked up in A Crack in Time's folder whichever game
@@ -1470,7 +1486,7 @@ static bool u120_behind()
 static bool release_newer(const std::string& tag)
 {
     const int c = Store::compare_versions(tag, R->installed_release(kLauncherVersion));
-    return c > 0 || (c == 0 && (nexus_behind() || nexus_missing() || u120_behind()));
+    return c > 0 || (c == 0 && (nexus_behind() || nexus_missing() || tod_behind() || tod_missing() || u120_behind()));
 }
 
 static void remember_release(const ReleaseInfo& rel)
@@ -1528,12 +1544,14 @@ static void download_update(const ReleaseInfo rel)
 
 static void updates_screen()
 {
-    const int b = newest_build_in(R->builds_dir(), kRacitProfile), nb = newest_build_in(g_games[1]->builds_dir(), kNexusProfile);
+    const int b = newest_build_in(R->builds_dir(), kRacitProfile), nb = newest_build_in(g_games[1]->builds_dir(), kNexusProfile),
+              tb = newest_build_in(g_games[2]->builds_dir(), kTodProfile);
     scr = Screen(); scr.title = "Updates"; scr.subtitle = "New releases on GitHub"; scr.back = [] { set_screen(home); };
     std::string inst = R->installed_release(kLauncherVersion);
     if (!inst.empty() && (inst[0] == 'v' || inst[0] == 'V')) inst.erase(0, 1);
     scr.info.push_back({ "Installed", "RACiT " + inst + (b ? ", game build v" + std::to_string(b) : std::string()) +
-                         (nb ? ", Into the Nexus build v" + std::to_string(nb) : kReleaseHasNexus ? ", no Into the Nexus build" : "") });
+                         (nb ? ", Into the Nexus build v" + std::to_string(nb) : kReleaseHasNexus ? ", no Into the Nexus build" : "") +
+                         (tb ? ", Tools of Destruction build v" + std::to_string(tb) : kReleaseHasTod ? ", no Tools of Destruction build" : "") });
     if (!g_update_status.empty()) scr.info.push_back({ "Last check", g_update_status, g_update_bad ? col::TEXT_BAD : col::TEXT });
     const bool can = g_rel_known && g_update_ready;
     if (can) {
@@ -1790,11 +1808,11 @@ static void home()
     const auto slots = S->save_slots();
     const auto en = S->enabled_mods();
     scr = Screen(); scr.title = S->prof->name; scr.subtitle = "";
-    const bool no_nexus_build = S == g_games[1] && nexus_missing();
+    const bool no_nexus_build = (S == g_games[1] && nexus_missing()) || (S == g_games[2] && tod_missing());
     if (!gi.ok) scr.info.push_back({ "Status", "Set up the game to play", col::TEXT_BAD });
-    else if (!b.version) scr.info.push_back({ "Status", no_nexus_build ? "Into the Nexus is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
+    else if (!b.version) scr.info.push_back({ "Status", no_nexus_build ? std::string(S->prof->name) + " is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
     if (no_nexus_build)
-        scr.info.push_back({ "Into the Nexus", "The launcher you updated from did not install it. " +
+        scr.info.push_back({ S->prof->name, "The launcher you updated from did not install it. " +
                              std::string(g_update_ready ? "Update available downloads this release again and puts it in."
                                                         : "Check for updates (under More) downloads the release again and puts it in."), col::TEXT_BAD });
     else scr.info.push_back({ "Status", S->plays_update() ? "Ready to play (version 1.20)" : "Ready to play", col::TEXT_GOOD });
@@ -2752,20 +2770,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         /* No Into the Nexus build at all (updated from a 0.9 launcher, or never had it): asked once a
          * release, like the 1.20 repair, so a player without the game is not asked every start; the
          * Into the Nexus screen and Updates keep offering it. */
+        const bool tod_none = finish_now && !nexus_behind() && !nexus_missing() && !tod_behind() && tod_missing();
         const bool nexus_none = finish_now && !nexus_behind() && nexus_missing();
-        const bool u120_only = finish_now && !nexus_behind() && !nexus_missing();
+        const bool u120_only = finish_now && !nexus_behind() && !nexus_missing() && !tod_behind() && !tod_missing();
         if (g_update_ready && !g_update_asked && !prog && !game_proc && !g_rel.url.empty() &&
             !(u120_only && R->ini.get("u120_finish_offered", "") == g_rel.tag) &&
-            !(nexus_none && R->ini.get("nexus_finish_offered", "") == g_rel.tag)) {
+            !(nexus_none && R->ini.get("nexus_finish_offered", "") == g_rel.tag) &&
+            !(tod_none && R->ini.get("tod_finish_offered", "") == g_rel.tag)) {
             g_update_asked = true;
             const ReleaseInfo r = g_rel;
             const bool finish = finish_now;
             const bool finish_u120 = u120_only;
             if (finish_u120) { R->ini.put("u120_finish_offered", r.tag); R->ini.save(); }
             if (nexus_none) { R->ini.put("nexus_finish_offered", r.tag); R->ini.save(); }
+            if (tod_none) { R->ini.put("tod_finish_offered", r.tag); R->ini.save(); }
             confirm(finish ? "Finish the update: " + r.name : "Update available: " + r.name,
-                    (finish ? std::string(nexus_none ? "The launcher you updated from did not install " : "The launcher you updated from could not install ") +
-                              (finish_u120 ? "the update 1.20 build" : nexus_none ? "Into the Nexus" : "Into the Nexus's new build") + ". Download " + r.name +
+                    (finish ? std::string(nexus_none || tod_none ? "The launcher you updated from did not install " : "The launcher you updated from could not install ") +
+                              (finish_u120 ? "the update 1.20 build" : nexus_none ? "Into the Nexus" : tod_none ? "Tools of Destruction" :
+                               tod_behind() && !nexus_behind() ? "Tools of Destruction's new build" : "Into the Nexus's new build") + ". Download " + r.name +
                               " once more to put it in.\n\n" : std::string()) +
                     (r.notes.empty() ? std::string() : r.notes + "\n\n") + "Download it now" + (r.size ? " (" + format_size(r.size) + ")" : std::string()) +
                     "? You confirm again before anything is installed; your saves are backed up first.",

@@ -1321,6 +1321,7 @@ static bool release_part(const std::string& rel_name)
     if (n.rfind("mods/", 0) == 0) return n.size() > 5 && n.find('/', 5) != std::string::npos;
     if (n.rfind("builds/", 0) == 0) return build_folder_part(n, 7);
     if (n.rfind("nexus/builds/", 0) == 0) return build_folder_part(n, 13);
+    if (n.rfind("tod/builds/", 0) == 0) return build_folder_part(n, 11);   // Tools of Destruction, from 1.4
     return false;
 }
 #ifdef __APPLE__
@@ -1328,6 +1329,23 @@ static const wchar_t* const kNexusProgram = L"RaCNexus";
 #else
 static const wchar_t* const kNexusProgram = L"RaCNexus.exe";
 #endif
+static const wchar_t* const kTodProgram = L"tod.exe";   // Windows only
+
+/* Keep a game's newest build folder (top) and the one before it; delete older ones. */
+static void keep_two_builds(const fs::path& builds, int top, const wchar_t* program)
+{
+    std::error_code ec;
+    std::vector<std::pair<int, fs::path>> nb;
+    for (auto& d : fs::directory_iterator(builds, ec)) {
+        const std::string n = u8(d.path().filename());
+        if (!d.is_directory(ec) || n.size() < 2 || n[0] != 'v' || !fs::exists(d.path() / program, ec)) continue;
+        const int v = atoi(n.c_str() + 1);
+        if (v > 0) nb.push_back({ v, d.path() });
+    }
+    int before = 0;
+    for (const auto& b : nb) if (b.first < top) before = std::max(before, b.first);
+    for (const auto& b : nb) if (b.first != top && b.first != before) delete_tree(b.second);
+}
 
 static bool looks_like_program(const fs::path& p)
 {
@@ -1341,8 +1359,9 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     std::error_code ec;
     const fs::path dir = root / L".update", zip = dir / L"release.zip", fresh = dir / L"new", aside = dir / L"old";
     auto stop = [&](const std::string& why) { delete_tree(dir); return why; };
-    const fs::path nexus_builds = root / L"nexus" / L"builds";
-    if (process_running_under(builds_dir()) || process_running_under(nexus_builds)) return stop("The game is running. Close it, then install the update.");
+    const fs::path nexus_builds = root / L"nexus" / L"builds", tod_builds = root / kTodProfile.folder / L"builds";
+    auto game_running = [&] { return process_running_under(builds_dir()) || process_running_under(nexus_builds) || process_running_under(tod_builds); };
+    if (game_running()) return stop("The game is running. Close it, then install the update.");
 
     // 1. Unpack beside everything.
     p->set_line("Reading the release");
@@ -1352,7 +1371,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     std::string base;   // the folder everything is packed in, if any
     auto is_main = [](const std::string& s) {
         const std::string n = lower(s);
-        if (n.rfind("builds/", 0) == 0 || n.rfind("nexus/builds/", 0) == 0) return true;
+        if (n.rfind("builds/", 0) == 0 || n.rfind("nexus/builds/", 0) == 0 || n.rfind("tod/builds/", 0) == 0) return true;
 #ifdef __APPLE__
         if (n.rfind(lower(narrow(RACIT_LAUNCHER_FILE)) + "/", 0) == 0) return true;
 #endif
@@ -1401,12 +1420,21 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
         new_nexus.push_back(d.path());
         top_nexus = std::max(top_nexus, v);
     }
+    std::vector<fs::path> new_tod;   // Tools of Destruction (Windows releases from 1.4)
+    int top_tod = 0;
+    for (auto& d : fs::directory_iterator(fresh / L"tod" / L"builds", ec)) {
+        const int v = atoi(u8(d.path().filename()).c_str() + 1);
+        if (!d.is_directory(ec) || v <= 0) continue;
+        if (!looks_like_program(d.path() / kTodProgram)) return stop("The release's Tools of Destruction build " + u8(d.path().filename()) + " has no game program. Nothing was changed.");
+        new_tod.push_back(d.path());
+        top_tod = std::max(top_tod, v);
+    }
     fs::path new_launcher;
 #ifdef __APPLE__
     // The launcher is the .app; its program is Contents/MacOS/RaCACiT Launcher.
     auto program_of = [](const fs::path& app) { return app / L"Contents" / L"MacOS" / L"RaCACiT Launcher"; };
     if (fs::is_directory(fresh / RACIT_LAUNCHER_FILE, ec)) new_launcher = fresh / RACIT_LAUNCHER_FILE;
-    if (new_builds.empty() && new_nexus.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
+    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
     const fs::path self = app_bundle_path().parent_path() == root ? app_bundle_path() : root / RACIT_LAUNCHER_FILE;
     if (!new_launcher.empty()) {
         if (!looks_like_program(program_of(new_launcher))) return stop("The release's launcher is not a program. Nothing was changed.");
@@ -1414,7 +1442,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
 #else
     for (auto& f : fs::directory_iterator(fresh, ec))
         if (f.is_regular_file(ec) && lower(u8(f.path().extension())) == ".exe") new_launcher = f.path();
-    if (new_builds.empty() && new_nexus.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
+    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
     // The launcher in the zip must at least start on this PC before it replaces this one.
     const fs::path self = exe_path().parent_path() == root ? exe_path() : root / RACIT_LAUNCHER_FILE;
     if (!new_launcher.empty() && sha256_file(new_launcher) == sha256_file(self)) new_launcher.clear();   // the same one
@@ -1428,7 +1456,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
 
     // 3. The saves, first. No backup, no update.
     if (p->cancel) return stop("cancelled");
-    if (process_running_under(builds_dir()) || process_running_under(nexus_builds)) return stop("The game is running. Close it, then install the update.");
+    if (game_running()) return stop("The game is running. Close it, then install the update.");
     p->set_line("Backing up your saves");
     fs::path made;
     r = backup_saves("before-update", &made);
@@ -1439,6 +1467,11 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
         Store nx(root / kNexusProfile.folder, &kNexusProfile);
         r = nx.backup_saves("before-update", nullptr);
         if (!r.empty()) return stop("Backing up your Into the Nexus saves failed, so nothing was installed: " + r);
+    }
+    if (prof == &kRacitProfile && !new_tod.empty() && fs::is_directory(root / kTodProfile.folder, ec)) {
+        Store td(root / kTodProfile.folder, &kTodProfile);
+        r = td.backup_saves("before-update", nullptr);
+        if (!r.empty()) return stop("Backing up your Tools of Destruction saves failed, so nothing was installed: " + r);
     }
 
     // 4. The swap: each piece renamed in, its old copy kept until all are in. Past here Cancel does nothing.
@@ -1472,6 +1505,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     bool ok = true;
     for (const auto& b : new_builds) ok = ok && put(b, builds_dir() / b.filename());
     for (const auto& b : new_nexus) ok = ok && put(b, nexus_builds / b.filename());
+    for (const auto& b : new_tod) ok = ok && put(b, tod_builds / b.filename());
     for (auto& m : fs::directory_iterator(fresh / L"mods", ec)) ok = ok && put(m.path(), mods_dir() / m.path().filename());
     if (fs::exists(fresh / L"README.txt", ec)) ok = ok && put(fresh / L"README.txt", root / L"README.txt");
     fs::path self_old = self; self_old += L".old";
@@ -1513,24 +1547,15 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
             if (!keep) delete_tree(b.dir);
         }
     }
-    if (top_nexus) {
-        // Into the Nexus: Play starts its newest build (Store::current_build); the one before stays.
-        std::vector<std::pair<int, fs::path>> nb;
-        for (auto& d : fs::directory_iterator(nexus_builds, ec)) {
-            const std::string n = u8(d.path().filename());
-            if (!d.is_directory(ec) || n.size() < 2 || n[0] != 'v' || !fs::exists(d.path() / kNexusProgram, ec)) continue;
-            const int v = atoi(n.c_str() + 1);
-            if (v > 0) nb.push_back({ v, d.path() });
-        }
-        int before = 0;
-        for (const auto& b : nb) if (b.first < top_nexus) before = std::max(before, b.first);
-        for (const auto& b : nb) if (b.first != top_nexus && b.first != before) delete_tree(b.second);
-    }
+    // Into the Nexus and Tools of Destruction: Play starts the newest build; the one before stays.
+    if (top_nexus) keep_two_builds(nexus_builds, top_nexus, kNexusProgram);
+    if (top_tod) keep_two_builds(tod_builds, top_tod, kTodProgram);
     write_text_atomic(builds_dir() / L"release.txt", rel.tag + "\r\n");
     *restart = !new_launcher.empty();
     std::string s = rel.name + " is installed.";
     if (top_build) s += " Play starts build v" + std::to_string(top_build) + ".";
     if (top_nexus) s += " Into the Nexus starts build v" + std::to_string(top_nexus) + ".";
+    if (top_tod) s += " Tools of Destruction starts build v" + std::to_string(top_tod) + ".";
     s += " Your saves, settings, shader caches and game were left as they were";
     s += made.empty() ? "." : "; a save backup was made first (" + u8(made.filename()) + ").";
     if (summary) *summary = s;
