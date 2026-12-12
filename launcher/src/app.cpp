@@ -2316,9 +2316,10 @@ static void draw_header()
      * The disc's PIC0.PNG is blank, so not that one. */
     if (scr.title == S->prof->name) {
         float iw = 0, ih = 0;
-        if (S->icon_is_logo() && g.image_size(S->icon(), &iw, &ih) && ih > 0) {   // a picture, not a logo: the title text below
-            const float h = 112, w = h * iw / ih;
-            if (g.image(S->icon(), { M - 8, 12, M - 8 + w, 12 + h }, 1.0f, false)) { draw_clock(g.width() - 92, 70, 46); return; }
+        const fs::path la = S->logo_art();   // none (a picture, not a logo): the title text below
+        if (!la.empty() && g.image_size(la, &iw, &ih) && ih > 0) {
+            const float h = 112, w = std::min(h * iw / ih, g.width() - 300 - M);
+            if (g.image(la, { M - 8, 12, M - 8 + w, 12 + w * ih / iw }, 1.0f, false)) { draw_clock(g.width() - 92, 70, 46); return; }
         }
     }
     g.text(S->prof->brand, { M, 30, g.width() - 260, 52 }, F_BRAND, col::ORANGE);
@@ -2489,9 +2490,10 @@ static void draw_sidebar()
         float iw = 0, ih = 0;
         const Rect ir = { r.l + 8, r.t + 8, r.r - 8, r.t + 56 };
         bool drew = false;
-        if (st->icon_is_logo() && g.image_size(st->icon(), &iw, &ih) && ih > 0) {
-            const float h = ir.h(), w = std::min(ir.w(), h * iw / ih), cx = (ir.l + ir.r) / 2;
-            drew = g.image(st->icon(), { cx - w / 2, ir.t, cx + w / 2, ir.t + w * ih / iw }, on ? 1.0f : 0.55f, false);
+        const fs::path la = st->logo_art();
+        if (!la.empty() && g.image_size(la, &iw, &ih) && ih > 0) {
+            const float h = ir.h(), w = std::min(ir.w(), h * iw / ih), cx = (ir.l + ir.r) / 2, lh = w * ih / iw;
+            drew = g.image(la, { cx - w / 2, ir.t + (h - lh) / 2, cx + w / 2, ir.t + (h + lh) / 2 }, on ? 1.0f : 0.55f, false);
         }
         if (!drew) g.text(k == 0 ? "ACiT" : k == 1 ? "ItN" : "ToD", ir, F_BIG, on ? col::TEXT : col::TEXT_DIM, A_CENTER);
         g.text(k == 0 ? "Crack in Time" : k == 1 ? "Into the Nexus" : "Tools of Destruction", { r.l + 2, r.t + 60, r.r - 2, r.b - 4 }, F_HINT,
