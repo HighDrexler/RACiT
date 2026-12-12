@@ -1219,7 +1219,9 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     ];
     if c.uses_usa() {
         for (hook, anchor) in hooks31 {
-            let Some(sp) = c.span("func_004E60E4")? else { break };
+            let Some(sp) = c.span("func_004E60E4")? else {
+                break;
+            };
             if c.fn_contains(sp, &format!("{hook}(")) {
                 continue;
             }
@@ -1231,15 +1233,19 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
             let fun = replace_first(
                 &c.src[sp.0..sp.2],
                 anchor.as_bytes(),
-                format!("        {hook}((uint32_t)ctx->gpr[31]);   /* racacit: photo mode */
-{anchor}")
-                    .as_bytes(),
+                format!(
+                    "        {hook}((uint32_t)ctx->gpr[31]);   /* racacit: photo mode */
+{anchor}"
+                )
+                .as_bytes(),
             );
             c.set_fn(sp, &fun);
             c.declare(
                 &format!("void {hook}("),
-                &format!("extern \"C\" void {hook}(uint32_t mgr);
-"),
+                &format!(
+                    "extern \"C\" void {hook}(uint32_t mgr);
+"
+                ),
             )?;
             c.changed = true;
         }
@@ -1854,6 +1860,105 @@ fn unpatch_spu(spu_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---- 12. FXVis 60 Hz particle step (SPU job, both discs 1.00) ------------------------------
+//
+// FXVis (game/spu/job_B68E80 on the North American disc 1.00, job_B69680 on the European disc
+// 1.00: the same job at another address) runs each particle effect's frame time T (1/256 s)
+// as one step a frame, so a 30 fps frame is one step of 1/30 s and some effects (the Zolar
+// Forest waterfall spray) look brighter and more solid than at 60 fps. Two calls make the
+// job's own sub-step loop run ~1/60 s steps (30 fps = 2, 20 fps = 3, 60 fps = 1 as before);
+// RACACIT_FX_STEP60=0 turns it off at run time. Water check 2026-12-09 (docs/dev/HANDOFF.md).
+// Update 1.20 has no recipe entry for it: 1.20 builds run the game's own single step.
+
+const FX60_JOBS: [&str; 2] = ["job_B68E80", "job_B69680"];
+const FX60_MARK: &[u8] = b"racit fx60";
+const FX60_HEADER: &str = r#"
+/* ---- racit fx60: particle effects step about 1/60 s at any frame rate (out/water_20261209/fx60) ----
+ * FXVis (this job) runs each effect's frame time T (1/256 s units, the preferred halfword) as `count` steps of
+ * min(remaining, 64). At 60 fps T is 4-5 = one step; at 30 fps 8-9 = one step of 1/30 s, and the particles
+ * (the Zolar waterfall spray most of all) then look different. Here the count is the number of ~1/60 s steps in
+ * T (at most 8, never fewer than the game's own) and each step takes an even share of what is left, so a
+ * 30 fps frame runs two 1/60 s steps. The game's loop already runs several steps after a long frame (its own
+ * "last step" flag stays right). RACACIT_FX_STEP60=0 = the game's own one step. */
+#include <stdlib.h>
+static int racit_fx60_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RACACIT_FX_STEP60"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static inline void racit_fx60_count(u128* count, const u128* used) {
+    if (!racit_fx60_on()) return;
+    unsigned t = used->_u16[0], n = (t * 60u + 128u) >> 8;
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    if (n > count->_u16[0]) count->_u16[0] = (uint16_t)n;
+}
+static inline void racit_fx60_step(u128* step, const u128* remaining, const u128* count, const u128* done) {
+    if (!racit_fx60_on()) return;
+    unsigned n = count->_u16[0], i = done->_u16[0];
+    if (n < 2 || i >= n) return;
+    step->_u16[0] = (uint16_t)(remaining->_u16[0] / (n - i));
+}
+/* ---- end racit fx60 ---- */
+"#;
+/// 0x19EB8: the step count (r87) from the time to run (r82).
+const FX60_COUNT_AT: &str = "        ctx->gpr[42] = spu_andhi(ctx->gpr[43], 1);\n        ctx->gpr[87] = spu_a(ctx->gpr[3], ctx->gpr[42]);\n";
+const FX60_COUNT: &str =
+    "        racit_fx60_count(&ctx->gpr[87], &ctx->gpr[82]);   /* racit fx60 */\n";
+/// 0x1A0A8: this step (r5) from what is left (r80), the count (r87) and the steps done (r77).
+const FX60_STEP_AT: &str = "        ctx->gpr[5] = spu_selb(ctx->gpr[80], ctx->gpr[98], ctx->gpr[3]);\n        ctx->gpr[81] = spu_shlqbyi(ctx->gpr[87], 0);\n";
+const FX60_STEP: &str = "        racit_fx60_step(&ctx->gpr[5], &ctx->gpr[80], &ctx->gpr[87], &ctx->gpr[77]);   /* racit fx60 */\n";
+
+/// The FXVis lift with the 60 Hz step added (None: it is there already). Keeps the file's
+/// line ending.
+fn fx60_patch(src: &[u8]) -> Result<Option<Vec<u8>>> {
+    if contains(src, FX60_MARK) {
+        return Ok(None);
+    }
+    let crlf = count(src, b"\r\n") > 1000;
+    let nl = |t: &str| -> Vec<u8> {
+        if crlf {
+            t.replace('\n', "\r\n").into_bytes()
+        } else {
+            t.as_bytes().to_vec()
+        }
+    };
+    let mut out = src.to_vec();
+    for (anchor, add) in [
+        ("#include \"spu_helpers.h\"\n", FX60_HEADER),
+        (FX60_COUNT_AT, FX60_COUNT),
+        (FX60_STEP_AT, FX60_STEP),
+    ] {
+        let a = nl(anchor);
+        let n = count(&out, &a);
+        assert_that(
+            n == 1,
+            format!(
+                "fx60: expected one {:?}, found {n} (the FXVis lift changed)",
+                anchor.lines().next().unwrap_or("").trim()
+            ),
+        )?;
+        let at = find(&out, &a).unwrap() + a.len();
+        out = splice(&out, at, at, &nl(add));
+    }
+    Ok(Some(out))
+}
+
+fn fx60_spu(spu_dir: &Path) -> Result<()> {
+    for job in FX60_JOBS {
+        let p = spu_dir.join(job).join("spu_recomp.c");
+        if !p.exists() {
+            continue;
+        }
+        let src = racit_lift::read(&p)?;
+        if let Some(out) = fx60_patch(&src).map_err(|e| format!("{job}: {e}"))? {
+            racit_lift::write(&p, &out)?;
+            println!("patched {job} (fx60)");
+        }
+    }
+    Ok(())
+}
+
 // ---- the command line ------------------------------------------------------------------------
 
 fn check_game_profile(
@@ -1920,6 +2025,7 @@ fn patch_disc(root: &Path, recomp: &Path, profile_id: &str) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("game/spu"));
     unpatch_spu(&spu)?;
+    fx60_spu(&spu)?;
     // 11. Vector instructions (src/vmx.rs). Its errors did not stop a disc build before.
     if let Err(e) = vmx::run(recomp, false) {
         eprintln!("{e}");
@@ -2071,5 +2177,52 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod fx60_tests {
+    use super::*;
+
+    fn lift(nl: &str) -> Vec<u8> {
+        let mut t =
+            String::from("/* x */\n#include \"spu_recomp.h\"\n#include \"spu_helpers.h\"\n");
+        t += "void f(void) {\n";
+        t += FX60_COUNT_AT;
+        t += "        x;\n";
+        t += FX60_STEP_AT;
+        t += "}\n";
+        t += &"\n".repeat(1001);
+        t.replace('\n', nl).into_bytes()
+    }
+
+    #[test]
+    fn adds_both_calls_once() {
+        for nl in ["\n", "\r\n"] {
+            let out = fx60_patch(&lift(nl)).unwrap().unwrap();
+            assert_eq!(count(&out, b"racit_fx60_count(&ctx"), 1);
+            assert_eq!(count(&out, b"racit_fx60_step(&ctx"), 1);
+            assert_eq!(count(&out, b"static int racit_fx60_on"), 1);
+            if nl == "\n" {
+                assert!(!contains(&out, b"\r\n"));
+            } else {
+                assert_eq!(count(&out, b"\n"), count(&out, b"\r\n"));
+            }
+            assert!(
+                fx60_patch(&out).unwrap().is_none(),
+                "a second run changes nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_changed_lift() {
+        let src = lift("\n");
+        let changed = replace_first(
+            &src,
+            b"spu_andhi(ctx->gpr[43], 1)",
+            b"spu_andhi(ctx->gpr[43], 2)",
+        );
+        assert!(fx60_patch(&changed).is_err());
     }
 }
