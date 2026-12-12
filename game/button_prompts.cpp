@@ -833,6 +833,7 @@ void prompt_check(bool keyboard)
  * (tests): "pad" or "keyboard" in it overrides cellPad's choice, re-read
  * once a second, so a headless run (whose scripted pad never counts as a
  * controller) can switch both ways. */
+volatile int s_forced_input = -1;   /* prompts_keyboard's test override, for racit_prompts_keyboard */
 bool prompts_keyboard(bool reread)
 {
     static const char* file = (const char*)-1;
@@ -845,6 +846,7 @@ bool prompts_keyboard(bool reread)
         const int now = !strncmp(buf, "pad", 3) ? 0 : !strncmp(buf, "keyboard", 8) ? 1 : -1;
         if (now != forced) fprintf(stderr, "[prompts] input forced: %s%c", now < 0 ? "no" : now ? "keyboard" : "pad", 10);
         forced = now;
+        s_forced_input = now;
     }
     return forced >= 0 ? forced != 0 : racit_keyboard_prompts_active() != 0;
 }
@@ -906,6 +908,46 @@ DWORD WINAPI prompts_thread(LPVOID)
 }
 
 }  // namespace
+
+/* The Scaleform menus (vendor, pause menu, galactic map, ...: menu_keycaps.h / .as) for an
+ * Xbox-style, Switch or remapped PlayStation pad on port 0 (g_racacit_pad_family 1-3): what
+ * presses the menu's button `field` ("cross", "circle", "square", "triangle", "select", "start",
+ * "l1", "l2", "r1", "r2", "l3", "r3", "lstick", "rstick") as "<colour>|<name>", the colour as a
+ * decimal RGB the keycap draws the name in -- the Xbox face letters' (A green, B red, X blue,
+ * Y yellow) and a remapped PlayStation pad's symbol colours, as in their pictures
+ * (controller_icons.h), white for the rest. Returns 0 for a PlayStation pad (or none): the
+ * menus keep the game's pictures; 1 with `out` empty while the pad's buttons aren't read yet. */
+extern "C" int racit_menu_pad_label(const char* field, char* out, unsigned n)
+{
+    if (!n) return 0;
+    out[0] = 0;
+    const int family = g_racacit_pad_family;
+    if (family < 1 || family > 3) return 0;
+    static const struct { const char* field; unsigned btn; int in; } kFields[] = {   /* the game's CELL_PAD_CTRL_* bit */
+        { "cross", 1u << 14, -1 }, { "circle", 1u << 13, -1 }, { "square", 1u << 15, -1 }, { "triangle", 1u << 12, -1 },
+        { "select", 1u << 0, -1 }, { "start", 1u << 3, -1 }, { "l1", 1u << 10, -1 }, { "l2", 1u << 8, -1 },
+        { "r1", 1u << 11, -1 }, { "r2", 1u << 9, -1 }, { "l3", 1u << 1, -1 }, { "r3", 1u << 2, -1 },
+        { "lstick", 0, 23 }, { "rstick", 0, 24 } };
+    int in = -3;
+    for (const auto& f : kFields)
+        if (!strcmp(f.field, field)) { in = f.btn ? racacit_pad_input_for(f.btn) : f.in; break; }
+    if (in == -3 || in == -2) return 1;   /* not a button of ours, or the pad's buttons not read yet */
+    static const unsigned kFace[2][4] = { { 0x7DB700, 0xEF4E29, 0x009FEB, 0xFEB504 },    /* Xbox A B X Y */
+                                          { 0x7C66E8, 0xFF6666, 0xFF69F8, 0x40E2A0 } };  /* cross circle square triangle */
+    const unsigned ink = in >= 0 && in < 4 && family != 2 ? kFace[family == 3][in] : 0xFFFFFFu;
+    const char* name = in < 0 ? "NONE" : controller_input_name(in, family);
+    snprintf(out, n, "%u|%s", ink, name ? name : "?");
+    return 1;
+}
+
+/* Keyboard prompts (1) or a controller's (0) for the Scaleform menus (menu_keycaps.h): the same
+ * choice as the font glyphs and HUD pictures, RACACIT_PROMPT_INPUT_FILE included (as of the
+ * prompts thread's last read), so a test run's menus can show a pad's buttons too. */
+extern "C" int racit_prompts_keyboard(void)
+{
+    const int forced = s_forced_input;
+    return forced >= 0 ? forced != 0 : racit_keyboard_prompts_active() != 0;
+}
 
 extern "C" void racacit_prompts_start(void)
 {

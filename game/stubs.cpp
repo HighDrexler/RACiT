@@ -1329,6 +1329,24 @@ extern "C" uint32_t racacit_level_change(uint32_t level)
  * stale done-mark dropped"; RACACIT_COLLREC_KEEP=1 logs it but lets the write
  * through (the old behaviour). A narrow-phase fetch of a record already marked
  * done is logged as well, with which phase marked it and in which command.
+ *
+ * Backstop for the records that are not protected (2026-12-07, a player's
+ * two freezes on an i9-13900F, Space Sectors 1 and 3): the narrow phase
+ * fetched ring record 0x206D4F60 / 0x206D7760 with type 0x8000 (done bit
+ * set; nobody watched it, so the guard above could not drop the late write),
+ * and the lane never came back -- it was found looping in CollNarrow 0xED28
+ * while every other lane idled and the main thread waited. CollNarrow at
+ * 0xFA98 reads the type from its copy (LS 0x14F78) and calls the pre-handler
+ * at LS[0x10BD0 + 4*type] without masking bit 15: 0x8000 reads LS 0x30BD0,
+ * which is data. When that word is 0 nothing is called, and the later table
+ * lookups wrap back to the plain type, so the bit does no harm (Krell Canyon,
+ * 2026-12-07: 16 injected fetches, word 0 every time, no stall); when the data
+ * there is non-zero the lane calls into it. So the lane's COPY goes in with
+ * bit 15 cleared -- the same path as a zero word, without the call -- and the
+ * record is protected from then on. Logged as "... cleared in the lane's
+ * copy", with the word it would have called. RACACIT_COLLREC_CLEAR=0 turns
+ * this off (the old behaviour); RACACIT_COLLREC_INJECT=<n> sets the bit in
+ * the copy of every n-th narrow-phase fetch (a test of this path).
  * ------------------------------------------------------------------------- */
 extern "C" void spu_lockline_lock(void);
 extern "C" void spu_lockline_unlock(void);
@@ -1343,7 +1361,7 @@ extern "C" int  spu_coh_is_reserved(uint32_t addr);
 extern "C" void spu_coh_unreserve_line(uint32_t ea);
 struct CollRec  { uint32_t ea, gen, done_gen, inc; int done_by, owned, marked; unsigned long long last_prod; };
 struct CollSnap { const void* spu; uint32_t ea, gen, inc; };
-struct CollLog  { int kind, k, done_by; uint32_t ea, type, gen_was, gen_now, done_gen; };
+struct CollLog  { int kind, k, done_by; uint32_t ea, type, gen_was, gen_now, done_gen, injected, slot, word; };
 /* Besides a few fixed records (0x00F3CE00, the one in both owner freezes, is
  * rewritten every frame) the game cycles through rings of them (0x205DF780,
  * +0xA0, ...): ~4100 distinct ones in Great Clock D, each reused about every
@@ -1363,6 +1381,9 @@ static long s_crec_resets, s_crec_drops, s_crec_fetched_done;
 static thread_local CollSnap t_csnap[2];
 static thread_local CollLog t_clog;     /* filled under the lock, printed after it */
 static int collrec_keep(void) { static int v = -1; if (v < 0) { const char* e = getenv("RACACIT_COLLREC_KEEP"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static int collrec_clear(void) { static int v = -1; if (v < 0) { const char* e = getenv("RACACIT_COLLREC_CLEAR"); v = (e && *e == '0') ? 0 : 1; } return v; }
+static long collrec_inject_at(void) { static long v = -2; if (v == -2) { const char* e = getenv("RACACIT_COLLREC_INJECT"); v = (e && *e) ? atol(e) : -1; } return v; }
+static long s_crec_narrow_gets;         /* narrow-phase fetches, for RACACIT_COLLREC_INJECT */
 static inline uint32_t collrec_be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static int collrec_find(uint32_t ea, bool add)
 {
@@ -1413,9 +1434,11 @@ static void racacit_collrec_print(void)
     } else if (l.kind == 2) {
         if (s_crec_fetched_done <= 16 || (s_crec_fetched_done & 255) == 0)
             fprintf(stderr, "[collrec] narrow-phase lane fetched record 0x%08X already marked done (type 0x%04X, #%ld); "
-                            "last done-mark: %s, %s\n", l.ea, l.type, s_crec_fetched_done,
+                            "last done-mark: %s, %s; pre-handler LS[0x%05X] = 0x%08X%s%s\n", l.ea, l.type, s_crec_fetched_done,
                     l.done_by >= 0 ? kCollWho[l.done_by] : "none seen",
-                    l.done_by < 0 ? "-" : l.done_gen == l.gen_now ? "this command" : "an EARLIER command");
+                    l.done_by < 0 ? "-" : l.done_gen == l.gen_now ? "this command" : "an EARLIER command",
+                    l.slot, l.word, l.injected ? " (INJECTED test)" : "",
+                    collrec_clear() ? "; cleared in the lane's copy" : "; NOT cleared (RACACIT_COLLREC_CLEAR=0)");
     }
 }
 
@@ -1431,7 +1454,7 @@ static int racacit_collrec_get(void* spu, const uint8_t* ls, uint32_t lsa, uint3
     spu_lockline_lock();
     int i = collrec_find(ea, false);
     if (i < 0) {
-        if (s_crec_n >= kCollMax) { collrec_reset(); t_clog = CollLog{ 4, k, -1, ea, 0u, 0u, 0u, 0u }; }
+        if (s_crec_n >= kCollMax) { collrec_reset(); t_clog = CollLog{ 4, k, -1, ea, 0u, 0u, 0u, 0u, 0u, 0u, 0u }; }
         i = collrec_find(ea, true);
         if (i < 0) { spu_lockline_unlock(); return 0; }
     }
@@ -1441,25 +1464,27 @@ static int racacit_collrec_get(void* spu, const uint8_t* ls, uint32_t lsa, uint3
         if (!r.marked && r.last_prod && now - r.last_prod < 500000ull) {
             collrec_mark(r);
             static int s_told;
-            if (s_told++ < 8) t_clog = CollLog{ 3, k, -1, ea, 0u, 0u, (uint32_t)(now - r.last_prod), 0u };
+            if (s_told++ < 8) t_clog = CollLog{ 3, k, -1, ea, 0u, 0u, (uint32_t)(now - r.last_prod), 0u, 0u, 0u, 0u };
         }
         r.last_prod = now;
     }
-    if (!r.marked) {                                /* reused too rarely to race: the plain copy */
+    const bool inject = k == 0 && collrec_inject_at() > 0 && ++s_crec_narrow_gets % collrec_inject_at() == 0;
+    const bool done = k == 0 && ((src[0x18] & 0x80u) || inject);
+    if (done && collrec_clear() && !r.marked) collrec_mark(r);   /* it raced once: check its write-backs from now on */
+    if (!r.marked && !done) {                       /* reused too rarely to race: the plain copy */
         t_csnap[k].spu = nullptr;
         spu_lockline_unlock();
-        if (k == 0 && (src[0x18] & 0x80u)) {
-            s_crec_fetched_done++;
-            t_clog = CollLog{ 2, k, r.done_by, ea, (uint32_t)src[0x18] << 8 | src[0x19], 0u, r.gen, r.done_gen };
-            racacit_collrec_print();
-        }
         return 0;
     }
     memcpy(dst, src, size);
-    t_csnap[k] = CollSnap{ spu, ea, r.gen, r.inc };
-    if (k == 0 && (dst[0x18] & 0x80u)) {
+    t_csnap[k] = r.marked ? CollSnap{ spu, ea, r.gen, r.inc } : CollSnap{ nullptr, 0u, 0u, 0u };
+    if (done) {                                     /* the lane would call LS[0x10BD0 + 4*type]: see above */
+        if (inject) dst[0x18] |= 0x80u;
         s_crec_fetched_done++;
-        t_clog = CollLog{ 2, k, s_crec[i].done_by, ea, (uint32_t)dst[0x18] << 8 | dst[0x19], 0u, s_crec[i].gen, s_crec[i].done_gen };
+        const uint32_t type = (uint32_t)dst[0x18] << 8 | dst[0x19];
+        const uint32_t slot = (0x10BD0u + 4u * type) & 0x3FFFCu;   /* the pre-handler word it would call (0 = none) */
+        t_clog = CollLog{ 2, k, r.done_by, ea, type, 0u, r.gen, r.done_gen, inject ? 1u : 0u, slot, collrec_be32(ls + slot) };
+        if (collrec_clear()) dst[0x18] &= 0x7Fu;
     }
     spu_lockline_unlock();
     if (t_clog.kind) racacit_collrec_print();
@@ -1483,7 +1508,7 @@ static int racacit_collrec_put(void* spu, const uint8_t* ls, uint32_t lsa, uint3
         if (r.gen == s.gen) return 0;
     }
     s_crec_drops++;
-    t_clog = CollLog{ 1, k, -1, s.ea, (uint32_t)q[8] << 8 | q[9], s.gen, r.gen, 0u };
+    t_clog = CollLog{ 1, k, -1, s.ea, (uint32_t)q[8] << 8 | q[9], s.gen, r.gen, 0u, 0u, 0u, 0u };
     return collrec_keep() ? 0 : 1;
 }
 
@@ -1568,10 +1593,11 @@ static const char* racacit_lua_file_path(void)
     return path;
 }
 static int racacit_cheats_on(void);
+extern "C" int rsx_photo_enabled(void);   /* photo mode (game/photo_mode.cpp) runs the level's Lua too */
 static void racacit_lua_note_state(uint32_t L)
 {
-    /* only the test hook and the cheat menu need it: no guest reads per script call otherwise */
-    if (!racacit_lua_file_path() && !racacit_cheats_on()) return;
+    /* only the test hook, the cheat menu and photo mode need it: no guest reads per script call otherwise */
+    if (!racacit_lua_file_path() && !racacit_cheats_on() && !rsx_photo_enabled()) return;
     if (!L || L >= 0x40000000u) return;
     const uint32_t G = vm_read32(L + 16u);
     if (!G || G >= 0x40000000u) return;
@@ -1950,12 +1976,17 @@ static void racacit_level_fix(ppu_context* ctx, uint32_t L, int at_wait)
     }
 }
 
+/* Photo mode (game/photo_mode.cpp): its tick, and the level's Lua for it. */
+void racacit_photo_tick(ppu_context* ctx, uint32_t L);
+int racacit_photo_lua(ppu_context* ctx, const char* code) { return racacit_lua_run(ctx, s_lua_main, code, 1); }
+
 extern "C" void racacit_wait_begin(ppu_context* ctx)
 {
     racacit_spu_kick();
     /* The main game thread's context, for the stall watch (main.cpp): it is
      * the one that waits on MobyPreRender every frame. */
-    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1); }
+    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1);
+                                            racacit_photo_tick(ctx, s_lua_main); }
     if (!rac_wait_stats()) return;
     if (t_wait_depth++ == 0) {
         t_wait_t0 = rac_us(); t_wait_lr = (uint32_t)ctx->lr;

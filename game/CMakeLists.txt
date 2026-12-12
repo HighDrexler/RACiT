@@ -247,6 +247,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     "${HOST_DIR}/stubs.cpp"
     mods.cpp
     button_prompts.cpp
+    photo_mode.cpp
     menu_archive.cpp
     desktop_mouse.cpp
     discord_rpc.cpp

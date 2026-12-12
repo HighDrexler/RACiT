@@ -1200,6 +1200,51 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
         c.changed = true;
     }
 
+    // 31. Photo mode's free camera (game/photo_mode.cpp, RACACIT_PHOTO_MODE=1): in the camera
+    //     manager's per-frame finish func_004E60E4(mgr = r31), just before it builds the
+    //     projection from the lens it copied to mgr+0x2940 (func_004E4EB8 / func_004E4F34) and
+    //     just before it builds the view from the rows it copied to mgr+0x28D0..0x290C
+    //     (func_00627BE8). USA disc only: the European lift has other addresses.
+    let hooks31: [(&str, &str); 2] = [
+        (
+            "racit_photo_lens",
+            "        ctx->lr = 0x004E6240; func_004E4EB8(ctx); DRAIN_TRAMPOLINE(ctx);
+",
+        ),
+        (
+            "racit_photo_view",
+            "        ctx->lr = 0x004E630C; func_00627BE8(ctx); DRAIN_TRAMPOLINE(ctx);
+",
+        ),
+    ];
+    if c.uses_usa() {
+        for (hook, anchor) in hooks31 {
+            let Some(sp) = c.span("func_004E60E4")? else { break };
+            if c.fn_contains(sp, &format!("{hook}(")) {
+                continue;
+            }
+            let n = count(&c.src[sp.0..sp.2], anchor.as_bytes());
+            if n != 1 {
+                println!("patch_lift #31: func_004E60E4: anchor for {hook} not found once ({n})");
+                continue;
+            }
+            let fun = replace_first(
+                &c.src[sp.0..sp.2],
+                anchor.as_bytes(),
+                format!("        {hook}((uint32_t)ctx->gpr[31]);   /* racacit: photo mode */
+{anchor}")
+                    .as_bytes(),
+            );
+            c.set_fn(sp, &fun);
+            c.declare(
+                &format!("void {hook}("),
+                &format!("extern \"C\" void {hook}(uint32_t mgr);
+"),
+            )?;
+            c.changed = true;
+        }
+    }
+
     if (c.has("racacit_jb_push(") || c.has("racacit_longjmp(")) && !c.has("racacit: guest setjmp") {
         // declarations after the first include
         c.src = insert_after_include(&c.src, DECLS.as_bytes())?;

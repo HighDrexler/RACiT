@@ -1,0 +1,8 @@
+{
+  "id": "photo_mode",
+  "name": "Photo Mode",
+  "version": "1.0",
+  "author": "RACiT",
+  "description": "A photo mode like the ones in Rift Apart and Spider-Man: pause the world, fly a free camera, change the lens (field of view, roll, focus blur, exposure, vignette, grain), pick a filter, crop to a frame with a border and stamp, hide Ratchet, and save the picture as a PNG in the photos folder. Open it in play with F2, Select + R3 on a controller, or Photo mode in the F1 settings menu.",
+  "settings": { "RACACIT_PHOTO_MODE": "1" }
+}

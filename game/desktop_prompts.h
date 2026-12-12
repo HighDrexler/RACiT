@@ -314,20 +314,28 @@ static void desktop_label(unsigned key, char label[8])
 static const unsigned kGlyphButton[20] = {   /* E001 + key: the game's CELL_PAD_CTRL_* bit */
     1u << 13, 1u << 15, 1u << 14, 1u << 12, 1u << 0, 1u << 3, 1u << 10, 1u << 8, 1u << 1, 0,
     1u << 11, 1u << 9, 1u << 2, 0, 1u << 4, 1u << 6, 1u << 7, 1u << 5, 0, 0 };
-static bool controller_input_label(int in, int family, char label[8], PromptStyle* st)
+/* Input `in`'s name on a family-`family` controller (0-22; the sticks 23 / 24 as "LS" / "RS"),
+ * or nullptr. The names stand in for the inputs without a picture and, in the Scaleform
+ * menus (racit_menu_pad_label), for all of them. */
+static const char* controller_input_name(int in, int family)
 {
-    /* Names for the inputs without a picture (and for a family without pictures). */
     static const char* const xbox[23] = { "A", "B", "X", "Y", "VIEW", "XBOX", "MENU", "LS", "RS", "LB", "RB",
         "UP", "DOWN", "LEFT", "RIGHT", "SHARE", "P1", "P2", "P3", "P4", "TPAD", "LT", "RT" };
     static const char* const sw[23] = { "B", "A", "Y", "X", "-", "HOME", "+", "LS", "RS", "L", "R",
         "UP", "DOWN", "LEFT", "RIGHT", "CAP", "P1", "P2", "P3", "P4", "TPAD", "ZL", "ZR" };
     static const char* const ps[23] = { "X", "O", "SQ", "TRI", "SEL", "PS", "START", "L3", "R3", "L1", "R1",
         "UP", "DOWN", "LEFT", "RIGHT", "MUTE", "P1", "P2", "P3", "P4", "TPAD", "L2", "R2" };
+    if (in == 23 || in == 24) return in == 23 ? "LS" : "RS";
+    if (in < 0 || in > 22) return nullptr;
+    return family == 2 ? sw[in] : family == 3 ? ps[in] : xbox[in];
+}
+static bool controller_input_label(int in, int family, char label[8], PromptStyle* st)
+{
     if (in < 0 || in > 25) return false;
     *st = kKeyStyle;
     if (family >= 1 && family <= 3 && kControllerIconFor[family - 1][in] >= 0) { icon_label(kControllerIconFor[family - 1][in], label); return true; }
     if (in > 22) return false;
-    snprintf(label, 8, "%s", family == 2 ? sw[in] : family == 3 ? ps[in] : xbox[in]);
+    snprintf(label, 8, "%s", controller_input_name(in, family));
     return true;
 }
 /* Glyph E001 + `key` as the controller's picture or name: false to leave the

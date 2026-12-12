@@ -23,7 +23,7 @@ import bisect, filecmp, hashlib, json, os, re, shutil, struct, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Files that hold guest addresses.
-ADDRESS_FILES = ['game/stubs.cpp', 'game/main.cpp', 'game/hot_ppu.h', 'game/discord_rpc.cpp',
+ADDRESS_FILES = ['game/stubs.cpp', 'game/main.cpp', 'game/hot_ppu.h', 'game/discord_rpc.cpp', 'game/photo_mode.cpp',
                  'game/mod_hookable.h', 'rust/racit-lift/src/bin/patch-lift.rs',
                  'scripts/name_pass.py', 'rust/racit-lift/src/bin/lift-spu-jobs.rs',
                  'scripts/find_submodules.py',
@@ -43,7 +43,9 @@ VERSIONS = {
         # address is right): the check skips them.
         'changed': {0x0004E7B8: 'movie queue: a language lookup is added at its start',
                     0x00051CE4: 'a Lua binding table: larger stack frame',
-                    0x004C4C68: 'hero part masks (func_004C46FC) compiled differently; patch-lift #24 is USA-only'},
+                    0x004C4C68: 'hero part masks (func_004C46FC) compiled differently; patch-lift #24 is USA-only',
+                    0x0032DCC0: 'loading screen frame: patch-lift #30 (fast loading screens) is USA-only',
+                    0x0032DD84: "update 1.20's loading screen frame, named only in a game/stubs.cpp comment"},
     },
 }
 
@@ -127,7 +129,8 @@ class Retarget:
         elif name in ('rust/racit-lift/src/bin/lift-spu-jobs.rs', 'scripts/find_submodules.py'):
             low = self.v['ranges'][0][0]
             n = re.sub(short, lambda m: self.literal(m) if int(m.group(2), 16) >= low else m.group(0), n)
-        elif name in ('game/stubs.cpp', 'game/main.cpp', 'game/discord_rpc.cpp', 'rust/racit-lift/src/bin/patch-lift.rs'):
+        elif name in ('game/stubs.cpp', 'game/main.cpp', 'game/discord_rpc.cpp', 'game/photo_mode.cpp',
+                      'rust/racit-lift/src/bin/patch-lift.rs'):
             n = re.sub(r'(?<![0-9A-Za-z_])(0x)([0-9A-F]{6})(u?)\b', self.literal, n)
         return n
 

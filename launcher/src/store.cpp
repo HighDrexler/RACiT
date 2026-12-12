@@ -53,6 +53,11 @@ const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank
 const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank: Into the Nexus", "RATCHET & CLANK", L"nexus",
     { { "BCUS99245", "USA", L"RaCNexus.exe", nullptr, "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.3" };
 #endif
+// Tools of Destruction (USA BCUS98127): tod.exe, Tools of Destruction Recompiled (TeRo17,
+// github.com/Re-TeRo17/ratchet-tod-recomp) by way of HighDrexler's fork, retargeted to the USA
+// disc in ../rac-tod. Windows only; no older-processor version, no releases of its own yet.
+const GameProfile kTodProfile = { "tod", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction", "RATCHET & CLANK FUTURE", L"tod",
+    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "1.3.0 US" };
 const GameProfile* g_prof = &kRacitProfile;
 
 std::string GameProfile::disc_list() const
@@ -67,11 +72,12 @@ static const GameDisc* disc_of(const std::string& id)
     return nullptr;
 }
 static bool supported_title(const std::string& id) { return disc_of(id) != nullptr; }
-static bool is_save_folder(const std::string& n)
+static bool is_save_folder_of(const GameProfile& game, const std::string& n)
 {
-    for (const char* id : g_prof->save_ids) if (n.rfind(id, 0) == 0) return true;
+    for (const char* id : game.save_ids) if (n.rfind(id, 0) == 0) return true;
     return false;
 }
+static bool is_save_folder(const std::string& n) { return is_save_folder_of(*g_prof, n); }
 // The disc's program; an unknown id gets the first disc's. compat with no older-processor
 // version: a name that does not exist, so Play says so.
 static const wchar_t* game_program(const std::string& id, bool compat = false)
@@ -80,12 +86,13 @@ static const wchar_t* game_program(const std::string& id, bool compat = false)
     if (!d) d = &g_prof->discs.front();
     return compat ? (d->compat_exe ? d->compat_exe : L"(no older-processor version)") : d->exe;
 }
-static bool has_game_program(const fs::path& dir)
+static bool has_program_of(const GameProfile& game, const fs::path& dir)
 {
     std::error_code ec;
-    for (auto& d : g_prof->discs) if (fs::exists(dir / d.exe, ec)) return true;
+    for (auto& d : game.discs) if (fs::exists(dir / d.exe, ec)) return true;
     return false;
 }
+static bool has_game_program(const fs::path& dir) { return has_program_of(*g_prof, dir); }
 
 static bool line_key(const std::string& line, std::string* key, std::string* val, bool* commented)
 {
@@ -201,6 +208,41 @@ static const char kDsPlusModJson[] =
     "  \"settings\": { \"RACACIT_DUALSENSE_PLUS\": \"1\" }\r\n"
     "}\r\n";
 
+// tod\mods\dualsense_plus\mod.json: the same mod for Tools of Destruction, whose port has no speaker sounds
+// (rac-tod ps3recomp libs/input/cellPad.c + ds_haptics.c, src/input/tod_dualsense.cpp read RACACIT_DUALSENSE_PLUS).
+static const char kDsPlusModJsonTod[] =
+    "{\r\n"
+    "  \"id\": \"dualsense_plus\",\r\n"
+    "  \"name\": \"DualSense Plus\",\r\n"
+    "  \"version\": \"1.0\",\r\n"
+    "  \"author\": \"RACiT\",\r\n"
+    "  \"description\": \"PS5 DualSense extras: adaptive triggers that feel like each weapon, haptic feedback (USB), the light bar, motion, and Fire on R2 with prompts to match. Off: every controller, a DualSense too, plays as a plain pad with the game's own layout and prompts. Your choices in Settings > Controller are kept while it is off.\",\r\n"
+    "  \"settings\": { \"RACACIT_DUALSENSE_PLUS\": \"1\" }\r\n"
+    "}\r\n";
+
+// launcher\mods\photo_mode\mod.json, for a game folder that has no copy (Store::Store).
+static const char kPhotoModeModJson[] =
+    "{\r\n"
+    "  \"id\": \"photo_mode\",\r\n"
+    "  \"name\": \"Photo Mode\",\r\n"
+    "  \"version\": \"1.0\",\r\n"
+    "  \"author\": \"RACiT\",\r\n"
+    "  \"description\": \"A photo mode like the ones in Rift Apart and Spider-Man: pause the world, fly a free camera, change the lens (field of view, roll, focus blur, exposure, vignette, grain), pick a filter, crop to a frame with a border and stamp, hide Ratchet, and save the picture as a PNG in the photos folder. Open it in play with F2, Select + R3 on a controller, or Photo mode in the F1 settings menu.\",\r\n"
+    "  \"settings\": { \"RACACIT_PHOTO_MODE\": \"1\" }\r\n"
+    "}\r\n";
+
+// tod\mods\photo_mode\mod.json: the same mod for Tools of Destruction (rac-tod src/ui/tod_photo.cpp and
+// src/stubs/photo_cam.cpp read RACACIT_PHOTO_MODE; the F1 page's System tab has the Photo mode button).
+static const char kPhotoModeModJsonTod[] =
+    "{\r\n"
+    "  \"id\": \"photo_mode\",\r\n"
+    "  \"name\": \"Photo Mode\",\r\n"
+    "  \"version\": \"1.0\",\r\n"
+    "  \"author\": \"RACiT\",\r\n"
+    "  \"description\": \"A photo mode like the ones in Rift Apart and Spider-Man: pause the world, fly a free camera, change the lens (field of view, roll, focus blur, exposure, vignette, grain), pick a filter, crop to a frame with a border and stamp, hide Ratchet, and save the picture as a PNG in the photos folder. Open it in play with F2, Select + R3 on a controller, or Photo mode on the System tab of the F1 settings page.\",\r\n"
+    "  \"settings\": { \"RACACIT_PHOTO_MODE\": \"1\" }\r\n"
+    "}\r\n";
+
 Store::Store(fs::path r, const GameProfile* p) : root(std::move(r)), prof(p)
 {
     std::error_code ec;
@@ -209,7 +251,15 @@ Store::Store(fs::path r, const GameProfile* p) : root(std::move(r)), prof(p)
     // One launcher.ini for every game: the launcher's own options.
     ini.path = (prof->folder[0] ? root.parent_path() : root) / L"launcher.ini";
     if (!settings.load()) {
-        write_text_atomic(settings.path, std::string("# ") + prof->full_name + " (PC recompilation) -- game settings\r\n" + kSettingsTemplateRest);
+        // Tools of Destruction's own settings are its tod.ini (beside this file; F1 in the game): this file only
+        // records where the game is. A Crack in Time's cutscene keys would mean nothing to it.
+        if (prof == &kTodProfile)
+            write_text_atomic(settings.path, std::string("# ") + prof->full_name + " (PC recompilation) -- the launcher's record\r\n"
+                              "# GAME = the folder that contains your disc dump's PS3_GAME folder (set by Import).\r\n"
+                              "# A relative GAME path starts in the launcher folder.\r\n"
+                              "# The game's own settings are in tod.ini, beside this file (F1 in the game edits it).\r\n");
+        else
+            write_text_atomic(settings.path, std::string("# ") + prof->full_name + " (PC recompilation) -- game settings\r\n" + kSettingsTemplateRest);
         settings.load();
     }
     if (!ini.load()) { write_text_atomic(ini.path, kIniTemplate); ini.load(); }
@@ -217,14 +267,28 @@ Store::Store(fs::path r, const GameProfile* p) : root(std::move(r)), prof(p)
     // mods\): the 1.2 zip had none in nexus\mods, and an update installs builds, not mods, so a
     // player could not get it at all. Once per install (a marker in data\, not launcher.ini: the
     // other game's Store saves its own copy of that later), so removing the mod keeps it removed.
+    // Tools of Destruction gets its own copy too (2026-12-11, test build 2), with its own description.
     if (prof->folder && *prof->folder && !fs::exists(data() / L"ds_plus_seeded.txt", ec)) {
         const fs::path d = mods_dir() / L"dualsense_plus";
         if (!fs::exists(d / L"mod.json", ec)) {
             fs::create_directories(d, ec);
-            write_text_atomic(d / L"mod.json", kDsPlusModJson);
+            write_text_atomic(d / L"mod.json", prof == &kTodProfile ? kDsPlusModJsonTod : kDsPlusModJson);
         }
         write_text_atomic(data() / L"ds_plus_seeded.txt",
                           "The launcher added mods\\dualsense_plus here once (Store::Store).\r\n");
+    }
+    // The Photo mode mod (2026-12-08), both games: an update installs A Crack in Time's mods\ from
+    // the zip but never Into the Nexus's, and an install made before it has neither. Off until the
+    // player turns it on in Mods (RACACIT_MODS_ENABLED); once per install, as above.
+    // Tools of Destruction too since its test build 3 (2026-12-11), with its own description.
+    if (!fs::exists(data() / L"photo_mode_seeded.txt", ec)) {
+        const fs::path d = mods_dir() / L"photo_mode";
+        if (!fs::exists(d / L"mod.json", ec)) {
+            fs::create_directories(d, ec);
+            write_text_atomic(d / L"mod.json", prof == &kTodProfile ? kPhotoModeModJsonTod : kPhotoModeModJson);
+        }
+        write_text_atomic(data() / L"photo_mode_seeded.txt",
+                          "The launcher added mods\\photo_mode here once (Store::Store).\r\n");
     }
 }
 
@@ -601,10 +665,23 @@ bool Store::art_current() const
     return art_stamp_cache_ == art_stamp(g);
 }
 
+// A PNG with an alpha channel (colour type 4 or 6) or a tRNS chunk: a logo cut out of its background.
+bool Store::icon_is_logo() const
+{
+    if (icon_logo_ >= 0) return icon_logo_ == 1;
+    icon_logo_ = 0;
+    const std::string b = read_text(icon(), 1 << 16);
+    if (b.size() < 33 || b.compare(1, 3, "PNG") != 0) return false;
+    const unsigned char ct = (unsigned char)b[25];
+    if (ct == 4 || ct == 6 || b.find("tRNS") != std::string::npos) icon_logo_ = 1;
+    return icon_logo_ == 1;
+}
+
 std::string Store::refresh_art()
 {
     const GameInfo g = game();
     std::error_code ec;
+    icon_logo_ = -1;
     const fs::path pg = g.root / L"PS3_GAME";
     if (!art_disc(g)) {   // another game's disc (or none): its art is not this game's
         for (const fs::path& p : { icon(), background(), logo(), assets() / L"art_source.txt" }) fs::remove(p, ec);
@@ -916,7 +993,8 @@ std::vector<BuildInfo> Store::builds() const
     for (auto& d : fs::directory_iterator(builds_dir(), ec)) {
         if (!d.is_directory(ec)) continue;
         const std::string n = u8(d.path().filename());
-        if (n.size() < 2 || n[0] != 'v' || !has_game_program(d.path())) continue;
+        // This store's own game, whichever is on screen (the updater runs on A Crack in Time's).
+        if (n.size() < 2 || n[0] != 'v' || !has_program_of(*prof, d.path())) continue;
         BuildInfo b; b.version = atoi(n.c_str() + 1); b.dir = d.path();
         b.update120 = n.size() > 5 && lower(n.substr(n.size() - 5)) == "-u120";
         std::string rd = read_text(d.path() / L"README.txt", 400);
@@ -1355,6 +1433,13 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     fs::path made;
     r = backup_saves("before-update", &made);
     if (!r.empty()) return stop("Backing up your saves failed, so nothing was installed: " + r);
+    // Into the Nexus's saves too: its build is replaced as well (until 1.3.1 only A Crack in Time's
+    // were backed up). Its folder exists once the launcher has started (app.cpp makes its store).
+    if (prof == &kRacitProfile && fs::is_directory(root / kNexusProfile.folder, ec)) {
+        Store nx(root / kNexusProfile.folder, &kNexusProfile);
+        r = nx.backup_saves("before-update", nullptr);
+        if (!r.empty()) return stop("Backing up your Into the Nexus saves failed, so nothing was installed: " + r);
+    }
 
     // 4. The swap: each piece renamed in, its old copy kept until all are in. Past here Cancel does nothing.
     p->set_line("Installing");
@@ -1606,8 +1691,8 @@ std::vector<fs::path> Store::save_slots() const
 {
     std::vector<fs::path> out;
     std::error_code ec;
-    for (auto& d : fs::directory_iterator(saves(), ec))
-        if (d.is_directory(ec) && is_save_folder(u8(d.path().filename()))) out.push_back(d.path());
+    for (auto& d : fs::directory_iterator(saves(), ec))   // this store's game, as in builds()
+        if (d.is_directory(ec) && is_save_folder_of(*prof, u8(d.path().filename()))) out.push_back(d.path());
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -1926,6 +2011,7 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
     const bool u120 = plays_update(g.title_id);
     const BuildInfo b = build_for(u120, g.title_id);
     if (!b.version) return "No build installed: reinstall the launcher.";
+    if (prof == &kTodProfile) return launch_tod(g, b, process, prepare, benchmark);
     std::error_code ec;
     fs::create_directories(hdd(), ec); fs::create_directories(cache(), ec);
     if (u120) { const std::string r = prepare_update_hdd(); if (!r.empty()) return "Could not set up update 1.20: " + r; }
@@ -2052,6 +2138,118 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
     if (!CreateProcessW(exe.c_str(), cl.data(), nullptr, nullptr, FALSE, flags, env.data(),
                         b.dir.c_str(), &si, &pi))
         return "Could not start " + u8(exe) + " (error " + std::to_string(GetLastError()) + ").";
+    CloseHandle(pi.hThread);
+    *process = pi.hProcess;
+    return {};
+#endif
+}
+
+// Tools of Destruction (tod.exe). It runs in data\, where its relative folders go (trophies in
+// gamedata\trophies, crash reports in log\); its settings file is data\tod.ini (TOD_INI; the first start copies
+// the build's tod.default.ini or tod.ini), its mods folder data\mods (TOD_MODS_DIR), its pipeline
+// cache data\cache (RSX_PSO_CACHE_DIR). The player's game folder is only read: the PS3 hard drive
+// is data\dev_hdd0 (PS3_HDD0_ROOT; the game's installed data and level streams go there and to
+// data\cache\level_streams), the saves data\dev_hdd0\home\00000001\savedata (PS3_SAVEDATA_ROOT),
+// as for the other games. Its output (stdout and stderr) is data\log.txt.
+std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark)
+{
+#ifndef _WIN32
+    (void)g; (void)b; (void)process; (void)prepare; (void)benchmark;
+    return "Tools of Destruction runs on Windows only.";
+#else
+    if (prepare) return "Tools of Destruction builds its shaders itself, before it plays (shaders\\pipemap.bin in its build).";
+    if (benchmark) return "Tools of Destruction has no benchmark mode.";
+    std::error_code ec;
+    const fs::path exe = b.dir / kTodProfile.discs.front().exe;
+    if (!fs::exists(exe, ec)) return "Build v" + std::to_string(b.version) + " has no tod.exe.";
+    for (const fs::path& d : { hdd(), saves(), cache(), tod_mods(), data() / L"log" }) fs::create_directories(d, ec);
+    if (!fs::exists(tod_ini(), ec))
+        for (const wchar_t* n : { L"tod.default.ini", L"tod.ini" })
+            if (fs::exists(b.dir / n, ec) && fs::copy_file(b.dir / n, tod_ini(), ec)) break;
+    if (ini.get("backup_on_play", "1") != "0") {   // as for the other games: never keeps the game from starting
+        const std::string r = backup_saves("play", nullptr);
+        if (!r.empty()) {
+            std::ofstream f(logs() / L"backup_failed.txt", std::ios::binary | std::ios::app);
+            if (f) f << stamp_now() << "  backup on Play failed: " << r << "\r\n";
+        }
+    }
+    rotate_log();
+    fs::remove(b.dir / L"teleport_pid.txt", ec);   // a restart's note from an earlier session (app.cpp tod_successor)
+    launched_dir = b.dir;
+
+    std::map<std::wstring, std::wstring> set;
+    set[L"PS3_VFS_ROOT"] = g.root.wstring();
+    // Relative to data\ (the folder it runs in): its cellGame keeps host paths in 128-byte buffers
+    // (CELL_GAME_PATH_MAX), which a deep launcher folder would overflow (Into the Nexus had that).
+    set[L"PS3_HDD0_ROOT"] = L"dev_hdd0";                                  // = hdd()
+    set[L"PS3_SAVEDATA_ROOT"] = L"dev_hdd0/home/00000001/savedata";       // = saves()
+    set[L"TOD_INI"] = tod_ini().wstring();
+    set[L"TOD_MODS_DIR"] = tod_mods().wstring();
+    set[L"TOD_LEVEL_STREAMS_DIR"] = L"cache/level_streams";
+    set[L"RSX_PSO_CACHE_DIR"] = L"cache";
+    set[L"TOD_UPDATE_CHECK"] = L"0";   // its upstream releases are for the European disc; the launcher updates it
+    set[L"RACACIT_LAUNCHER"] = L"1";
+    // The launcher's mods give their "settings" as for the other games (DualSense Plus: RACACIT_DUALSENSE_PLUS=1, also
+    // from settings.txt); nothing else of settings.txt: the game's settings are tod.ini's, and the environment wins over it.
+    set[L"RACACIT_DUALSENSE_PLUS"] = settings.get("RACACIT_DUALSENSE_PLUS") == "1" ? L"1" : L"0";
+    {
+        const auto all = mods(); const auto en = enabled_mods();
+        for (auto id = en.rbegin(); id != en.rend(); ++id)
+            for (auto& m : all)
+                if (m.id == *id && m.problem.empty() && m.code.empty() && !m.has_files)
+                    for (auto& kv : m.settings) {
+                        for (auto it = set.begin(); it != set.end(); )
+                            it = _wcsicmp(it->first.c_str(), widen(kv.first).c_str()) == 0 ? set.erase(it) : std::next(it);
+                        set[widen(kv.first)] = widen(kv.second);
+                    }
+    }
+    std::wstring env;
+    if (wchar_t* cur = GetEnvironmentStringsW()) {
+        for (wchar_t* e = cur; *e; e += wcslen(e) + 1) {
+            const wchar_t* eq = wcschr(e + 1, L'=');
+            const std::wstring k = eq ? std::wstring(e, (size_t)(eq - e)) : std::wstring(e);
+            bool ours = false;
+            for (auto& kv : set) if (_wcsicmp(kv.first.c_str(), k.c_str()) == 0) ours = true;
+            if (!ours) { env += e; env += L'\0'; }
+        }
+        FreeEnvironmentStringsW(cur);
+    }
+    for (auto& kv : set) { env += kv.first + L"=" + kv.second; env += L'\0'; }
+    env += L'\0';
+
+    const fs::path eboot = g.root / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
+    std::wstring cl = L"\"" + exe.wstring() + L"\" \"" + eboot.wstring() + L"\"";
+    // stdout + stderr into data\log.txt: that one handle, and nothing else of the launcher's, is inherited.
+    SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof sa; sa.bInheritHandle = TRUE;
+    HANDLE lh = CreateFileW(log().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOEXW si{}; si.StartupInfo.cb = sizeof si;
+    std::vector<unsigned char> attr;
+    BOOL inherit = FALSE;
+    if (lh != INVALID_HANDLE_VALUE) {
+        SIZE_T need = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &need);
+        attr.resize(need);
+        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attr.data();
+        if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &need) &&
+            UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &lh, sizeof lh, nullptr, nullptr)) {
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = nullptr; si.StartupInfo.hStdOutput = lh; si.StartupInfo.hStdError = lh;
+            inherit = TRUE;
+        } else si.lpAttributeList = nullptr;
+    }
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | (si.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    const BOOL ok = CreateProcessW(exe.c_str(), cl.data(), nullptr, nullptr, inherit, flags, env.data(), data().c_str(),
+                                   (STARTUPINFOW*)&si, &pi);
+    const DWORD err = ok ? 0 : GetLastError();
+    if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+    if (!ok) return "Could not start " + u8(exe) + " (error " + std::to_string(err) + ").";
+    // 2026-12-11: the launcher minimizes itself right after this, before the game has a window, so the game was not the
+    // foreground process when its window came up and DXGI refused exclusive full screen (0x887A0022, owner's ToD run:
+    // borderless at 165 Hz, 55 fps). The game may now bring its window to the front itself.
+    AllowSetForegroundWindow(pi.dwProcessId);
     CloseHandle(pi.hThread);
     *process = pi.hProcess;
     return {};

@@ -2,7 +2,13 @@
  * its normal frame update, outside Scaleform's ActionScript callbacks.
  * Only while a prepared menu archive is in use (game/menu_archive.cpp): the
  * original movies have no ActionScript that reads these fields.
- * The keyboard/controller decision is cellPad.c's racit_keyboard_prompts_active.
+ * The keyboard/controller decision is the font glyphs' (button_prompts.cpp racit_prompts_keyboard:
+ * cellPad.c's racit_keyboard_prompts_active, or a test's RACACIT_PROMPT_INPUT_FILE).
+ * An Xbox-style, Switch or remapped PlayStation pad (cellPad.c g_racacit_pad_family 1-3)
+ * gets mode "pad": the keycaps name its buttons ("<colour>|<name>" labels from
+ * button_prompts.cpp racit_menu_pad_label), as the fonts and HUD pictures show its own
+ * pictures; a PlayStation pad keeps the game's (mode "controller"). Actions from before
+ * 2026-12-08 treat "pad" as "controller".
  */
 #ifndef RACIT_MENU_KEYCAPS_H
 #define RACIT_MENU_KEYCAPS_H
@@ -19,8 +25,10 @@
 #endif
 #include "ppu_stack_read.h"
 
-extern "C" int racit_keyboard_prompts_active(void);   /* cellPad.c */
+extern "C" int racit_prompts_keyboard(void);          /* game/button_prompts.cpp */
 extern "C" int racit_menu_archive_active(void);       /* game/menu_archive.cpp */
+extern "C" volatile int g_racacit_pad_family;         /* cellPad.c: 1 Xbox-style, 2 Switch, 3 PlayStation remapped */
+extern "C" int racit_menu_pad_label(const char* field, char* out, unsigned n);   /* game/button_prompts.cpp */
 extern "C" void ps3_indirect_call(ppu_context*);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 
@@ -123,7 +131,10 @@ static void racit_publish_menu_keyboard(ppu_context* ctx, uint32_t movie_offset 
         return;
     }
     const char* enabled = getenv("RACACIT_PROMPT_SWAP");
-    const bool keyboard = !(enabled && *enabled == '0') && racit_keyboard_prompts_active() != 0;
+    const bool swap_on = !(enabled && *enabled == '0');
+    const bool keyboard = swap_on && racit_prompts_keyboard() != 0;
+    const int family = keyboard || !swap_on ? 0 : g_racacit_pad_family;
+    const bool pad = family >= 1 && family <= 3;
     /* Fallbacks: cellPad.c's default bindings (k_kb), first key shown. */
     struct Binding { const char* field; const char* binding; const char* fallback; };
     static const Binding bindings[] = {
@@ -140,21 +151,22 @@ static void racit_publish_menu_keyboard(ppu_context* ctx, uint32_t movie_offset 
     for (const Binding& binding : bindings) {
         char name[48], label[16];
         snprintf(name, sizeof name, "_root.__rccit_%s", binding.field);
-        racit_menu_key_label(binding.binding, binding.fallback, label);
+        if (!pad || !racit_menu_pad_label(binding.field, label, sizeof label))
+            racit_menu_key_label(binding.binding, binding.fallback, label);
         const bool field_accepted = racit_menu_set_string(ctx, movie, procedure, toc, name, label);
         if (field_accepted) accepted_mask |= 1u << index;
         ++index;
         accepted = field_accepted && accepted;
     }
-    const bool mode_accepted = racit_menu_set_string(ctx, movie, procedure, toc, "_root.__rccit_mode",
-                                                    accepted && keyboard ? "keyboard" : "controller");
-    if (report) fprintf(stderr, "[menu-keycaps] frame movie=%08X table=%08X descriptor=%08X procedure=%08X toc=%08X keyboard=%d fields=%04X mode-accepted=%d\n", movie, table, descriptor, procedure, toc, keyboard, accepted_mask, mode_accepted);
+    const char* mode = accepted && keyboard ? "keyboard" : accepted && pad ? "pad" : "controller";
+    const bool mode_accepted = racit_menu_set_string(ctx, movie, procedure, toc, "_root.__rccit_mode", mode);
+    if (report) fprintf(stderr, "[menu-keycaps] frame movie=%08X table=%08X descriptor=%08X procedure=%08X toc=%08X keyboard=%d pad=%d fields=%04X mode-accepted=%d\n", movie, table, descriptor, procedure, toc, keyboard, family, accepted_mask, mode_accepted);
     /* RACACIT_PROMPT_CHECK=1 (tests): a line for each menu movie and each change of
      * mode, so a headless run can tell every menu it opened got the keys. */
     static int check = -1;
     if (check < 0) { const char* e = getenv("RACACIT_PROMPT_CHECK"); check = e && *e == '1'; }
     static std::atomic<uint64_t> seen[64];
-    const uint64_t now = (uint64_t)movie << 32 | (uint64_t)accepted_mask << 2 | (mode_accepted ? 2u : 0u) | (accepted && keyboard ? 1u : 0u);
+    const uint64_t now = (uint64_t)movie << 32 | (uint64_t)accepted_mask << 3 | (accepted && pad ? 4u : 0u) | (mode_accepted ? 2u : 0u) | (accepted && keyboard ? 1u : 0u);
     bool fresh = false;
     if (check) {
         std::atomic<uint64_t>* slot = nullptr;
@@ -166,6 +178,6 @@ static void racit_publish_menu_keyboard(ppu_context* ctx, uint32_t movie_offset 
     }
     if (fresh)
         fprintf(stderr, "[menu-check] movie=%08X mode=%s fields=%04X/%04X mode-accepted=%d\n", movie,
-                accepted && keyboard ? "keyboard" : "controller", accepted_mask, (1u << index) - 1u, mode_accepted);
+                mode, accepted_mask, (1u << index) - 1u, mode_accepted);
 }
 #endif

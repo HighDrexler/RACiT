@@ -41,7 +41,7 @@ static const char* const kPaceDefault = "0";
 #else
 static const char* const kPaceDefault = "1";
 #endif
-enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, WM_APP_PAD, TIMER_TICK = 1 };
+enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, WM_APP_PAD, WM_APP_GAME_NEXT, TIMER_TICK = 1 };
 
 // ---- screen model ------------------------------------------------------------------------
 enum Kind { K_BUTTON, K_OPTION, K_HEADER, K_FIELD };
@@ -77,7 +77,12 @@ static HWND g_hwnd;
 static Gfx g;
 static Store* S;                 // the game on screen
 static Store* R;                 // A Crack in Time's: the launcher's own (updates, launcher.ini)
-static Store* g_games[2];        // A Crack in Time, Into the Nexus
+static Store* g_games[3];        // A Crack in Time, Into the Nexus, Tools of Destruction
+static const int kGames = 3;
+// The game bar's order, top to bottom (Tab and L1 / R1 follow it): Tools of Destruction first, then A Crack in Time and
+// Into the Nexus (owner, 2026-12-11). g_games keeps its indices (code reads g_games[1] as Into the Nexus), and a first
+// start, with no last_game in launcher.ini, still opens A Crack in Time.
+static const int kBarOrder[kGames] = { 2, 0, 1 };
 static Screen scr;
 static int focus = 0;
 static float scroll = 0, scroll_to = 0;
@@ -406,6 +411,7 @@ static void home();
 static void play();
 static void benchmark();
 static void switch_game(int k);   // the game bar
+static int game_slot() { for (int s = 0; s < kGames; s++) if (g_games[kBarOrder[s]] == S) return s; return 0; }   // its place in the game bar
 
 static Item button(const std::string& label, const std::string& sub, std::function<void()> act, bool enabled = true)
 {
@@ -595,7 +601,8 @@ static Item ds_plus_item()
     for (auto& m : S->mods()) if (m.id == k_ds_plus_mod && m.problem.empty()) have = true;
     const bool on = ds_plus_on();
     Item it; it.kind = K_OPTION; it.label = "DualSense Plus";
-    it.sub = on ? "On (PS5 DualSense: speaker, haptics, adaptive triggers, light bar, motion, fire on R2)"
+    it.sub = on ? (S->prof == &kTodProfile ? "On (PS5 DualSense: haptics, adaptive triggers, light bar, motion, fire on R2)"
+                                           : "On (PS5 DualSense: speaker, haptics, adaptive triggers, light bar, motion, fire on R2)")
          : have ? "Off (every controller plays as a plain pad)" : "Not installed (mods\\dualsense_plus)";
     auto flip = [have, on](int) { if (have) { S->set_mod_enabled(k_ds_plus_mod, !on); refresh(); } };
     it.change = flip;
@@ -973,8 +980,210 @@ static void pad_bindings_screen()
     scr.items.push_back(button("Back", "", [] { set_screen(settings_screen); }));
 }
 
+// ---- Tools of Destruction: its own settings file, data\tod.ini ----------------------------------
+// The rows of its F1 page and of its own Options page (rac-tod src/ui/tod_overlay.cpp init_rows,
+// src/ui/tod_settings_menu.cpp kRowTab), the same values, read and written in tod.ini by the game's
+// own rules (tod_overlay.cpp write_ini, src/settings.cpp): the first "KEY = value" line that is not a
+// comment counts; a change goes on that line, or uncomments "# KEY = ...", or is appended; the
+// default ("" here) comments the line out. The game reads the file at start; F1 changes the same file.
+// ds: a DualSense Plus row (shown with the mod on, as for the other games).
+struct TodOpt { const char* section; const char* key; const char* label; int def; std::vector<std::pair<std::string, std::string>> ch; bool ds = false; };
+static const std::vector<TodOpt>& tod_opts()
+{
+    static const std::vector<TodOpt> o = {
+        { "Display", "RSX_DISPLAY", "Window mode", 0, { { "windowed", "Windowed" }, { "borderless", "Borderless" }, { "fullscreen", "Fullscreen" } } },
+        { "Display", "RSX_WINDOW", "Window size", 0, { { "", "1280 x 720" }, { "1600x900", "1600 x 900" }, { "1920x1080", "1920 x 1080" }, { "2560x1440", "2560 x 1440" } } },
+        { "Display", "RSX_VSYNC", "VSync", 0, { { "1", "On" }, { "0", "Off (more fps than the screen, tearing)" } } },
+        { "Display", "TOD_FPS", "Frame rate limit", 0, { { "", "Original (30)" }, { "30", "30 fps" }, { "60", "60 fps" }, { "120", "120 fps" }, { "1000", "Unlimited" } } },
+        { "Display", "TOD_ASPECT", "Aspect ratio (experimental)", 0, { { "", "16:9 (original)" }, { "21:9", "21:9" }, { "43:18", "3440 x 1440 (43:18)" }, { "32:9", "32:9" }, { "auto", "Auto (the window's)" } } },
+        { "Display", "RSX_CROP_BARS", "Crop black bars", 0, { { "", "Off" }, { "8", "On" } } },
+        { "Image", "RSX_SCALE", "Internal resolution", 0, { { "1", "720p (native)" }, { "1.5", "1080p" }, { "2", "1440p" }, { "3", "4K" } } },
+        { "Image", "RSX_AA", "Anti-aliasing", 0, { { "", "Off" }, { "fxaa", "FXAA" }, { "msaa2", "MSAA x2" }, { "msaa4", "MSAA x4" }, { "msaa8", "MSAA x8" } } },
+        { "Image", "RSX_ANISO", "Anisotropic filtering", 4, { { "1", "Trilinear (off)" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { "16", "16x" } } },
+        { "Image", "RSX_TEX_LOD_BIAS", "Texture sharpness", 0, { { "0", "Default" }, { "-0.5", "Sharper" }, { "-1", "Sharpest" } } },
+        { "Image", "RSX_SHADOW_SCALE", "Shadow resolution", 1, { { "1", "Standard" }, { "2", "High" }, { "4", "Very high" } } },
+        { "Image", "RSX_BLOOM_SCALE", "Bloom resolution", 1, { { "1", "Standard" }, { "2", "High" }, { "4", "Very high" } } },
+        { "Image", "RT_AO", "Ray-traced ambient occlusion (experimental)", 0, { { "", "Off" }, { "1", "On (DXR 1.1 GPU)" } } },
+        { "Image", "RT_AO_QUALITY", "Ray tracing quality", 1, { { "0", "Low" }, { "1", "Medium" }, { "2", "High" } } },
+        { "Image", "RSX_SSR", "Screen-space reflections (experimental)", 0, { { "", "Off" }, { "1", "On" } } },
+        { "Image", "TOD_FPS_COUNTER", "FPS counter", 0, { { "0", "Off" }, { "1", "FPS" }, { "2", "Detailed" } } },
+        { "Performance", "TOD_SHADER_PREWARM", "Build shaders before playing", 0, { { "", "On (no stutter later)" }, { "0", "Off (starts sooner)" } } },
+        { "Performance", "TOD_PCORES", "Intel P-cores only", 0, { { "", "On (hybrid Intel CPUs)" }, { "0", "Off" } } },
+        { "Performance", "TOD_DECRYPT_FPS", "Decrypter at 60 fps", 0, { { "1", "On (above 60 fps)" }, { "0", "Off" } } },
+        { "Controller", "TOD_DS_TRIGGERS", "Adaptive triggers", 0, { { "", "On" }, { "0", "Off" } }, true },
+        { "Controller", "TOD_DS_TRIGGER_STRENGTH", "Trigger strength", 0, { { "", "Full" }, { "75", "75%" }, { "50", "50%" }, { "25", "25%" } }, true },
+        { "Controller", "TOD_DS_FIRE_R2", "Fire button", 0, { { "", "R2 (R1 and R2 swapped, prompts too)" }, { "0", "R1 (PS3 layout)" } }, true },
+        { "Controller", "TOD_DS_HAPTICS", "Haptic feedback", 0, { { "", "On (USB)" }, { "0", "Off (rumble motors)" } }, true },
+        { "Controller", "TOD_DS_HAPTIC_STRENGTH", "Haptic strength", 0, { { "", "Full" }, { "75", "75%" }, { "50", "50%" }, { "25", "25%" } }, true },
+        { "Controller", "TOD_DS_LIGHT", "Light bar", 0, { { "", "On (Ratchet orange)" }, { "0", "Off" } }, true },
+        { "Controller", "TOD_DS_MOTION", "Motion sensors", 0, { { "", "On" }, { "0", "Off" } }, true },
+        { "Controller", "TOD_SIXAXIS", "SIXAXIS controls at start", 0, { { "", "Off" }, { "1", "On" } }, true },
+        { "Controller", "TOD_PAD_SWAP_R1R2", "Swap R1 / R2 (any controller)", 0, { { "", "Off" }, { "1", "On (fire with the trigger)" } } },
+        { "Controller", "TOD_PAD_SWAP_L1L2", "Swap L1 / L2 (any controller)", 0, { { "", "Off" }, { "1", "On" } } },
+        { "Controller", "TOD_XB_TRIGGERS", "Xbox impulse triggers", 0, { { "", "On" }, { "0", "Off" } } },
+        { "Controller", "TOD_PROMPTS", "Button prompts", 0, { { "", "Auto" }, { "ps3", "PlayStation 3" }, { "ps4", "PlayStation 4" }, { "ps5", "PlayStation 5" },
+                                                              { "xbox", "Xbox" }, { "switch", "Nintendo Switch" }, { "keyboard", "Keyboard" } } },
+        { "Keyboard and mouse", "TOD_MOUSE", "Mouse camera", 0, { { "0", "Off" }, { "1", "On" } } },
+        { "Keyboard and mouse", "TOD_MOUSE_SENS", "Mouse sensitivity", 2, { { "0.5", "0.5x (slow)" }, { "0.75", "0.75x" }, { "1", "1x" }, { "1.5", "1.5x" }, { "2", "2x" }, { "3", "3x (fast)" } } },
+        { "Keyboard and mouse", "TOD_MOUSE_INVERT_Y", "Invert mouse Y", 0, { { "0", "Off" }, { "1", "On" } } },
+        { "Game", "PS3_LANG", "Language", 0, { { "english", "English" }, { "english_gb", "English (UK)" }, { "italian", "Italiano" }, { "french", "Français" },
+                                               { "german", "Deutsch" }, { "spanish", "Español" }, { "dutch", "Nederlands" }, { "portuguese", "Português" },
+                                               { "finnish", "Suomi" }, { "swedish", "Svenska" }, { "danish", "Dansk" }, { "norwegian", "Norsk" },
+                                               { "korean", "Korean" }, { "chinese_t", "Chinese (Traditional)" }, { "japanese", "Japanese" } } },
+        { "Game", "TOD_DIFFICULTY", "Difficulty", 2, { { "story", "Story" }, { "easy", "Easy" }, { "", "Medium (the game's)" }, { "hard", "Hard" }, { "extreme", "Extreme" } } },
+        { "Game", "TOD_DIFF_LOCK", "Hold the difficulty", 0, { { "", "On" }, { "0", "Off (the game's dynamic difficulty)" } } },
+        { "Game", "PS3_NO_FMV", "Movies", 0, { { "", "Play" }, { "1", "Skip" } } },
+        { "Game", "TOD_ARMOR_LOOK", "Armor look", 0, { { "", "Shown" }, { "hidden", "Hidden (normal suit)" } } },
+        { "Game", "TOD_REMOVE_HELMET", "Remove helmet", 0, { { "", "Off" }, { "1", "On" } } },
+        { "Game", "TOD_BAREFOOT", "Barefoot", 0, { { "", "Off" }, { "1", "On" } } },
+        { "Game", "TOD_SHOP_ALL_WEAPONS", "All weapons in shops", 0, { { "", "Off" }, { "1", "On" }, { "2", "On, with the RYNO" } } },
+        { "Game", "TOD_COMBAT_LOG", "Combat log (beta)", 0, { { "", "Off" }, { "2", "On" } } },
+        { "Game", "TOD_SAVE_PICKER", "Save list", 0, { { "", "On" }, { "0", "Off (the game's own)" } } },
+        { "Game", "TOD_SAVE_PICKER_OLD", "Save list style", 0, { { "", "New (thumbnails)" }, { "1", "Old" } } },
+        { "Game", "TOD_GAME_FONT", "Game font in the port's menus", 0, { { "", "On" }, { "0", "Off" } } },
+        { "Game", "TOD_DISCORD", "Discord status", 0, { { "", "On" }, { "0", "Off" } } },
+        { "Game", "TOD_TELEPORT", "Teleport menu (F5, debug)", 0, { { "", "Off" }, { "1", "On" } } },
+        { "Sound", "PPU_AUDIO_BOOST", "Sound boost", 0, { { "", "On" }, { "0", "Off" } } },
+        { "Sound", "AUDIO_LATENCY_MS", "Audio delay", 0, { { "", "32 ms (default)" }, { "16", "16 ms" }, { "32", "32 ms" }, { "48", "48 ms" }, { "64", "64 ms" }, { "100", "100 ms" } } },
+        { "Sound", "AUDIO_LOWLAT", "Low-latency output", 0, { { "0", "Off (stable)" }, { "1", "On (experimental)" } } },
+        { "Sound", "AUDIO_FOLLOW_DEFAULT", "Follow the Windows output device", 0, { { "", "On" }, { "0", "Off (the device at start)" } } },
+    };
+    return o;
+}
+// tod.ini before the game ever ran: the newest build's template (as Store::launch_tod does).
+static void tod_ini_ensure()
+{
+    std::error_code ec;
+    if (fs::exists(S->tod_ini(), ec)) return;
+    const auto bs = S->builds();
+    if (bs.empty()) return;
+    fs::create_directories(S->data(), ec);
+    for (const wchar_t* n : { L"tod.default.ini", L"tod.ini" })
+        if (fs::exists(bs.front().dir / n, ec) && fs::copy_file(bs.front().dir / n, S->tod_ini(), ec)) break;
+}
+static std::vector<std::string> tod_ini_lines(bool* crlf)
+{
+    std::vector<std::string> v;
+    const std::string t = read_text(S->tod_ini());
+    *crlf = t.find("\r\n") != std::string::npos;
+    size_t p = 0;
+    while (p < t.size()) {
+        size_t e = t.find('\n', p); if (e == std::string::npos) e = t.size();
+        std::string l = t.substr(p, e - p);
+        while (!l.empty() && (l.back() == '\r' || l.back() == '\n')) l.pop_back();
+        v.push_back(l);
+        p = e + 1;
+    }
+    return v;
+}
+// "KEY = value" on line l: key and value as the game reads them; c = the line is a comment.
+static bool tod_ini_line(const std::string& l, const std::string& key, bool* c, std::string* value)
+{
+    size_t i = 0;
+    while (i < l.size() && (l[i] == ' ' || l[i] == '\t')) i++;
+    *c = i < l.size() && (l[i] == '#' || l[i] == ';');
+    if (*c) { i++; while (i < l.size() && (l[i] == ' ' || l[i] == '\t')) i++; }
+    if (l.compare(i, key.size(), key) != 0) return false;
+    size_t j = i + key.size();
+    while (j < l.size() && (l[j] == ' ' || l[j] == '\t')) j++;
+    if (j >= l.size() || l[j] != '=') return false;
+    std::string v = l.substr(j + 1);
+    const size_t cm = v.find_first_of("#;");
+    if (cm != std::string::npos) v.resize(cm);
+    *value = trim(v);
+    return true;
+}
+static std::string tod_ini_get(const std::string& key)
+{
+    bool crlf; std::string v; bool c;
+    for (const auto& l : tod_ini_lines(&crlf))
+        if (tod_ini_line(l, key, &c, &v) && !c && !v.empty()) return v;
+    return {};
+}
+static bool tod_ini_put(const std::string& key, const std::string& value)
+{
+    tod_ini_ensure();
+    bool crlf; auto lines = tod_ini_lines(&crlf);
+    int hit = -1, commented = -1;
+    for (size_t i = 0; i < lines.size(); i++) {
+        bool c; std::string v;
+        if (!tod_ini_line(lines[i], key, &c, &v)) continue;
+        if (!c) { hit = (int)i; break; }
+        if (commented < 0) commented = (int)i;
+    }
+    const std::string line = key + " = " + value;
+    if (hit >= 0) lines[hit] = value.empty() ? "# " + lines[hit] : line;
+    else if (!value.empty()) { if (commented >= 0) lines[commented] = line; else lines.push_back(line); }
+    std::string out;
+    for (auto& l : lines) out += l + (crlf ? "\r\n" : "\n");
+    return write_text_atomic(S->tod_ini(), out);
+}
+static bool tod_number(const std::string& s)
+{
+    if (s.empty()) return false;
+    char* end = nullptr;
+    strtod(s.c_str(), &end);
+    return end && !*end;
+}
+static int tod_choice(const TodOpt& o, const std::string& v)
+{
+    for (size_t i = 0; i < o.ch.size(); i++) {
+        const std::string& c = o.ch[i].first;
+        if (lower(c) == lower(v) || (tod_number(c) && tod_number(v) && atof(c.c_str()) == atof(v.c_str()))) return (int)i;
+    }
+    if (v.empty()) return o.def;
+    return -1;
+}
+
+static void tod_settings_screen()
+{
+    scr = Screen(); scr.title = "Settings"; scr.subtitle = "Tools of Destruction"; scr.back = [] { set_screen(home); };
+    std::error_code ec;
+    tod_ini_ensure();
+    const bool have = fs::exists(S->tod_ini(), ec);
+    scr.info.push_back({ "Changing a setting", "Left / Right. It applies the next time the game starts; in the game, F1 (or SELECT "
+                                               "held for two seconds) opens the same settings, and its Options page has most of them too. "
+                                               "They are kept in its own file, tod.ini." });
+    if (!have) scr.info.push_back({ "tod.ini", "Install a Tools of Destruction build first (Updates): the file comes with it.", col::TEXT_BAD });
+    const bool plus = ds_plus_on();
+    std::string section;
+    for (const TodOpt& o : tod_opts()) {
+        if (o.ds && !plus) continue;
+        if (section != o.section) {
+            section = o.section; scr.items.push_back(header(section));
+            if (section == "Controller") scr.items.push_back(ds_plus_item());
+        }
+        const std::string v = tod_ini_get(o.key);
+        const int idx = tod_choice(o, v);
+        Item it; it.kind = K_OPTION; it.label = o.label;
+        it.sub = idx >= 0 ? o.ch[idx].second : v + " (custom)";
+        it.enabled = have;
+        const TodOpt* op = &o;
+        auto step = [op](int d) {
+            const std::string cur = tod_ini_get(op->key);
+            const int n = (int)op->ch.size();
+            int i = tod_choice(*op, cur);
+            i = i < 0 ? 0 : ((i + d) % n + n) % n;
+            if (!tod_ini_put(op->key, op->ch[i].first)) message("Settings", "Could not write " + u8(S->tod_ini()) + ".");
+            refresh();
+        };
+        it.change = step;
+        it.act = [step] { step(+1); };
+        scr.items.push_back(it);
+        if (!strcmp(o.key, "TOD_MOUSE_INVERT_Y"))
+            scr.items.push_back(button("Key bindings", "In the game: F1 > Controls (KEY_* lines in tod.ini)", [] {
+                message("Key bindings", "Tools of Destruction keeps its keyboard and mouse bindings in tod.ini (the KEY_* lines). "
+                                        "Change them in the game: F1 > Controls, then pick a row and press the new key.");
+            }));
+    }
+    scr.items.push_back(header("tod.ini"));
+    scr.items.push_back(button("Open tod.ini", "Every setting, each line explained", [] { shell_open(S->tod_ini()); }, have));
+    scr.items.push_back(button("Open its folder", "", [] { shell_open(S->data()); }));
+    scr.items.push_back(button("Back", "", [] { set_screen(home); }));
+}
 static void settings_screen()
 {
+    if (S->prof == &kTodProfile) { tod_settings_screen(); return; }
     scr = Screen(); scr.title = "Settings"; scr.subtitle = ""; scr.back = [] { set_screen(home); };
     scr.info.push_back({ "Changing a setting", "Left / Right. It applies the next time the game starts; "
                                                "in the game, F1 (or the DualSense touchpad, or Select held on other controllers) opens the same settings." });
@@ -1027,6 +1236,35 @@ static void mod_detail(const std::string& id)
 
 static void mods_screen()
 {
+    if (S->prof == &kTodProfile) {
+        // Tools of Destruction: the launcher's mods give it their "settings" (DualSense Plus); the game itself reads
+        // replaced files from one folder of its own (data\\mods, TOD_MODS_DIR) and runs no code mods.
+        const auto all = S->mods();
+        const auto en = S->enabled_mods();
+        scr = Screen(); scr.title = "Mods"; scr.subtitle = "Tools of Destruction"; scr.back = [] { set_screen(home); };
+        scr.info.push_back({ "Mods", "Mods that change settings, like DualSense Plus. Left / Right turns one on or off." });
+        scr.info.push_back({ "Game files", "The game reads replaced files from its own folder, laid out like the game folder: "
+                                           "a file at PS3_GAME\\USRDIR\\... there replaces the game's file of that name. The game also "
+                                           "keeps its patched Options menu there. tod.ini TOD_MODS=0 turns them off." });
+        scr.items.push_back(header(all.empty() ? "No mods" : "Installed"));
+        for (auto& m : all) {
+            const bool on = std::find(en.begin(), en.end(), m.id) != en.end();
+            const bool fits = m.code.empty() && !m.has_files;
+            Item it; it.kind = K_OPTION;
+            it.label = m.name + (m.version.empty() ? "" : "  v" + m.version);
+            it.sub = !fits ? "Not for this game (files or code: use the folder below)" : !m.problem.empty() && !on ? "Problem" : on ? "On" : "Off";
+            const std::string id = m.id;
+            const bool ok = m.problem.empty() && fits;
+            it.change = [id, on, ok](int) { if (ok || on) { S->set_mod_enabled(id, !on); refresh(); } };
+            it.act = [id] { set_screen([id] { mod_detail(id); }); };
+            scr.items.push_back(it);
+        }
+        scr.items.push_back(button("Open the mods folder", "", [] { shell_open(S->mods_dir()); }));
+        scr.items.push_back(header("Game files"));
+        scr.items.push_back(button("Open the game-files folder", u8(S->tod_mods()), [] { std::error_code ec; fs::create_directories(S->tod_mods(), ec); shell_open(S->tod_mods()); }));
+        scr.items.push_back(button("Back", "", [] { set_screen(home); }));
+        return;
+    }
     const auto all = S->mods();
     const auto en = S->enabled_mods();
     scr = Screen(); scr.title = "Mods"; scr.subtitle = "Replace game files"; scr.back = [] { set_screen(home); };
@@ -1164,20 +1402,42 @@ static void updates_screen();
 
 /* The Into the Nexus build that ships with this launcher version. A 1.0.0 launcher updating to
  * 1.0.1 installs the launcher and A Crack in Time but not nexus\builds (its installer did not
- * know that part), so the same release is offered once more, and this launcher installs it. */
-static const int kNexusBuild = 109;
-static bool nexus_behind()
+ * know that part), so the same release is offered once more, and this launcher installs it.
+ * The 0.9 launchers' installer did not know Into the Nexus at all: a 0.9 install updated to 1.x
+ * has no Into the Nexus build, and until 1.3.1 nothing offered one (players: "the updater only
+ * works for A Crack in Time"). nexus_missing() offers the release again for that too. */
+static const int kNexusBuild = 110;
+#ifdef __APPLE__
+static const bool kReleaseHasNexus = false;   // macOS releases have no Into the Nexus build yet
+#else
+static const bool kReleaseHasNexus = true;
+#endif
+/* The newest build folder in dir with one of the game's programs (0 = none). Read from the folder,
+ * not through a Store, so it is right whichever game is on screen (Store helpers check g_prof). */
+static int newest_build_in(const fs::path& dir, const GameProfile& game)
 {
     std::error_code ec;
     int top = 0;
-    for (auto& d : fs::directory_iterator(g_games[1]->builds_dir(), ec)) {
+    for (auto& d : fs::directory_iterator(dir, ec)) {
         const std::string n = u8(d.path().filename());
         if (!d.is_directory(ec) || n.size() < 2 || n[0] != 'v') continue;
-        for (const auto& disc : kNexusProfile.discs)
+        for (const auto& disc : game.discs)
             if (fs::exists(d.path() / disc.exe, ec)) { top = std::max(top, atoi(n.c_str() + 1)); break; }
     }
+    return top;
+}
+static bool nexus_behind()
+{
+    const int top = newest_build_in(g_games[1]->builds_dir(), kNexusProfile);
     return top > 0 && top < kNexusBuild;
 }
+static bool nexus_missing()
+{
+    return kReleaseHasNexus && newest_build_in(g_games[1]->builds_dir(), kNexusProfile) == 0;
+}
+/* Tools of Destruction (tod\builds\vN, tod.exe): the build that ships with this launcher. Test
+ * packages only so far: no release carries it and Store::install_release does not install it. */
+static const int kTodBuild = 5;
 /* macOS releases ship A Crack in Time's update 1.20 build too (builds/vNN-u120, mac/package_macos.sh
  * --game120). A 1.0.1 launcher's installer drops that folder, so the same release is offered once more
  * when there is a disc build but no 1.20 build (looked up in A Crack in Time's folder whichever game
@@ -1210,7 +1470,7 @@ static bool u120_behind()
 static bool release_newer(const std::string& tag)
 {
     const int c = Store::compare_versions(tag, R->installed_release(kLauncherVersion));
-    return c > 0 || (c == 0 && (nexus_behind() || u120_behind()));
+    return c > 0 || (c == 0 && (nexus_behind() || nexus_missing() || u120_behind()));
 }
 
 static void remember_release(const ReleaseInfo& rel)
@@ -1268,11 +1528,12 @@ static void download_update(const ReleaseInfo rel)
 
 static void updates_screen()
 {
-    const BuildInfo b = R->current_build();
+    const int b = newest_build_in(R->builds_dir(), kRacitProfile), nb = newest_build_in(g_games[1]->builds_dir(), kNexusProfile);
     scr = Screen(); scr.title = "Updates"; scr.subtitle = "New releases on GitHub"; scr.back = [] { set_screen(home); };
     std::string inst = R->installed_release(kLauncherVersion);
     if (!inst.empty() && (inst[0] == 'v' || inst[0] == 'V')) inst.erase(0, 1);
-    scr.info.push_back({ "Installed", "RACiT " + inst + (b.version ? ", game build v" + std::to_string(b.version) : std::string()) });
+    scr.info.push_back({ "Installed", "RACiT " + inst + (b ? ", game build v" + std::to_string(b) : std::string()) +
+                         (nb ? ", Into the Nexus build v" + std::to_string(nb) : kReleaseHasNexus ? ", no Into the Nexus build" : "") });
     if (!g_update_status.empty()) scr.info.push_back({ "Last check", g_update_status, g_update_bad ? col::TEXT_BAD : col::TEXT });
     const bool can = g_rel_known && g_update_ready;
     if (can) {
@@ -1354,7 +1615,8 @@ static void help_screen()
 {
     scr = Screen(); scr.title = "Help"; scr.subtitle = "Folders and controls"; scr.back = [] { set_screen(home); };
     scr.info.push_back({ "Launcher folder", u8(S->root) });
-    scr.info.push_back({ "builds\\", "Installed builds (RaCACiT.exe per version, RaCACiT_compat.exe beside it for older processors); Play starts the newest." });
+    scr.info.push_back({ "builds\\", S->prof == &kTodProfile ? "Installed builds (tod.exe per version, build " + std::to_string(kTodBuild) + " with this launcher); Play starts the newest."
+                                                             : "Installed builds (RaCACiT.exe per version, RaCACiT_compat.exe beside it for older processors); Play starts the newest." });
     scr.info.push_back({ "data\\", "settings.txt, dev_hdd0 (the PS3 hard drive with your saves), cache (shaders), log.txt and logs." });
     scr.info.push_back({ "game\\  mods\\  backups\\", "Your game (imported from the .iso); mods; save backups (one per Play, the newest kept)." });
     scr.info.push_back({ "launcher.ini", "The launcher's options: looking for updates, what the window does while you play, backups and logs kept." });
@@ -1492,6 +1754,35 @@ static void maybe_offer_prepare()
 }
 
 static void more_screen();
+// About / Credits: who made each game's port. Tools of Destruction is TeRo17's Tools of Destruction
+// Recompiled (MIT), through HighDrexler's fork; its LICENSE.txt and THIRD_PARTY_NOTICES.md ship in
+// its build folder (tod\builds\vN).
+static const char* const kTodUpstream = "https://github.com/Re-TeRo17/ratchet-tod-recomp";
+static const char* const kTodFork = "https://github.com/HighDrexler/ratchet-tod-recomp";
+static fs::path tod_build_file(const wchar_t* name)
+{
+    const BuildInfo b = g_games[2]->builds().empty() ? BuildInfo() : g_games[2]->builds().front();
+    std::error_code ec;
+    return !b.dir.empty() && fs::exists(b.dir / name, ec) ? b.dir / name : fs::path();
+}
+static void credits_screen()
+{
+    scr = Screen(); scr.title = "Credits"; scr.subtitle = "RACiT Launcher " + std::string(kLauncherVersion); scr.back = [] { set_screen(home); };
+    scr.info.push_back({ "Tools of Destruction", std::string("Tools of Destruction Recompiled by TeRo17: ") + kTodUpstream + "\n"
+                         "From HighDrexler's fork of it: " + kTodFork + "\n"
+                         "Made for the USA disc (BCUS98127) for this launcher. MIT License, Copyright (c) 2026 the Tools of "
+                         "Destruction Recompiled contributors. It builds on ps3recomp (sp00nznet; soyjxck's fork) and "
+                         "includes Dear ImGui and an LGPL-2.1+ ATRAC3 decoder: see its THIRD_PARTY_NOTICES.md." });
+    scr.info.push_back({ "A Crack in Time and Into the Nexus", "RACiT: github.com/HighDrexler/RACiT (MIT)." });
+    scr.info.push_back({ "The games", "Ratchet & Clank and all of the games' assets belong to Sony Interactive Entertainment and "
+                         "Insomniac Games. None are included; the ports play only from a copy of the game you own." });
+    scr.items.push_back(button("TeRo17's Tools of Destruction Recompiled", "Its page on GitHub", [] { shell_open(upath(kTodUpstream)); }));
+    scr.items.push_back(button("HighDrexler's fork", "Its page on GitHub", [] { shell_open(upath(kTodFork)); }));
+    const fs::path lic = tod_build_file(L"LICENSE.txt"), tpn = tod_build_file(L"THIRD_PARTY_NOTICES.md");
+    scr.items.push_back(button("Tools of Destruction's license", lic.empty() ? "Comes with its build" : u8(lic), [lic] { shell_open(lic); }, !lic.empty()));
+    scr.items.push_back(button("Its third-party notices", tpn.empty() ? "Come with its build" : u8(tpn), [tpn] { shell_open(tpn); }, !tpn.empty()));
+    scr.items.push_back(button("Back", "", [] { set_screen(home); }));
+}
 static void home()
 {
     const GameInfo gi = S->game();
@@ -1499,18 +1790,27 @@ static void home()
     const auto slots = S->save_slots();
     const auto en = S->enabled_mods();
     scr = Screen(); scr.title = S->prof->name; scr.subtitle = "";
+    const bool no_nexus_build = S == g_games[1] && nexus_missing();
     if (!gi.ok) scr.info.push_back({ "Status", "Set up the game to play", col::TEXT_BAD });
-    else if (!b.version) scr.info.push_back({ "Status", "Game files missing: reinstall the launcher", col::TEXT_BAD });
+    else if (!b.version) scr.info.push_back({ "Status", no_nexus_build ? "Into the Nexus is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
+    if (no_nexus_build)
+        scr.info.push_back({ "Into the Nexus", "The launcher you updated from did not install it. " +
+                             std::string(g_update_ready ? "Update available downloads this release again and puts it in."
+                                                        : "Check for updates (under More) downloads the release again and puts it in."), col::TEXT_BAD });
     else scr.info.push_back({ "Status", S->plays_update() ? "Ready to play (version 1.20)" : "Ready to play", col::TEXT_GOOD });
     if (!slots.empty()) {
         fs::path newest; for (auto& sl : slots) { std::error_code ec; if (newest.empty() || fs::last_write_time(sl / L"GAME.SAV", ec) > fs::last_write_time(newest / L"GAME.SAV", ec)) newest = sl; }
-        scr.info.push_back({ "Last saved", file_date(newest / L"GAME.SAV") });
+        std::error_code ec;
+        scr.info.push_back({ "Last saved", file_date(fs::exists(newest / L"GAME.SAV", ec) ? newest / L"GAME.SAV" : newest) });
     }
     if (!en.empty()) scr.info.push_back({ "Mods", std::to_string(en.size()) + " on" });
     if (gi.ok && compat_on_avx2())
         scr.info.push_back({ "Game build", "Older processors, set in Settings > Performance. This PC has AVX2, so the "
                              "standard build is faster here: set Game build to Automatic.", col::TEXT_BAD });
     if (!last_session.empty()) scr.info.push_back({ "Last session", last_session, col::TEXT_DIM });
+    if (S->prof == &kTodProfile)
+        scr.info.push_back({ "Credits", "Tools of Destruction Recompiled by TeRo17 (github.com/Re-TeRo17/ratchet-tod-recomp), "
+                                        "from HighDrexler's fork, made for the USA disc here. MIT License.", col::TEXT_DIM });
     const bool show_update = g_update_ready && !game_proc;
     if (game_proc) {
         scr.items.push_back(button("Playing", "Started " + format_duration((GetTickCount64() - game_start) / 1000) + " ago", [] {}, false));
@@ -1527,6 +1827,7 @@ static void home()
     if (shaders_here() && gi.ok) scr.items.push_back(button("Shaders", k_sh_short[S->shader_status()], [] { set_screen(shaders_screen); }));
     scr.items.push_back(button("Saves", "Back up, export, restore", [] { set_screen(saves_screen); }));
     scr.items.push_back(button("More", "Your game, mods, logs", [] { set_screen(more_screen); }));
+    if (S->prof == &kTodProfile) scr.items.push_back(button("Credits", "TeRo17's Tools of Destruction Recompiled, its license", [] { set_screen(credits_screen); }));
     scr.items.push_back(button("Quit", "", [] { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }));
 }
 
@@ -1537,9 +1838,11 @@ static void more_screen()
     scr.items.push_back(button("Your game", "Import it again, or use another copy", [] { set_screen(import_screen); }));
     scr.items.push_back(button("Mods", "", [] { set_screen(mods_screen); }));
     scr.items.push_back(button("Logs", "For bug reports", [] { set_screen(logs_screen); }));
+    if (S->prof != &kTodProfile)
     scr.items.push_back(button("Benchmark", game_proc ? "Not while the game is running" : "Two minutes from your latest save, then the frame rate. Your saves don't change",
                                [] { set_screen(home); benchmark(); }, b.version != 0 && S->game().ok && !game_proc));
     scr.items.push_back(button("Check for updates", g_update_ready ? "An update is available" : "", open_updates));
+    scr.items.push_back(button("Credits", "Who made the games' ports, and their licenses", [] { set_screen(credits_screen); }));
     scr.items.push_back(button("Help", "", [] { set_screen(help_screen); }));
     scr.items.push_back(button("Back", "", [] { set_screen(home); }));
 }
@@ -1549,6 +1852,24 @@ static void pad_close();
 static void pad_open();
 
 static bool g_benchmark_run;   // the running game is a benchmark: show its result when it ends
+
+/* Tools of Destruction starts itself again for "quit to title" and its teleport menu: the new process's id goes
+ * in teleport_pid.txt beside tod.exe just before the old one ends (src/ui/tod_overlay.cpp). The game goes on in
+ * that one, so the launcher follows it instead of taking the old one's end for the game's. */
+static HANDLE tod_successor(const fs::path& pidfile, HANDLE old)
+{
+    std::error_code ec;
+    const auto when = fs::last_write_time(pidfile, ec);
+    if (ec || fs::file_time_type::clock::now() - when > std::chrono::seconds(30)) return nullptr;
+    const DWORD pid = (DWORD)strtoul(read_text(pidfile, 32).c_str(), nullptr, 10);
+    fs::remove(pidfile, ec);
+    if (!pid || pid == GetProcessId(old)) return nullptr;
+    HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+    if (!p) return nullptr;
+    wchar_t img[MAX_PATH]; DWORD n = MAX_PATH;
+    if (!QueryFullProcessImageNameW(p, 0, img, &n) || _wcsicmp(fs::path(img).filename().c_str(), L"tod.exe") != 0) { CloseHandle(p); return nullptr; }
+    return p;
+}
 
 static void start_game(bool benchmark)
 {
@@ -1561,9 +1882,17 @@ static void start_game(bool benchmark)
     if (!r.empty()) { pad_open(); message("Cannot start", r); return; }
     game_proc = (HANDLE)h;
     game_start = GetTickCount64();
-    std::thread([h] {
-        WaitForSingleObject((HANDLE)h, INFINITE);
-        DWORD code = 0; GetExitCodeProcess((HANDLE)h, &code);
+    const fs::path relaunch = S->prof == &kTodProfile && !S->launched_dir.empty() ? S->launched_dir / L"teleport_pid.txt" : fs::path();
+    std::thread([h, relaunch] {
+        HANDLE cur = (HANDLE)h;
+        for (;;) {
+            WaitForSingleObject(cur, INFINITE);
+            HANDLE next = relaunch.empty() ? nullptr : tod_successor(relaunch, cur);
+            if (!next) break;
+            PostMessageW(g_hwnd, WM_APP_GAME_NEXT, 0, (LPARAM)next);   // game_proc becomes it (the old handle is closed there)
+            cur = next;
+        }
+        DWORD code = 0; GetExitCodeProcess(cur, &code);
         PostMessageW(g_hwnd, WM_APP_GAME_EXIT, code, 0);
     }).detach();
     const std::string w = S->ini.get("while_playing", "minimize");
@@ -1819,7 +2148,7 @@ static void key(int vk)
     case VK_NEXT: for (int i = 0; i < 6; i++) move_focus(+1); break;
     case VK_HOME: focus = 0; move_focus(+1); move_focus(-1); break;
     case VK_END: focus = (int)scr.items.size() - 1; move_focus(-1); move_focus(+1); break;
-    case VK_TAB: switch_game(S == g_games[0] ? 1 : 0); break;   // the game bar
+    case VK_TAB: switch_game(kBarOrder[(game_slot() + 1) % kGames]); break;   // the game bar: the next game
     }
 }
 
@@ -1839,8 +2168,8 @@ static void pad_input(int button, int trigger)
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: key(VK_RIGHT); break;
     case SDL_CONTROLLER_BUTTON_A: key(VK_RETURN); break;
     case SDL_CONTROLLER_BUTTON_B: key(VK_ESCAPE); break;
-    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (ov.type == Overlay::NONE) switch_game(0); break;
-    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (ov.type == Overlay::NONE) switch_game(1); break;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (ov.type == Overlay::NONE) switch_game(kBarOrder[(game_slot() + kGames - 1) % kGames]); break;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (ov.type == Overlay::NONE) switch_game(kBarOrder[(game_slot() + 1) % kGames]); break;
     case SDL_CONTROLLER_BUTTON_START:
         if (ov.type == Overlay::NONE && scr.build && !game_proc && S->game().ok && S->current_build().version) play();
         break;
@@ -1987,7 +2316,7 @@ static void draw_header()
      * The disc's PIC0.PNG is blank, so not that one. */
     if (scr.title == S->prof->name) {
         float iw = 0, ih = 0;
-        if (g.image_size(S->icon(), &iw, &ih) && ih > 0) {
+        if (S->icon_is_logo() && g.image_size(S->icon(), &iw, &ih) && ih > 0) {   // a picture, not a logo: the title text below
             const float h = 112, w = h * iw / ih;
             if (g.image(S->icon(), { M - 8, 12, M - 8 + w, 12 + h }, 1.0f, false)) { draw_clock(g.width() - 92, 70, 46); return; }
         }
@@ -2141,16 +2470,17 @@ static void draw_overlay()
 // ---- the game bar --------------------------------------------------------------------------------
 // Down the left edge: one tile per game, the one on screen lit. Click a tile, or Tab /
 // L1 R1 (LB RB), to switch. Each game keeps its own folder, set up, saves and settings.
-static Rect side_tile(int k) { const float t = HEADER_H - 20 + k * 112.0f; return { 12, t, SIDE_W - 12, t + 100 }; }
+static Rect side_tile(int slot) { const float t = HEADER_H - 20 + slot * 112.0f; return { 12, t, SIDE_W - 12, t + 100 }; }
 static void draw_sidebar()
 {
     const float H = g.height();
     g.fill({ 0, 0, SIDE_W, H }, 0xD0050C12);
     g.line(SIDE_W, 0, SIDE_W, H, 0x606FE6F0, 1.2f);
     g.text("GAMES", { 0, HEADER_H - 52, SIDE_W, HEADER_H - 30 }, F_LABEL, col::EDGE, A_CENTER);
-    for (int k = 0; k < 2; k++) {
+    for (int s = 0; s < kGames; s++) {
+        const int k = kBarOrder[s];
         Store* st = g_games[k];
-        const Rect r = side_tile(k);
+        const Rect r = side_tile(s);
         const bool on = st == S;
         if (on) g.chamfer_glow(r, 12, col::ORANGE_GLOW & 0x80FFFFFF, 2);
         g.chamfer_fill(r, 12, on ? col::PANEL_HOT : col::PANEL);
@@ -2159,19 +2489,19 @@ static void draw_sidebar()
         float iw = 0, ih = 0;
         const Rect ir = { r.l + 8, r.t + 8, r.r - 8, r.t + 56 };
         bool drew = false;
-        if (g.image_size(st->icon(), &iw, &ih) && ih > 0) {
+        if (st->icon_is_logo() && g.image_size(st->icon(), &iw, &ih) && ih > 0) {
             const float h = ir.h(), w = std::min(ir.w(), h * iw / ih), cx = (ir.l + ir.r) / 2;
             drew = g.image(st->icon(), { cx - w / 2, ir.t, cx + w / 2, ir.t + w * ih / iw }, on ? 1.0f : 0.55f, false);
         }
-        if (!drew) g.text(k == 0 ? "ACiT" : "ItN", ir, F_BIG, on ? col::TEXT : col::TEXT_DIM, A_CENTER);
-        g.text(k == 0 ? "Crack in Time" : "Into the Nexus", { r.l + 2, r.t + 60, r.r - 2, r.b - 4 }, F_HINT,
+        if (!drew) g.text(k == 0 ? "ACiT" : k == 1 ? "ItN" : "ToD", ir, F_BIG, on ? col::TEXT : col::TEXT_DIM, A_CENTER);
+        g.text(k == 0 ? "Crack in Time" : k == 1 ? "Into the Nexus" : "Tools of Destruction", { r.l + 2, r.t + 60, r.r - 2, r.b - 4 }, F_HINT,
                on ? col::ORANGE : col::TEXT_DIM, A_CENTER, true, false);
     }
 }
 
 static void switch_game(int k)
 {
-    if (k < 0 || k > 1 || g_games[k] == S) return;
+    if (k < 0 || k >= kGames || g_games[k] == S) return;
     if (game_proc || prog) { message("One at a time", game_proc ? "Stop the game first, or wait for it to end." : "Wait for the job on screen to finish."); return; }
     S = g_games[k];
     g_prof = S->prof;
@@ -2192,7 +2522,7 @@ static void switch_game(int k)
 static int hit_side(float x, float y)
 {
     if (x >= SIDE_W) return -1;
-    for (int k = 0; k < 2; k++) if (side_tile(k).in(x, y)) return k;
+    for (int s = 0; s < kGames; s++) if (side_tile(s).in(x, y)) return kBarOrder[s];
     return -1;
 }
 
@@ -2409,6 +2739,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         redraw();
         return 0; }
     case WM_APP_GAME_EXIT: game_exited((DWORD)w); return 0;
+    case WM_APP_GAME_NEXT: if (game_proc) CloseHandle(game_proc); game_proc = (HANDLE)l; return 0;   // Tools of Destruction restarted itself
     case WM_APP_UPDATE: {
         ReleaseInfo* rel = (ReleaseInfo*)l;
         remember_release(*rel);
@@ -2418,17 +2749,23 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         /* The 1.20 repair asks by itself once a release (a release without a 1.20 build would ask every
          * start); Updates keeps offering it. */
         const bool finish_now = g_update_ready && Store::compare_versions(g_rel.tag, R->installed_release(kLauncherVersion)) == 0;
-        const bool u120_only = finish_now && !nexus_behind();
+        /* No Into the Nexus build at all (updated from a 0.9 launcher, or never had it): asked once a
+         * release, like the 1.20 repair, so a player without the game is not asked every start; the
+         * Into the Nexus screen and Updates keep offering it. */
+        const bool nexus_none = finish_now && !nexus_behind() && nexus_missing();
+        const bool u120_only = finish_now && !nexus_behind() && !nexus_missing();
         if (g_update_ready && !g_update_asked && !prog && !game_proc && !g_rel.url.empty() &&
-            !(u120_only && R->ini.get("u120_finish_offered", "") == g_rel.tag)) {
+            !(u120_only && R->ini.get("u120_finish_offered", "") == g_rel.tag) &&
+            !(nexus_none && R->ini.get("nexus_finish_offered", "") == g_rel.tag)) {
             g_update_asked = true;
             const ReleaseInfo r = g_rel;
             const bool finish = finish_now;
             const bool finish_u120 = u120_only;
             if (finish_u120) { R->ini.put("u120_finish_offered", r.tag); R->ini.save(); }
+            if (nexus_none) { R->ini.put("nexus_finish_offered", r.tag); R->ini.save(); }
             confirm(finish ? "Finish the update: " + r.name : "Update available: " + r.name,
-                    (finish ? std::string("The launcher you updated from could not install ") +
-                              (finish_u120 ? "the update 1.20 build" : "Into the Nexus's new build") + ". Download " + r.name +
+                    (finish ? std::string(nexus_none ? "The launcher you updated from did not install " : "The launcher you updated from could not install ") +
+                              (finish_u120 ? "the update 1.20 build" : nexus_none ? "Into the Nexus" : "Into the Nexus's new build") + ". Download " + r.name +
                               " once more to put it in.\n\n" : std::string()) +
                     (r.notes.empty() ? std::string() : r.notes + "\n\n") + "Download it now" + (r.size ? " (" + format_size(r.size) + ")" : std::string()) +
                     "? You confirm again before anything is installed; your saves are backed up first.",
@@ -2534,13 +2871,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 
     Store store(exe_dir());
     Store nexus(exe_dir() / kNexusProfile.folder, &kNexusProfile);
+    Store tod(exe_dir() / kTodProfile.folder, &kTodProfile);
     R = &store;
-    g_games[0] = &store; g_games[1] = &nexus;
+    g_games[0] = &store; g_games[1] = &nexus; g_games[2] = &tod;
     S = &store;
     trace("game folders read");
     store.clean_update_leftovers();
     // The game last on screen.
     if (store.ini.get("last_game") == kNexusProfile.key) { S = &nexus; g_prof = &kNexusProfile; }
+    else if (store.ini.get("last_game") == kTodProfile.key) { S = &tod; g_prof = &kTodProfile; }
 
     WNDCLASSEXW wc{}; wc.cbSize = sizeof wc; wc.lpfnWndProc = wndproc; wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"RaCACiTLauncher";

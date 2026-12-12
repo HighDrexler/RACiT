@@ -23,6 +23,7 @@ The Android target is ARM64. There is also a Linux build for debugging (Linux bu
 - General controller support for most windows compatible controllers.
 - Mouse and keyboard controls (bindable in the launcher)
 - Added toggles for enhanced internal resolution and graphics settings
+- Photo mode (a mod in the launcher): free camera, lens, filters, frames and PNG pictures, in both games
 
 ## What you'll need
 
@@ -137,6 +138,23 @@ These are on the in-game menu's Game page too. The game reads most of them when 
 | Discord status | `RACACIT_DISCORD` | On | Shows what you're playing in Discord. |
 | Clank levels (testing) | `RACACIT_SKIP_CLANK` | Play | Skips the Clank levels. For testing. |
 
+### Photo mode
+
+A photo mode like the ones in Rift Apart and Spider-Man, in both games. Turn on the **Photo Mode** mod on the launcher's Mods page, then open it in play with **F2**, **Select + R3** on a controller, or **Photo mode** in the F1 menu. The world pauses and a panel with five pages opens (Tab or L1/R1 changes page, the arrows or the d-pad change a row, the mouse works too):
+
+- **Camera**: fly freely (WASD or the left stick, Q/E or the triggers for down/up, the mouse with the right button held or the right stick to look; Shift or L3 faster, Ctrl slower), field of view (also the mouse wheel), roll, camera speed and a framing grid. The camera stays within 40 units of where it started.
+- **Lens**: exposure, focus blur (tilt-shift or round, with focus distance and width), vignette, chromatic aberration, film grain and sharpening.
+- **Filters**: 14 looks (Vivid, Warm, Cool, Cinematic, Vintage, Sepia, Black & white, Noir, Dreamy, Retro, Comic, Infrared, Neon) with strength, contrast, saturation, temperature and tint.
+- **Frame**: crop (2.39, 1.85, 4:3, 1:1, 4:5, 9:16), border (thin white, Polaroid, black, film strip, gallery) and a RACiT / date stamp in a corner of your choice.
+- **Scene**: pause, slow or run the world, and hide Ratchet.
+
+**P** or **F12** (Square / X on a controller) takes the picture, **H** (Triangle / Y) hides the panel, **R** (R3) puts the camera back, and Esc or F2 (Circle / B) closes photo mode; the game carries on where it was. Pictures are PNG files at the window's resolution, cropped to the frame, without the panel, in a `photos` folder beside the game's `data` folder, named `RACiT_<date>_<time>.png`. Both games hide their own HUD while photo mode is open, and Scene > Ratchet hides the weapon in his hand along with him.
+
+| Setting | Name in settings.txt | Default | What it does |
+| --- | --- | --- | --- |
+| Photo mode | `RACACIT_PHOTO_MODE` | Off | `1` turns photo mode on. The launcher's Photo Mode mod sets it while the mod is on. |
+| Photo folder | `RACACIT_PHOTO_DIR` | `photos` beside `data` | Another folder for the pictures. settings.txt only. |
+
 ### Advanced (settings.txt only)
 
 These aren't in the menus and are still experimental.
@@ -146,5 +164,7 @@ These aren't in the menus and are still experimental.
 | `RACACIT_FPS_CAP` above 60 | Lets the game run past 60 fps with game speed kept at real time, for example `RACACIT_FPS_CAP=120`. Use it with `RACACIT_VBLANK_HZ` and frame pacing off. Some things may still be tied to 60. |
 | `RACACIT_VBLANK_HZ` | The console's refresh rate the game sees, 60 by default. Set it to match a frame cap above 60. |
 | `RACACIT_FAST_LOAD` | On by default for the North American disc 1.00 and update 1.20. While a level loads, the loading screen draws as fast as it can (up to 500 times a second) instead of at the frame cap, which made the Zolar Forest load on update 1.20 about 4 s shorter on a Mac. `0` turns it off. |
+| `RACACIT_ASYNC_PIPELINES` | How draws wait for a graphics pipeline that is still being built. By default a draw waits for it (up to `RACACIT_PIPE_WAIT_MS`, 250 ms by default); past that, new pipelines skip their draws for half a second. `skip` skips every draw until its pipeline is ready (as in 1.3; things can flash), `wait` always waits. |
+| `RACACIT_PIPE_BUILDERS` | How many threads build new graphics pipelines at once, 1 to 8 (default 3). |
 | `RACACIT_BENCHMARK` | `1` runs a benchmark instead of playing: the game goes straight to the main menu, continues your latest save, strafes left and right for two minutes once the level is up, then quits. The result (average FPS, 1% and 0.1% lows) is in `benchmark.txt` next to `settings.txt` (`RACACIT_BENCHMARK_RESULT` names another file, which the launcher does for each run). It plays from a copy of your saves, so they don't change, and controllers and touch controls do nothing while it runs. The launcher's Benchmark button sets it for one run. |
 | `RACACIT_UI_FONT` | A font file (.ttf, .otf or .ttc) for the in-game menu and the FPS counter, for example `RACACIT_UI_FONT=/usr/share/fonts/TTF/Inter.ttf`. Without it the menu uses the system font: Segoe UI on Windows, the system font on macOS, your desktop's sans-serif on Linux, Roboto on Android. Not used on Windows or Android. |

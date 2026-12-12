@@ -2473,7 +2473,7 @@ index 6b4cdbc7..c5093c3b 100644
      if (s_kb_initialized)
          return CELL_KB_ERROR_ALREADY_INITIALIZED;
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 5f8a2fa2..58730e7e 100644
+index 5f8a2fa2..d8c275b7 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -13,11 +13,13 @@
@@ -2604,7 +2604,7 @@ index 5f8a2fa2..58730e7e 100644
  }
  
  /* Close port p's controller (gone, or shutting down). */
-@@ -582,76 +591,745 @@ static void pad_sdl_close(int p, int gone)
+@@ -582,76 +591,754 @@ static void pad_sdl_close(int p, int gone)
      memset(&s_rumble[p], 0, sizeof s_rumble[p]);
      pad_host_release(&s_host_state[p]);
  }
@@ -3173,6 +3173,11 @@ index 5f8a2fa2..58730e7e 100644
 + * with the menu open is the menu's. */
 +#define PAD_SELECT_HOLD_MS 600
 +#define PAD_SELECT_TAP_MS  80
++/* Photo mode (libs/video/rsx_photo.h, the launcher's Photo mode mod): Select
++ * held and R3 pressed opens it. The pad reads idle for the game from that
++ * poll on (rsx_host_ui_capturing), so neither button reaches it. */
++int rsx_photo_enabled(void);
++void rsx_photo_request_open(void);
 +static int pad_select(int port, SDL_GameController* gc)
 +{
 +    const int down = SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK);
@@ -3181,6 +3186,9 @@ index 5f8a2fa2..58730e7e 100644
 +    const Uint64 now = SDL_GetTicks64();
 +    if (down) {
 +        if (state[port] == 0) { state[port] = rsx_host_ui_capturing() ? 2 : 1; since[port] = now; }
++        else if (state[port] == 1 && rsx_photo_enabled() && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK)) {
++            state[port] = 2; rsx_photo_request_open();
++        }
 +        else if (state[port] == 1 && now - since[port] >= PAD_SELECT_HOLD_MS) { state[port] = 2; rsx_host_ui_request_menu(); }
 +    } else {
 +        if (state[port] == 1) tap_until[port] = now + PAD_SELECT_TAP_MS;
@@ -3374,12 +3382,13 @@ index 5f8a2fa2..58730e7e 100644
 +        }
 +    g_racacit_pad_layout = racacit_pad_layout();
 +    g_racacit_shoulder_swap = s_sdl_controllers[0] && pad_shoulder_swap();
-+    {   /* port 0's controller family for the prompts (racacit_pad_input_for). RACACIT_TEST_PAD_FAMILY=<n>: that family (tests). */
++    {   /* port 0's controller family for the prompts (racacit_pad_input_for). RACACIT_TEST_PAD_FAMILY=<n>: that family (tests;
++         * the remap is read then too, so the prompts can name the buttons with no controller attached). */
 +        static int force = -2;
 +        if (force == -2) { const char* e = getenv("RACACIT_TEST_PAD_FAMILY"); force = e && *e ? atoi(e) : -1; }
 +        int fam = 0;
 +        SDL_GameController* g0 = s_sdl_controllers[0];
-+        if (force >= 0) fam = force;
++        if (force >= 0) { fam = force; pb_init(); }
 +        else if (g0 && SDL_GameControllerGetAttached(g0)) {
 +            const SDL_GameControllerType t = SDL_GameControllerGetType(g0);
 +            /* a PlayStation pad: the game's own pictures, or with the buttons remapped, drawn ones (3) */
@@ -3404,7 +3413,7 @@ index 5f8a2fa2..58730e7e 100644
              memset(&s_rumble[i], 0, sizeof s_rumble[i]);
              continue;
          }
-@@ -662,27 +1340,26 @@ static void pad_poll_sdl2(void)
+@@ -662,27 +1349,26 @@ static void pad_poll_sdl2(void)
          if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
              pad_sdl_rumble_send(i);
  
@@ -3452,7 +3461,7 @@ index 5f8a2fa2..58730e7e 100644
  
          s_host_state[i].buttons = btns;
  
-@@ -707,11 +1384,377 @@ static void pad_poll_sdl2(void)
+@@ -707,11 +1393,377 @@ static void pad_poll_sdl2(void)
          s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
          s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
          s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
@@ -3830,7 +3839,7 @@ index 5f8a2fa2..58730e7e 100644
      if (!s_sdl_inited) {
          if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
              /* The game is not always the focused app: on macOS its window
-@@ -729,12 +1772,14 @@ static void pad_init_backend(void)
+@@ -729,12 +1781,14 @@ static void pad_init_backend(void)
              SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
          }
          s_sdl_inited = 1;
@@ -3848,7 +3857,7 @@ index 5f8a2fa2..58730e7e 100644
  }
  
  static void pad_shutdown_backend(void)
-@@ -776,6 +1821,95 @@ static unsigned long long pad_now_ms(void)
+@@ -776,6 +1830,95 @@ static unsigned long long pad_now_ms(void)
  #endif
  }
  
@@ -3944,7 +3953,7 @@ index 5f8a2fa2..58730e7e 100644
  static void pad_poll_backend(void)
  {
      static unsigned long long s_last_ms = 0;
-@@ -793,7 +1927,33 @@ static void pad_poll_backend(void)
+@@ -793,7 +1936,33 @@ static void pad_poll_backend(void)
  #elif PAD_BACKEND_SDL2
      pad_poll_sdl2();
  #endif
@@ -3978,7 +3987,7 @@ index 5f8a2fa2..58730e7e 100644
      pad_track_assign();
      pad_unlock();
  }
-@@ -867,6 +2027,103 @@ void cellPad_poll(void)
+@@ -867,6 +2036,103 @@ void cellPad_poll(void)
   * were fixed.) These used to be redeclared here with a 64-bit address
   * parameter, which conflicts with the header now that it is included. */
  
@@ -4082,7 +4091,7 @@ index 5f8a2fa2..58730e7e 100644
  s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  {
      { static int _once = 0;
-@@ -883,6 +2140,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+@@ -883,6 +2149,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  
      /* Poll fresh state */
      pad_poll_backend();
@@ -4090,7 +4099,7 @@ index 5f8a2fa2..58730e7e 100644
  
      /* YDKJ_INJECT_PAD: the game's wait loop polls the pad (cellPadSetActDirect /
       * GetData) -- if it's parked on a "press button" prompt after loading, no
-@@ -977,7 +2235,7 @@ skip_inject: ;
+@@ -977,7 +2244,7 @@ skip_inject: ;
       * human at the pad. Env-gated test scaffolding, off by default. */
      { static int s_ap = -1; static unsigned s_apn = 0;
        if (s_ap < 0) s_ap = getenv("PAD_AUTOPRESS") ? 1 : 0;
@@ -4099,7 +4108,7 @@ index 5f8a2fa2..58730e7e 100644
            unsigned ph = s_apn++ % 240;
            if (ph < 12)
                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x40;   /* CROSS */
-@@ -1013,7 +2271,7 @@ skip_inject: ;
+@@ -1013,7 +2280,7 @@ skip_inject: ;
                       *p ? " -- TRUNCATED at 256, the rest are ignored" : "");
            }
        }
@@ -4108,7 +4117,7 @@ index 5f8a2fa2..58730e7e 100644
            double now = pad_clock(t0);
            /* Latch, do not window. A fixed time window is missed whenever the
             * title stops polling the pad for longer than the window (it does
-@@ -1050,21 +2308,57 @@ skip_inject: ;
+@@ -1050,21 +2317,57 @@ skip_inject: ;
       */
      { static int s_pf = -1; static char pf_path[512];
        static unsigned held_mask = 0; static int held_n = 0;
@@ -4176,7 +4185,7 @@ index 5f8a2fa2..58730e7e 100644
                    fclose(f);
                    if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
                }
-@@ -1072,9 +2366,47 @@ skip_inject: ;
+@@ -1072,9 +2375,47 @@ skip_inject: ;
            if (held_n > 0) {
                if (data->len > 0) held_n--;
                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
@@ -4225,7 +4234,7 @@ index 5f8a2fa2..58730e7e 100644
      /* Analog sticks */
      /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
       * fixed positions. Rubber Ducky drives its camera from the sticks and never
-@@ -1093,7 +2425,7 @@ skip_inject: ;
+@@ -1093,7 +2434,7 @@ skip_inject: ;
                   sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
                   s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
                   s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
@@ -4234,7 +4243,7 @@ index 5f8a2fa2..58730e7e 100644
                    hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
                    hs->connected = 1; }
        /* PAD_SWEEP=<seconds per step>: walk the sticks through a fixed set of
-@@ -1104,7 +2436,7 @@ skip_inject: ;
+@@ -1104,7 +2445,7 @@ skip_inject: ;
        { static int sw = -1; static clock_t t0 = 0;
          if (sw < 0) { const char* e = getenv("PAD_SWEEP");
                        sw = e ? atoi(e) : 0; if (sw < 0) sw = 0; }
@@ -4243,7 +4252,7 @@ index 5f8a2fa2..58730e7e 100644
              static const unsigned char steps[9][4] = {
                  {128,128,128,128},
                  {128,  0,128,128}, {128,255,128,128},
-@@ -1172,10 +2504,40 @@ skip_inject: ;
+@@ -1172,10 +2513,40 @@ skip_inject: ;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
@@ -4284,7 +4293,7 @@ index 5f8a2fa2..58730e7e 100644
      /* A non-zero len means "here is a CHANGE packet" -- the constant is literally
       * named CELL_PAD_LEN_CHANGE_DEFAULT. Hardware reports len = 0 once the port
       * has nothing new, and titles DRAIN on that: The Simpsons Arcade Game's
-@@ -1496,9 +2858,64 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1496,9 +2867,64 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
  #endif
  
  #if PAD_BACKEND_SDL2
@@ -18936,14 +18945,15 @@ index b6bf0704..25fc6e63 100644
   * PSO identity should use rsx_fp_structural_hash in buffered mode. */
 diff --git a/libs/video/rsx_host_ui.c b/libs/video/rsx_host_ui.c
 new file mode 100644
-index 00000000..b778ce30
+index 00000000..cccbeef7
 --- /dev/null
 +++ b/libs/video/rsx_host_ui.c
-@@ -0,0 +1,3155 @@
+@@ -0,0 +1,3209 @@
 +/*
 + * ps3recomp - host settings menu and on-screen display. See rsx_host_ui.h.
 + */
 +#include "rsx_host_ui.h"
++#include "rsx_photo.h"
 +
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -19042,6 +19052,22 @@ index 00000000..b778ce30
 +extern volatile int g_racacit_present_pace;
 +extern int g_racacit_bloom;   /* rsx_draw_engine.c */
 +extern int g_racacit_msaa;    /* rsx_draw_engine.c */
++extern volatile int g_racacit_pad_family;   /* cellPad.c: 0 PlayStation or none, 1 Xbox-style, 2 Switch, 3 PlayStation remapped */
++/* The footers' names for the controller's buttons. These menus read SDL's
++ * positions (USE_BUTTON_LABELS 0: A is the bottom face button), never the
++ * game's remap, so any PlayStation pad keeps the PS3 names and a Switch pad
++ * names its bottom button B. */
++enum { UB_OK, UB_BACK, UB_DEL, UB_PAGE, UB_STICKS };
++static const char* ui_btn(int which)
++{
++    static const char* const k[3][5] = {
++        { "Cross", "Circle", "Triangle", "L1 R1", "L3+R3" },
++        { "A",     "B",      "Y",        "LB RB", "LS+RS" },
++        { "B",     "A",      "X",        "L R",   "LS+RS" },
++    };
++    const int f = g_racacit_pad_family;
++    return k[f == 1 ? 1 : f == 2 ? 2 : 0][which];
++}
 +static int   s_last_full = RSX_UI_DISPLAY_BORDERLESS;   /* what F11 returns to */
 +
 +static volatile int s_open;          /* menu showing */
@@ -19445,7 +19471,7 @@ index 00000000..b778ce30
 +static void update_cursor(void)
 +{
 +    rsx_host_options o; rsx_host_ui_options(&o);
-+    SDL_ShowCursor((s_open || o.display_mode == RSX_UI_DISPLAY_WINDOWED) ? SDL_ENABLE : SDL_DISABLE);
++    SDL_ShowCursor((s_open || rsx_photo_active() || o.display_mode == RSX_UI_DISPLAY_WINDOWED) ? SDL_ENABLE : SDL_DISABLE);
 +}
 +
 +static int s_win_up;   /* rsx_host_ui_pumps_events: read by cellPad.c on guest threads */
@@ -19481,7 +19507,8 @@ index 00000000..b778ce30
 +       R_FOV, R_CAMDIST, R_SKIPINTRO, R_SKIPSTART, R_AUTOCONT, R_SHOULDER,
 +       R_CH_BOLTAMT, R_CH_ADDBOLTS, R_CH_WPN, R_CH_WPNUP, R_CH_WPNMAX, R_CH_WPNRESET, R_CH_GOD,
 +       R_CH_DEST, R_CH_GO,
-+       R_LANG, R_FPSCAP, R_STARTSKIP, R_ALLCUTS, R_FREELAND, R_TODDISC, R_POWERPACK, R_CHEATS, R_SAVEUI, R_MSAA };
++       R_LANG, R_FPSCAP, R_STARTSKIP, R_ALLCUTS, R_FREELAND, R_TODDISC, R_POWERPACK, R_CHEATS, R_SAVEUI, R_MSAA,
++       R_PHOTO };
 +typedef struct { int kind, id; const char* label; } ui_row;
 +/* Three pages: General; Graphics -- every option that changes how the game
 + * is drawn, for fitting it to a slower PC (each scales detail only: the
@@ -19503,6 +19530,7 @@ index 00000000..b778ce30
 +    { K_OPT, R_AUTOCONT, "Continue at start" },
 +    { K_OPT, R_SKIPCLANK, "Clank levels (testing)" },
 +    { K_GAP, 0, "" },
++    { K_ACT, R_PHOTO,   "Photo mode" },      /* only with the Photo mode mod (page_rows) */
 +    { K_ACT, R_RESUME,  "Resume" },
 +    { K_ACT, R_QUIT,    "Quit game" },
 +};
@@ -19640,6 +19668,7 @@ index 00000000..b778ce30
 +            if (id == R_DISPLAY || id == R_WINSIZE || id == R_DISCORD || id == R_DSSPK || id == R_DSVOL ||
 +                id == R_DSHAP || id == R_DSHVOL || id == R_MSENS || id == R_MINV) continue;
 +#endif
++            if (src[i].kind == K_ACT && src[i].id == R_PHOTO && !rsx_photo_enabled()) continue;
 +            f[p][k++] = src[i];
 +        }
 +        fn[p] = k;
@@ -19959,6 +19988,18 @@ index 00000000..b778ce30
 +    update_cursor();
 +}
 +
++/* Photo mode opened or closed (rsx_photo.c): the game's mouse capture is let
++ * go while it is open (its own right button turns the camera) and comes back
++ * after, as for the menu. */
++void rsx_host_ui_photo_opened(int open)
++{
++    if (open) { s_mcap_resume = s_mcap; mouse_capture(0); if (s_win) SDL_ShowCursor(SDL_ENABLE); }
++    else {
++        if (s_mcap_resume) { s_mcap_resume = 0; LOCK(); const int on = s_opt.kbm; UNLOCK(); if (on) mouse_capture(1); }
++        update_cursor();
++    }
++}
++
 +static void move_sel(int dir)
 +{
 +    rsx_host_options o; rsx_host_ui_options(&o);
@@ -19987,6 +20028,7 @@ index 00000000..b778ce30
 +    if (s_sel < 0 || s_sel >= N_ROWS) return 0;
 +    const int id = k_rows[s_sel].id;
 +    if (id == R_RESUME) { open_menu(0); return 0; }
++    if (id == R_PHOTO) { s_menu_src = "Photo mode"; open_menu(0); rsx_photo_open(1, "Settings menu"); return 0; }
 +    if (ch_adjust(id, dir >= 0 ? 1 : -1, 1)) return 0;
 +    if (id == R_QUIT) {
 +        if (s_quit_armed) { if (s_dirty_ms) { settings_save(); s_dirty_ms = 0; } return 1; }
@@ -20044,14 +20086,14 @@ index 00000000..b778ce30
 +int rsx_host_ui_capturing(void)
 +{
 +    return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_sv_active, __ATOMIC_ACQUIRE) ||
-+           SDL_AtomicGet(&s_md_ask);
++           SDL_AtomicGet(&s_md_ask) || rsx_photo_active() || rsx_photo_open_pending();
 +}
 +int rsx_host_ui_modal(void) { return sv_up() || SDL_AtomicGet(&s_md_ask); }
 +int rsx_host_ui_pumps_events(void) { return __atomic_load_n(&s_win_up, __ATOMIC_ACQUIRE); }
 +
 +int rsx_host_ui_visible(void)
 +{
-+    if (s_open || sv_up() || s_tr.pop_n || s_note.on || SDL_AtomicGet(&s_md_shown)) return 1;
++    if (s_open || sv_up() || s_tr.pop_n || s_note.on || SDL_AtomicGet(&s_md_shown) || rsx_photo_visible()) return 1;
 +    LOCK(); const int f = s_opt.fps; UNLOCK();
 +    return f;
 +}
@@ -20255,6 +20297,8 @@ index 00000000..b778ce30
 +        }
 +        if (e->type != SDL_WINDOWEVENT) return sv_event(e);
 +    }
++    /* Photo mode, while open, has every control (rsx_photo.c); F2 opens it. */
++    if (!s_open && rsx_photo_event(e)) return 0;
 +    /* A message dialog waiting for an answer takes the keys it answers with
 +     * (the Settings menu, when open, has them first). */
 +    if (!s_open && md_event(e)) return 0;
@@ -20548,7 +20592,7 @@ index 00000000..b778ce30
 +#ifdef __ANDROID__
 +            snprintf(s_note.l1, sizeof s_note.l1, "Frame pacing in the RACiT menu (hold Select) can even it out.");
 +#else
-+            snprintf(s_note.l1, sizeof s_note.l1, "Frame pacing in the RACiT menu (F1, or L3+R3 on a controller) can even it out.");
++            snprintf(s_note.l1, sizeof s_note.l1, "Frame pacing in the RACiT menu (F1, or %s on a controller) can even it out.", ui_btn(UB_STICKS));
 +#endif
 +            snprintf(s_note.l2, sizeof s_note.l2, "It can lower the frame rate when the GPU is busy.");
 +            s_note.t0 = 0; s_note.on = 1;
@@ -20994,7 +21038,9 @@ index 00000000..b778ce30
 +    LOCK();
 +    s_hit.sx = ww > 0 ? (float)dw / (float)ww : 1.0f;
 +    s_hit.sy = wh > 0 ? (float)dh / (float)wh : 1.0f;
++    const float sx = s_hit.sx, sy = s_hit.sy;
 +    UNLOCK();
++    rsx_photo_set_hit_scale(sx, sy);
 +}
 +
 +/* ---------------------------------------------------------------------------
@@ -21269,9 +21315,13 @@ index 00000000..b778ce30
 +    if (s_sv.top > 0) text(o, x1 - pad * 0.9f - text_w(f, "^"), y0 + pad + title_h - lh * 0.6f, "^", cyan);
 +    if (s_sv.top + vis < nrows) text(o, x1 - pad * 0.9f - text_w(f, "v"), y - lh * 0.9f, "v", cyan);
 +
-+    const char* foot = s_sv.is_save == RSX_SAVE_MODE_DELETE ? "Enter / Cross  delete      Esc / Circle  back"
-+                     : s_sv.del ? "Enter / Cross  select      Del / Triangle  delete      Esc / Circle  back"
-+                                : "Enter / Cross  select      Esc / Circle  back";
++    char foot[128];
++    if (s_sv.is_save == RSX_SAVE_MODE_DELETE)
++        snprintf(foot, sizeof foot, "Enter / %s  delete      Esc / %s  back", ui_btn(UB_OK), ui_btn(UB_BACK));
++    else if (s_sv.del)
++        snprintf(foot, sizeof foot, "Enter / %s  select      Del / %s  delete      Esc / %s  back", ui_btn(UB_OK), ui_btn(UB_DEL), ui_btn(UB_BACK));
++    else
++        snprintf(foot, sizeof foot, "Enter / %s  select      Esc / %s  back", ui_btn(UB_OK), ui_btn(UB_BACK));
 +    text(o, x0 + (pw - text_w(f, foot)) * 0.5f, y0 + ph - foot_h * 0.5f - lh * 0.5f - pad * 0.2f, foot, grey);
 +
 +    if (s_sv.msg[0] && now_ms() - s_sv.msg_ms < 2500) {
@@ -21427,12 +21477,16 @@ index 00000000..b778ce30
 +    const unsigned type = s_md.type;
 +    const int ask = s_md.ask, yesno = (type & MD_BUTTONS) == MD_YESNO;
 +    const int nbars = !(type & MD_BARS) ? 0 : (type & MD_BAR_DOUBLE) ? 2 : 1;
++    char foot[128];
++    const char *ok = ui_btn(UB_OK), *back = ui_btn(UB_BACK);
 +#ifdef __ANDROID__
-+    const char* foot = yesno ? "Left/Right  choose     Cross  select     Circle  No"
-+                     : (type & MD_NO_CANCEL) ? "Cross  OK" : "Cross  OK     Circle  close";
++    if (yesno) snprintf(foot, sizeof foot, "Left/Right  choose     %s  select     %s  No", ok, back);
++    else if (type & MD_NO_CANCEL) snprintf(foot, sizeof foot, "%s  OK", ok);
++    else snprintf(foot, sizeof foot, "%s  OK     %s  close", ok, back);
 +#else
-+    const char* foot = yesno ? "Left/Right  choose     Enter / Cross  select     Esc / Circle  No"
-+                     : (type & MD_NO_CANCEL) ? "Enter / Cross  OK" : "Enter / Cross  OK     Esc / Circle  close";
++    if (yesno) snprintf(foot, sizeof foot, "Left/Right  choose     Enter / %s  select     Esc / %s  No", ok, back);
++    else if (type & MD_NO_CANCEL) snprintf(foot, sizeof foot, "Enter / %s  OK", ok);
++    else snprintf(foot, sizeof foot, "Enter / %s  OK     Esc / %s  close", ok, back);
 +#endif
 +    const float pad = px * 1.1f;
 +    float pw = px * 34.0f;
@@ -21816,24 +21870,28 @@ index 00000000..b778ce30
 +    const float px = (float)f->px, lh = (float)f->line_h;
 +
 +    if (sv_up()) { sv_build(&o, sw, sh); return o.n; }
++    /* Photo mode: its panel alone -- no FPS counter or notices over the shot. */
++    if (rsx_photo_active()) { hit_scale(); return rsx_photo_build(f, o.aw, o.ah, sw, sh, out, cap, 0); }
 +    if (!s_open) md_build(&o, sw, sh, opt.fps);   /* first: the FPS counter and the notices stay on top */
 +    if (opt.fps && !s_open) racit_perf_overlay(&o, f);
-+    if (!s_open) { tr_popup(&o, sw, sh); note_popup(&o, sw, sh); return o.n; }
++    if (!s_open) { tr_popup(&o, sw, sh); note_popup(&o, sw, sh);
++                   o.n += rsx_photo_build(f, o.aw, o.ah, sw, sh, out + o.n, cap - o.n, 0);   /* its notices */
++                   return o.n; }
 +
 +    /* Dim the game, then a centred panel. */
 +    rect(&o, 0, 0, (float)sw, (float)sh, rgba(0, 0, 0, 120));
++    const char *ok = ui_btn(UB_OK), *back = ui_btn(UB_BACK), *page = ui_btn(UB_PAGE);
++    char l1[128], l2[128];
 +#ifdef __ANDROID__
-+    const char* l1 = tr_shown() ? (s_tr.show_hidden ? "Up/Down  scroll     Cross  hide the hidden trophies' details"
-+                                                           : "Up/Down  scroll     Cross  show the hidden trophies' details")
-+                                       : "Up/Down  choose     Left/Right  change     Cross  select";
-+    const char* l2 = "L1 R1 / tap a tab  page     Circle  close";
++    if (tr_shown()) snprintf(l1, sizeof l1, "Up/Down  scroll     %s  %s the hidden trophies' details", ok, s_tr.show_hidden ? "hide" : "show");
++    else snprintf(l1, sizeof l1, "Up/Down  choose     Left/Right  change     %s  select", ok);
++    snprintf(l2, sizeof l2, "%s / tap a tab  page     %s  close", page, back);
 +#else
 +    const int kbm_row = s_sel >= 0 && s_sel < N_ROWS && (k_rows[s_sel].id == R_KBM || k_rows[s_sel].id == R_MSENS || k_rows[s_sel].id == R_MINV);
-+    const char* l1 = tr_shown() ? (s_tr.show_hidden ? "Up/Down  scroll     Enter / Cross  hide the hidden trophies' details"
-+                                                           : "Up/Down  scroll     Enter / Cross  show the hidden trophies' details")
-+                   : kbm_row ? "Click in the game to turn the camera with the mouse; F1 opens this menu"
-+                             : "Up/Down  choose     Left/Right  change     Enter / Cross  select";
-+    const char* l2 = "Tab / L1 R1  page     Esc / Circle  close     F11  fullscreen";
++    if (tr_shown()) snprintf(l1, sizeof l1, "Up/Down  scroll     Enter / %s  %s the hidden trophies' details", ok, s_tr.show_hidden ? "hide" : "show");
++    else if (kbm_row) snprintf(l1, sizeof l1, "%s", "Click in the game to turn the camera with the mouse; F1 opens this menu");
++    else snprintf(l1, sizeof l1, "Up/Down  choose     Left/Right  change     Enter / %s  select", ok);
++    snprintf(l2, sizeof l2, "Tab / %s  page     Esc / %s  close     F11  fullscreen", page, back);
 +#endif
 +    /* Spacing, in lines; squeezed (never the text) when the screen is short. */
 +    float row_k = 1.30f, head_k = 1.45f, title_k = 1.9f, foot_k = 2.6f;
@@ -21852,9 +21910,11 @@ index 00000000..b778ce30
 +    { const float need = (text_w(f, l1) > text_w(f, l2) ? text_w(f, l1) : text_w(f, l2)) + pad * 2.0f;
 +      if (pw < need) pw = need; }
 +    if (tr_shown()) {   /* both footers of the Trophies page: the panel stays put when it changes */
-+        static const char* const both[2] = { "Up/Down  scroll     Enter / Cross  show the hidden trophies' details",
-+                                             "Up/Down  scroll     Enter / Cross  hide the hidden trophies' details" };
-+        for (int k = 0; k < 2; k++) if (pw < text_w(f, both[k]) + pad * 2.0f) pw = text_w(f, both[k]) + pad * 2.0f;
++        for (int k = 0; k < 2; k++) {
++            char both[128];
++            snprintf(both, sizeof both, "Up/Down  scroll     Enter / %s  %s the hidden trophies' details", ok, k ? "hide" : "show");
++            if (pw < text_w(f, both) + pad * 2.0f) pw = text_w(f, both) + pad * 2.0f;
++        }
 +    }
 +    {   /* the title and every page tab */
 +        float need = pad * 2.0f + text_w(f, "Settings") + px * 1.6f;
@@ -21959,6 +22019,7 @@ index 00000000..b778ce30
 +void rsx_host_ui_poll_script(void)
 +{
 +    if (s_menu_req) { s_menu_req = 0; if (!s_open) { s_menu_src = "Select held"; open_menu(1); } }
++    rsx_photo_pump();
 +    static const char* path = (const char*)-1;
 +    if (path == (const char*)-1) path = getenv("RACACIT_UI_FILE");
 +    if (!path || !*path) return;
@@ -21981,13 +22042,14 @@ index 00000000..b778ce30
 +        static const struct { const char* n; SDL_Keycode k; } keys[] = {
 +            { "F1", SDLK_F1 }, { "F11", SDLK_F11 }, { "ESC", SDLK_ESCAPE }, { "UP", SDLK_UP }, { "DOWN", SDLK_DOWN },
 +            { "LEFT", SDLK_LEFT }, { "RIGHT", SDLK_RIGHT }, { "ENTER", SDLK_RETURN }, { "TAB", SDLK_TAB },
-+            { "PGUP", SDLK_PAGEUP }, { "PGDN", SDLK_PAGEDOWN } };
++            { "PGUP", SDLK_PAGEUP }, { "PGDN", SDLK_PAGEDOWN },
++            { "F2", SDLK_F2 }, { "P", SDLK_p }, { "H", SDLK_h }, { "R", SDLK_r } };   /* photo mode */
 +        for (int i = 0; i < N_OF(keys); i++)
 +            if (!strcmp(arg, keys[i].n)) { e.type = SDL_KEYDOWN; e.key.keysym.sym = keys[i].k; rsx_host_ui_event(&e); }
 +    } else if (!strcmp(cmd, "pad")) {
 +        static const struct { const char* n; int b; } pads[] = {
 +            { "GUIDE", SDL_CONTROLLER_BUTTON_GUIDE }, { "A", SDL_CONTROLLER_BUTTON_A }, { "B", SDL_CONTROLLER_BUTTON_B },
-+            { "Y", SDL_CONTROLLER_BUTTON_Y },
++            { "Y", SDL_CONTROLLER_BUTTON_Y }, { "X", SDL_CONTROLLER_BUTTON_X },
 +            { "START", SDL_CONTROLLER_BUTTON_START }, { "UP", SDL_CONTROLLER_BUTTON_DPAD_UP },
 +            { "DOWN", SDL_CONTROLLER_BUTTON_DPAD_DOWN }, { "LEFT", SDL_CONTROLLER_BUTTON_DPAD_LEFT },
 +            { "RIGHT", SDL_CONTROLLER_BUTTON_DPAD_RIGHT }, { "LB", SDL_CONTROLLER_BUTTON_LEFTSHOULDER },
@@ -22070,6 +22132,7 @@ index 00000000..b778ce30
 +int  rsx_host_ui_capturing(void) { return 0; }
 +int  rsx_host_ui_pumps_events(void) { return 0; }
 +void rsx_host_ui_request_menu(void) {}
++void rsx_host_ui_photo_opened(int open) { (void)open; }
 +void rsx_host_ui_set_cheats(const rsx_cheat_api* api) { (void)api; }
 +int  rsx_host_ui_visible(void) { return 0; }
 +void rsx_host_ui_on_present(void) {}
@@ -22825,6 +22888,1381 @@ index 00000000..c0d98f6c
 +        pg_line(out, xs, ys, nlows, lw, colour[k], top + height, 0);
 +    }
 +}
+diff --git a/libs/video/rsx_photo.c b/libs/video/rsx_photo.c
+new file mode 100644
+index 00000000..446d9e4f
+--- /dev/null
++++ b/libs/video/rsx_photo.c
+@@ -0,0 +1,1233 @@
++/*
++ * ps3recomp - photo mode (RaCACiT). See rsx_photo.h.
++ */
++#include "rsx_photo.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include <time.h>
++
++#if defined(__has_include)
++#  if __has_include(<SDL2/SDL.h>)
++#    define RSX_PHOTO_HAVE_SDL 1
++#  endif
++#endif
++
++static int s_enabled = -1;
++int rsx_photo_enabled(void)
++{
++    if (s_enabled < 0) { const char* e = getenv("RACACIT_PHOTO_MODE"); s_enabled = e && *e == '1'; }
++    return s_enabled;
++}
++
++#ifdef RSX_PHOTO_HAVE_SDL
++#include <SDL2/SDL.h>
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++#  include <direct.h>
++#else
++#  include <sys/stat.h>
++#  include <sys/types.h>
++#endif
++#include "../codec/stb_image_write.h"   /* compiled in libs/codec/cellPngEnc.c */
++
++#define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
++#define PI_F 3.14159265f
++
++/* rsx_host_ui.c: the overlay's mouse capture and cursor follow photo mode. */
++void rsx_host_ui_photo_opened(int open);
++extern volatile int g_racacit_pad_family;   /* cellPad.c: 0 PlayStation or none, 1 Xbox-style, 2 Switch */
++
++/* ---------------------------------------------------------------------------
++ * State
++ * -------------------------------------------------------------------------*/
++static SDL_SpinLock s_lk;
++#define LOCK()   SDL_AtomicLock(&s_lk)
++#define UNLOCK() SDL_AtomicUnlock(&s_lk)
++
++static int s_active;                 /* open: atomics (read on every thread)      */
++static int s_req_open;               /* Select + R3: open at the next pump        */
++static unsigned long long now_ms(void) { return (unsigned long long)SDL_GetTicks64(); }
++static double now_s(void) { return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
++
++/* What the title said about this frame (game thread, under the lock). */
++static struct { int allowed; char why[64]; unsigned long long ms; } s_title;
++static volatile unsigned s_caps;   /* RSX_PHOTO_CAP_*: the Scene rows the game can carry out */
++void rsx_photo_title_caps(unsigned caps) { __atomic_store_n(&s_caps, caps, __ATOMIC_RELEASE); }
++
++/* The options, as the panel sets them. */
++typedef struct {
++    int speed;        /* 0 slow, 1 normal, 2 fast                    */
++    int fov;          /* degrees; 0 = the game's, taken on opening   */
++    int roll;         /* degrees                                     */
++    int grid;         /* 0 off, 1 thirds, 2 centre, 3 diagonals      */
++    int exposure;     /* tenths of a stop, -20..20                    */
++    int dof;          /* 0 off, 1 tilt-shift, 2 radial                */
++    int focus;        /* focus position, 0..100 (top to bottom)       */
++    int focus_w;      /* focus width, 0..100                          */
++    int blur;         /* blur strength, 0..100                        */
++    int vignette, chroma, grain, sharpen;   /* 0..100                */
++    int filter;       /* k_filters                                    */
++    int filter_amt;   /* 0..100                                       */
++    int contrast, saturation, temperature, tint;   /* -50..50 (saturation -100..100) */
++    int aspect;       /* k_aspects                                    */
++    int border;       /* k_borders                                    */
++    int stamp;        /* 0 off, 1 RACiT, 2 date, 3 both               */
++    int stamp_pos;    /* 0 bottom right, 1 bottom left, 2 top right, 3 top left */
++    int time_mode;    /* 0 frozen, 1 slow motion, 2 running           */
++    int hide_hero, hide_hud;
++} ph_opts;
++static const ph_opts k_defaults = { 1, 0, 0, 0,  0, 0, 50, 30, 60, 0, 0, 0, 0,  0, 100, 0, 0, 0, 0,
++                                    0, 0, 0, 0,  0, 0, 0 };
++static ph_opts s_o;
++static int s_opts_init;
++
++static const char* const k_filters[] = { "None", "Vivid", "Warm", "Cool", "Cinematic", "Vintage", "Sepia",
++                                         "Black & white", "Noir", "Dreamy", "Retro", "Comic", "Infrared", "Neon" };
++static const char* const k_aspects[] = { "Screen", "2.39:1 Cinema", "1.85:1 Film", "4:3 Classic", "1:1 Square",
++                                         "4:5 Portrait", "9:16 Vertical" };
++static const float k_aspect_val[] = { 0.0f, 2.39f, 1.85f, 4.0f / 3.0f, 1.0f, 0.8f, 9.0f / 16.0f };
++static const char* const k_borders[] = { "None", "Thin white", "Polaroid", "Black", "Film strip", "Gallery" };
++static const char* const k_speeds[] = { "Slow", "Normal", "Fast" };
++static const char* const k_grids[] = { "Off", "Rule of thirds", "Centre", "Diagonals" };
++static const char* const k_dofs[] = { "Off", "Tilt-shift", "Radial" };
++static const char* const k_stamps[] = { "Off", "RACiT", "Date", "RACiT and date" };
++static const char* const k_stamp_pos[] = { "Bottom right", "Bottom left", "Top right", "Top left" };
++static const char* const k_times[] = { "Frozen", "Slow motion", "Running" };
++static const char* const k_shown[] = { "Shown", "Hidden" };
++
++/* The panel. */
++enum { T_CAMERA, T_LENS, T_FILTERS, T_FRAME, T_SCENE, N_TABS };
++static const char* const k_tab_names[N_TABS] = { "Camera", "Lens", "Filters", "Frame", "Scene" };
++enum { RK_SLIDER, RK_ENUM, RK_ACTION };
++enum { P_TAKE = 1, P_SPEED, P_FOV, P_ROLL, P_GRID, P_RESETCAM,
++       P_EXPO, P_DOF, P_FOCUS, P_FOCUSW, P_BLUR, P_VIGN, P_CHROMA, P_GRAIN, P_SHARP,
++       P_FILTER, P_FAMT, P_CONTRAST, P_SAT, P_TEMP, P_TINT, P_RESETLOOK,
++       P_ASPECT, P_BORDER, P_STAMP, P_STAMPPOS,
++       P_TIME, P_HERO, P_HUD, P_LEAVE };
++typedef struct { int tab, id, kind; const char* label; int lo, hi, step; const char* const* names; const char* help; } ph_row;
++static const ph_row k_prow[] = {
++    { T_CAMERA, P_TAKE,     RK_ACTION, "Take photo", 0, 0, 0, NULL, "Saves the picture without this panel" },
++    { T_CAMERA, P_SPEED,    RK_ENUM,   "Camera speed", 0, 2, 1, k_speeds, "How fast the camera flies" },
++    { T_CAMERA, P_FOV,      RK_SLIDER, "Field of view", 10, 120, 1, NULL, "Zoom: the mouse wheel changes it too" },
++    { T_CAMERA, P_ROLL,     RK_SLIDER, "Roll", -90, 90, 1, NULL, "Tilts the horizon" },
++    { T_CAMERA, P_GRID,     RK_ENUM,   "Grid", 0, 3, 1, k_grids, "A composition guide (not in the photo)" },
++    { T_CAMERA, P_RESETCAM, RK_ACTION, "Reset camera", 0, 0, 0, NULL, "Back to the game's view" },
++    { T_LENS,   P_EXPO,     RK_SLIDER, "Exposure", -20, 20, 1, NULL, "Brighter or darker, in stops" },
++    { T_LENS,   P_DOF,      RK_ENUM,   "Focus effect", 0, 2, 1, k_dofs, "Blurs what is outside the focus band" },
++    { T_LENS,   P_FOCUS,    RK_SLIDER, "Focus position", 0, 100, 2, NULL, "Where the sharp band sits" },
++    { T_LENS,   P_FOCUSW,   RK_SLIDER, "Focus width", 0, 100, 2, NULL, "How wide the sharp band is" },
++    { T_LENS,   P_BLUR,     RK_SLIDER, "Blur strength", 0, 100, 2, NULL, "How soft the rest gets" },
++    { T_LENS,   P_VIGN,     RK_SLIDER, "Vignette", 0, 100, 2, NULL, "Darkens the corners" },
++    { T_LENS,   P_CHROMA,   RK_SLIDER, "Chromatic aberration", 0, 100, 2, NULL, "Colour fringes toward the edges" },
++    { T_LENS,   P_GRAIN,    RK_SLIDER, "Film grain", 0, 100, 2, NULL, "Noise like film stock" },
++    { T_LENS,   P_SHARP,    RK_SLIDER, "Sharpen", 0, 100, 2, NULL, "Crisper detail" },
++    { T_FILTERS, P_FILTER,  RK_ENUM,   "Filter", 0, N_OF(k_filters) - 1, 1, k_filters, "A look for the whole picture" },
++    { T_FILTERS, P_FAMT,    RK_SLIDER, "Filter strength", 0, 100, 2, NULL, "How much of the filter is applied" },
++    { T_FILTERS, P_CONTRAST, RK_SLIDER, "Contrast", -50, 50, 1, NULL, "" },
++    { T_FILTERS, P_SAT,     RK_SLIDER, "Saturation", -100, 100, 2, NULL, "-100 is black and white" },
++    { T_FILTERS, P_TEMP,    RK_SLIDER, "Temperature", -50, 50, 1, NULL, "Cooler (blue) or warmer (orange)" },
++    { T_FILTERS, P_TINT,    RK_SLIDER, "Tint", -50, 50, 1, NULL, "Green or magenta" },
++    { T_FILTERS, P_RESETLOOK, RK_ACTION, "Reset lens and filters", 0, 0, 0, NULL, "Every Lens and Filters option back" },
++    { T_FRAME,  P_ASPECT,   RK_ENUM,   "Aspect ratio", 0, N_OF(k_aspects) - 1, 1, k_aspects, "The photo is cropped to it" },
++    { T_FRAME,  P_BORDER,   RK_ENUM,   "Border", 0, N_OF(k_borders) - 1, 1, k_borders, "A frame around the picture" },
++    { T_FRAME,  P_STAMP,    RK_ENUM,   "Stamp", 0, 3, 1, k_stamps, "The game's name and the date" },
++    { T_FRAME,  P_STAMPPOS, RK_ENUM,   "Stamp corner", 0, 3, 1, k_stamp_pos, "" },
++    { T_SCENE,  P_TIME,     RK_ENUM,   "Time", 0, 2, 1, k_times, "The world stopped, slowed or running" },
++    { T_SCENE,  P_HERO,     RK_ENUM,   "Ratchet", 0, 1, 1, k_shown, "Hide the player to shoot the scenery" },
++    { T_SCENE,  P_LEAVE,    RK_ACTION, "Leave photo mode", 0, 0, 0, NULL, "Back to the game" },
++};
++#define N_PROWS N_OF(k_prow)
++static int s_tab, s_sel[N_TABS], s_ui_hidden, s_last_pad;   /* s_last_pad: footer names pad buttons */
++static unsigned long long s_hidden_ms;                       /* when the panel was hidden (its hint fades) */
++
++/* Input for the free camera (event thread writes, game thread reads; under the lock). */
++enum { KB_W = 1, KB_A = 2, KB_S = 4, KB_D = 8, KB_Q = 16, KB_E = 32, KB_SHIFT = 64, KB_CTRL = 128,
++       KB_Z = 256, KB_X = 512, KB_RMB = 1024 };
++static struct { unsigned keys; int lx, ly, rx, ry, lt, rt, l3; int mdx, mdy, wheel; } s_in;
++/* Held left / right on the panel repeats: what holds it (a key's scancode, or a
++ * controller's instance and button), checked each pump -- a lost key-up
++ * never leaves it running. */
++static int s_rep_dir, s_rep_src, s_rep_code, s_rep_pad; static unsigned long long s_rep_next, s_rep_t0;
++static void start_repeat(int dir, int src, int code, int pad)
++{
++    s_rep_dir = dir; s_rep_src = src; s_rep_code = code; s_rep_pad = pad;
++    s_rep_t0 = now_ms(); s_rep_next = s_rep_t0 + 350;
++}
++
++/* The free camera (game thread; shown values under the lock). */
++static struct {
++    int init, fov_init;
++    float pos[3], start[3], yaw, pitch;
++    float game_fov;
++    double last;
++    unsigned long long view_ms;   /* the title's last rsx_photo_view (0: never since opening) */
++    unsigned long long open_ms;
++} s_cam;
++
++/* Capture, toast, flash. */
++static int s_cap_req;                      /* atomic */
++static unsigned long long s_flash_ms;
++static char s_toast[200]; static unsigned long long s_toast_ms;
++static int s_saving;                       /* atomic: PNG threads at work */
++/* Layout seen by the mouse: the panel's rows and tabs (window pixels). */
++static struct { int x0, x1, rows_y0[16], rows_y1[16], row_idx[16], n, val_x0; int tab_x0[N_TABS], tab_x1[N_TABS], tab_y0, tab_y1; int px0, py0, px1, py1; float sx, sy; } s_hit;
++/* The view and crop from the last pass (window pixels). */
++static int s_view[4], s_crop[4];
++
++static void toast(const char* msg)
++{
++    LOCK(); snprintf(s_toast, sizeof s_toast, "%s", msg); s_toast_ms = now_ms(); UNLOCK();
++    fprintf(stderr, "[photo] %s%c", msg, 10);
++}
++
++int rsx_photo_active(void) { return __atomic_load_n(&s_active, __ATOMIC_ACQUIRE); }
++
++/* ---------------------------------------------------------------------------
++ * The title
++ * -------------------------------------------------------------------------*/
++void rsx_photo_title_allow(int allowed, const char* why_not)
++{
++    LOCK();
++    s_title.allowed = allowed;
++    snprintf(s_title.why, sizeof s_title.why, "%s", why_not ? why_not : "");
++    s_title.ms = now_ms();
++    UNLOCK();
++}
++
++static int title_allows(char* why, size_t n)
++{
++    LOCK();
++    const int fresh = s_title.ms && now_ms() - s_title.ms < 750;
++    const int ok = fresh && s_title.allowed;
++    if (why) snprintf(why, n, "%s", !s_title.ms ? "this version of the game does not have it yet"
++                                    : !fresh ? "the game is loading" : s_title.why);
++    UNLOCK();
++    return ok;
++}
++
++void rsx_photo_title_scene(rsx_photo_scene* out)
++{
++    memset(out, 0, sizeof *out);
++    if (!rsx_photo_active()) return;
++    LOCK();
++    out->active = 1;
++    out->time_mode = s_o.time_mode;
++    out->hide_hero = s_o.hide_hero;
++    out->hide_hud = s_o.hide_hud;
++    UNLOCK();
++}
++
++static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
++static float stick(int v) { const float f = (float)v / 32767.0f, dz = 0.16f;
++                            if (fabsf(f) < dz) return 0.0f;
++                            const float s = (fabsf(f) - dz) / (1.0f - dz); return (f < 0 ? -s : s) * fabsf(s); }
++
++int rsx_photo_fov(float* fov)
++{
++    if (!rsx_photo_active()) { s_cam.fov_init = 0; return 0; }
++    LOCK();
++    if (!s_cam.fov_init) {
++        s_cam.fov_init = 1; s_cam.game_fov = *fov;
++        if (s_o.fov <= 0) s_o.fov = (int)(*fov + 0.5f);
++    }
++    if (s_in.wheel) { s_o.fov = s_o.fov - 2 * s_in.wheel; s_in.wheel = 0; }
++    if (s_o.fov < 10) s_o.fov = 10;
++    if (s_o.fov > 120) s_o.fov = 120;
++    *fov = (float)s_o.fov;
++    UNLOCK();
++    return 1;
++}
++
++#define PH_RANGE 40.0f   /* how far from where it started the camera may go (world units, about metres) */
++int rsx_photo_view(float right[3], float up[3], float fwd[3], float pos[3])
++{
++    if (!rsx_photo_active()) { s_cam.init = 0; return 0; }
++    const double t = now_s();
++    LOCK();
++    s_cam.view_ms = now_ms();
++    if (!s_cam.init) {
++        s_cam.init = 1;
++        s_cam.yaw = atan2f(fwd[0], fwd[2]);
++        s_cam.pitch = asinf(clampf(fwd[1], -1.0f, 1.0f));
++        for (int k = 0; k < 3; k++) s_cam.pos[k] = s_cam.start[k] = pos[k];
++        s_cam.last = t;
++        s_in.mdx = s_in.mdy = 0;
++    }
++    float dt = (float)(t - s_cam.last);
++    s_cam.last = t;
++    if (dt < 0.0f) dt = 0.0f;
++    if (dt > 0.1f) dt = 0.1f;
++    /* Look: right stick (rad/s) and the mouse while its right button is held. */
++    const unsigned k = s_in.keys;
++    s_cam.yaw += stick(s_in.rx) * 2.2f * dt + (float)s_in.mdx * 0.0022f;
++    s_cam.pitch += -stick(s_in.ry) * 1.8f * dt - (float)s_in.mdy * 0.0022f;
++    s_in.mdx = s_in.mdy = 0;
++    s_cam.pitch = clampf(s_cam.pitch, -1.53f, 1.53f);
++    {   int step = (int)(60.0f * dt + 0.5f);   /* Z / X: 60 degrees a second */
++        if (step < 1) step = 1;
++        if (k & KB_Z) s_o.roll -= step;
++        if (k & KB_X) s_o.roll += step; }
++    if (s_o.roll < -90) s_o.roll = -90;
++    if (s_o.roll > 90) s_o.roll = 90;
++    const float cy = cosf(s_cam.yaw), sy = sinf(s_cam.yaw), cp = cosf(s_cam.pitch), sp = sinf(s_cam.pitch);
++    const float f[3] = { cp * sy, sp, cp * cy };
++    float r[3] = { cy, 0.0f, -sy };                   /* (0,1,0) x f, normalised */
++    float u[3] = { f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0] };   /* f x r */
++    /* Move: left stick or WASD in the view's plane, triggers or Q/E up and down. */
++    float mf = -stick(s_in.ly), mr = stick(s_in.lx), mu = ((float)s_in.rt - (float)s_in.lt) / 32767.0f;
++    if (k & KB_W) mf += 1.0f;
++    if (k & KB_S) mf -= 1.0f;
++    if (k & KB_D) mr += 1.0f;
++    if (k & KB_A) mr -= 1.0f;
++    if (k & KB_E) mu += 1.0f;
++    if (k & KB_Q) mu -= 1.0f;
++    static const float base[3] = { 1.5f, 4.0f, 10.0f };
++    float speed = base[s_o.speed < 0 ? 0 : s_o.speed > 2 ? 2 : s_o.speed];
++    if ((k & KB_SHIFT) || s_in.l3) speed *= 3.0f;
++    if (k & KB_CTRL) speed *= 0.25f;
++    for (int i = 0; i < 3; i++) s_cam.pos[i] += (f[i] * mf + r[i] * mr) * speed * dt;
++    s_cam.pos[1] += mu * speed * dt;
++    {   /* stay near the start: the game draws and streams around the player */
++        float d[3] = { s_cam.pos[0] - s_cam.start[0], s_cam.pos[1] - s_cam.start[1], s_cam.pos[2] - s_cam.start[2] };
++        const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++        if (len > PH_RANGE) for (int i = 0; i < 3; i++) s_cam.pos[i] = s_cam.start[i] + d[i] * (PH_RANGE / len);
++    }
++    const float ra = (float)s_o.roll * (PI_F / 180.0f), cr = cosf(ra), sr = sinf(ra);
++    for (int i = 0; i < 3; i++) {
++        right[i] = r[i] * cr + u[i] * sr;
++        up[i] = u[i] * cr - r[i] * sr;
++        fwd[i] = f[i];
++        pos[i] = s_cam.pos[i];
++    }
++    UNLOCK();
++    return 1;
++}
++
++/* ---------------------------------------------------------------------------
++ * Open, close, options
++ * -------------------------------------------------------------------------*/
++static void relative_mouse(int on);
++static void opts_reset_look(void)
++{
++    s_o.exposure = k_defaults.exposure; s_o.dof = k_defaults.dof; s_o.focus = k_defaults.focus;
++    s_o.focus_w = k_defaults.focus_w; s_o.blur = k_defaults.blur; s_o.vignette = k_defaults.vignette;
++    s_o.chroma = k_defaults.chroma; s_o.grain = k_defaults.grain; s_o.sharpen = k_defaults.sharpen;
++    s_o.filter = k_defaults.filter; s_o.filter_amt = k_defaults.filter_amt; s_o.contrast = k_defaults.contrast;
++    s_o.saturation = k_defaults.saturation; s_o.temperature = k_defaults.temperature; s_o.tint = k_defaults.tint;
++}
++
++void rsx_photo_open(int open, const char* src)
++{
++    if (!rsx_photo_enabled()) return;
++    open = open ? 1 : 0;
++    if (open == rsx_photo_active()) return;
++    if (open) {
++        char why[64];
++        if (!title_allows(why, sizeof why)) {
++            char m[160]; snprintf(m, sizeof m, "Photo mode is not available now%s%s", why[0] ? ": " : "", why);
++            toast(m); return;
++        }
++    }
++    LOCK();
++    if (!s_opts_init) { s_o = k_defaults; s_opts_init = 1; }
++    if (open) {
++        s_o.fov = 0; s_o.roll = 0;        /* the camera starts as the game's; the look stays from last time */
++        s_o.time_mode = 0; s_o.hide_hero = 0; s_o.hide_hud = 0;   /* the scene as the game left it, paused */
++        s_tab = T_CAMERA; s_sel[T_CAMERA] = 0;
++        s_cam.init = 0; s_cam.fov_init = 0; s_cam.view_ms = 0; s_cam.open_ms = now_ms();
++        memset(&s_in, 0, sizeof s_in);
++        s_ui_hidden = 0; s_rep_dir = 0;
++        s_toast[0] = 0;
++    }
++    UNLOCK();
++    if (!open) relative_mouse(0);
++    __atomic_store_n(&s_cap_req, 0, __ATOMIC_RELEASE);   /* a photo asked for is this session's */
++    __atomic_store_n(&s_active, open, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_req_open, 0, __ATOMIC_RELEASE);
++    fprintf(stderr, "[photo] photo mode %s (%s)%c", open ? "opened" : "closed", src ? src : "?", 10);
++    rsx_host_ui_photo_opened(open);
++}
++
++void rsx_photo_request_open(void)
++{
++    if (!rsx_photo_enabled() || rsx_photo_active()) return;
++    __atomic_store_n(&s_req_open, 1, __ATOMIC_RELEASE);
++}
++int rsx_photo_open_pending(void) { return __atomic_load_n(&s_req_open, __ATOMIC_ACQUIRE); }
++
++static int* opt_ptr(int id)
++{
++    switch (id) {
++    case P_SPEED: return &s_o.speed;     case P_FOV: return &s_o.fov;        case P_ROLL: return &s_o.roll;
++    case P_GRID: return &s_o.grid;       case P_EXPO: return &s_o.exposure;  case P_DOF: return &s_o.dof;
++    case P_FOCUS: return &s_o.focus;     case P_FOCUSW: return &s_o.focus_w; case P_BLUR: return &s_o.blur;
++    case P_VIGN: return &s_o.vignette;   case P_CHROMA: return &s_o.chroma;  case P_GRAIN: return &s_o.grain;
++    case P_SHARP: return &s_o.sharpen;   case P_FILTER: return &s_o.filter;  case P_FAMT: return &s_o.filter_amt;
++    case P_CONTRAST: return &s_o.contrast; case P_SAT: return &s_o.saturation; case P_TEMP: return &s_o.temperature;
++    case P_TINT: return &s_o.tint;       case P_ASPECT: return &s_o.aspect;  case P_BORDER: return &s_o.border;
++    case P_STAMP: return &s_o.stamp;     case P_STAMPPOS: return &s_o.stamp_pos; case P_TIME: return &s_o.time_mode;
++    case P_HERO: return &s_o.hide_hero;  case P_HUD: return &s_o.hide_hud;
++    default: return NULL;
++    }
++}
++static int opt_default(int id)
++{
++    ph_opts d = k_defaults;
++    LOCK(); const float gf = s_cam.game_fov; UNLOCK();
++    if (id == P_FOV) return (int)(gf + 0.5f);
++    int* p = opt_ptr(id);
++    if (!p) return 0;
++    return *(int*)((char*)&d + ((char*)p - (char*)&s_o));
++}
++
++/* The rows of tab `t`: indexes into k_prow. */
++static int tab_rows(int t, int* idx, int cap)
++{
++    const unsigned caps = __atomic_load_n(&s_caps, __ATOMIC_ACQUIRE);
++    int n = 0;
++    for (int i = 0; i < N_PROWS && n < cap; i++) {
++        if (k_prow[i].tab != t) continue;
++        if (k_prow[i].id == P_TIME && !(caps & RSX_PHOTO_CAP_TIME)) continue;
++        if (k_prow[i].id == P_HERO && !(caps & RSX_PHOTO_CAP_HERO)) continue;
++        idx[n++] = i;
++    }
++    return n;
++}
++static const ph_row* sel_row(void)
++{
++    int idx[16]; const int n = tab_rows(s_tab, idx, 16);
++    if (!n) return NULL;
++    if (s_sel[s_tab] < 0) s_sel[s_tab] = 0;
++    if (s_sel[s_tab] >= n) s_sel[s_tab] = n - 1;
++    return &k_prow[idx[s_sel[s_tab]]];
++}
++
++static void request_capture(void)
++{
++    if (__atomic_load_n(&s_saving, __ATOMIC_ACQUIRE) > 2) { toast("Still saving the last photos..."); return; }
++    __atomic_store_n(&s_cap_req, 1, __ATOMIC_RELEASE);
++}
++
++static void reset_camera(void) { LOCK(); s_cam.init = 0; s_o.roll = 0; s_o.fov = (int)(s_cam.game_fov + 0.5f); UNLOCK(); }
++
++/* Step the selected row (dir -1 / +1); `enter`: Enter / Cross on it. */
++static void row_step(const ph_row* r, int dir, int enter)
++{
++    if (!r) return;
++    if (r->kind == RK_ACTION) {
++        if (!enter) return;
++        switch (r->id) {
++        case P_TAKE: request_capture(); break;
++        case P_RESETCAM: reset_camera(); break;
++        case P_RESETLOOK: LOCK(); opts_reset_look(); UNLOCK(); break;
++        case P_LEAVE: rsx_photo_open(0, "Leave photo mode"); break;
++        default: break;
++        }
++        return;
++    }
++    if (enter && r->kind == RK_SLIDER) return;
++    LOCK();
++    int* p = opt_ptr(r->id);
++    if (p) {
++        if (r->kind == RK_ENUM) { const int n = r->hi - r->lo + 1; *p = r->lo + (((*p - r->lo) + (dir ? dir : 1)) % n + n) % n; }
++        else { *p += dir * r->step; if (*p < r->lo) *p = r->lo; if (*p > r->hi) *p = r->hi; }
++    }
++    UNLOCK();
++}
++
++static void move_row(int d)
++{
++    int idx[16]; const int n = tab_rows(s_tab, idx, 16);
++    if (n) s_sel[s_tab] = ((s_sel[s_tab] + d) % n + n) % n;
++}
++static void set_tab(int t) { s_tab = ((t % N_TABS) + N_TABS) % N_TABS; s_rep_dir = 0; }
++
++/* ---------------------------------------------------------------------------
++ * Input
++ * -------------------------------------------------------------------------*/
++static unsigned key_bit(SDL_Keycode k)
++{
++    switch (k) {
++    case SDLK_w: return KB_W; case SDLK_a: return KB_A; case SDLK_s: return KB_S; case SDLK_d: return KB_D;
++    case SDLK_q: return KB_Q; case SDLK_e: return KB_E; case SDLK_LSHIFT: case SDLK_RSHIFT: return KB_SHIFT;
++    case SDLK_LCTRL: case SDLK_RCTRL: return KB_CTRL; case SDLK_z: return KB_Z; case SDLK_x: return KB_X;
++    default: return 0;
++    }
++}
++
++static void relative_mouse(int on)
++{
++    const SDL_bool want = on ? SDL_TRUE : SDL_FALSE;
++    if (SDL_GetRelativeMouseMode() != want) SDL_SetRelativeMouseMode(want);
++}
++
++/* A row or tab under the mouse (window points). */
++static int mouse_hit(int wx, int wy, int* tab, int* row, int* on_value)
++{
++    LOCK();
++    const float x = (float)wx * s_hit.sx, y = (float)wy * s_hit.sy;
++    int t = -1, r = -1;
++    if (y >= (float)s_hit.tab_y0 && y < (float)s_hit.tab_y1)
++        for (int k = 0; k < N_TABS; k++) if (x >= (float)s_hit.tab_x0[k] && x < (float)s_hit.tab_x1[k]) t = k;
++    if (x >= (float)s_hit.x0 && x < (float)s_hit.x1)
++        for (int i = 0; i < s_hit.n; i++) if (y >= (float)s_hit.rows_y0[i] && y < (float)s_hit.rows_y1[i]) r = s_hit.row_idx[i];
++    if (on_value) *on_value = x >= (float)s_hit.val_x0 ? (x >= (float)(s_hit.val_x0 + s_hit.x1) * 0.5f ? 1 : -1) : 0;
++    const int in_panel = x >= (float)s_hit.px0 && x < (float)s_hit.px1 && y >= (float)s_hit.py0 && y < (float)s_hit.py1;
++    UNLOCK();
++    *tab = t; *row = r;
++    return in_panel && !s_ui_hidden;
++}
++
++int rsx_photo_event(const SDL_Event* e)
++{
++    if (!rsx_photo_enabled()) return 0;
++    if (!rsx_photo_active()) {
++        if (e->type == SDL_KEYDOWN && !e->key.repeat && e->key.keysym.sym == SDLK_F2) { rsx_photo_open(1, "F2"); return 1; }
++        return 0;
++    }
++    switch (e->type) {
++    case SDL_KEYDOWN: {
++        const SDL_Keycode k = e->key.keysym.sym;
++        if (k == SDLK_F11 || (k == SDLK_RETURN && (e->key.keysym.mod & KMOD_ALT))) return 0;   /* fullscreen: the overlay's */
++        s_last_pad = 0;
++        const unsigned b = key_bit(k);
++        if (b) { LOCK(); s_in.keys |= b; UNLOCK(); return 1; }
++        if (e->key.repeat && k != SDLK_UP && k != SDLK_DOWN) return 1;
++        switch (k) {
++        case SDLK_ESCAPE: case SDLK_F2: rsx_photo_open(0, k == SDLK_F2 ? "F2" : "Esc"); break;
++        case SDLK_h: s_ui_hidden = !s_ui_hidden; s_hidden_ms = now_ms(); break;
++        case SDLK_p: case SDLK_F12: request_capture(); break;
++        case SDLK_r: reset_camera(); break;
++        case SDLK_TAB: set_tab(s_tab + ((e->key.keysym.mod & KMOD_SHIFT) ? -1 : 1)); break;
++        case SDLK_PAGEUP: case SDLK_LEFTBRACKET: set_tab(s_tab - 1); break;
++        case SDLK_PAGEDOWN: case SDLK_RIGHTBRACKET: set_tab(s_tab + 1); break;
++        case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5: set_tab((int)(k - SDLK_1)); break;
++        case SDLK_UP: move_row(-1); break;
++        case SDLK_DOWN: move_row(+1); break;
++        case SDLK_LEFT: case SDLK_RIGHT: {
++            const int d = k == SDLK_LEFT ? -1 : 1;
++            row_step(sel_row(), d, 0); start_repeat(d, 1, (int)e->key.keysym.scancode, 0);
++            break; }
++        case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE: row_step(sel_row(), +1, 1); break;
++        case SDLK_BACKSPACE: case SDLK_DELETE: {
++            const ph_row* r = sel_row();
++            if (r && r->kind != RK_ACTION) { const int d = opt_default(r->id); LOCK(); int* p = opt_ptr(r->id); if (p) *p = d; UNLOCK(); }
++            break; }
++        default: break;
++        }
++        return 1; }
++    case SDL_KEYUP: {
++        const unsigned b = key_bit(e->key.keysym.sym);
++        if (b) { LOCK(); s_in.keys &= ~b; UNLOCK(); }
++        if (e->key.keysym.sym == SDLK_LEFT || e->key.keysym.sym == SDLK_RIGHT) s_rep_dir = 0;
++        return 1; }
++    case SDL_CONTROLLERBUTTONDOWN: {
++        s_last_pad = 1;
++        switch (e->cbutton.button) {
++        case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_GUIDE: case SDL_CONTROLLER_BUTTON_TOUCHPAD:
++        case SDL_CONTROLLER_BUTTON_START:
++            rsx_photo_open(0, "controller"); break;
++        case SDL_CONTROLLER_BUTTON_X: request_capture(); break;
++        case SDL_CONTROLLER_BUTTON_Y: s_ui_hidden = !s_ui_hidden; s_hidden_ms = now_ms(); break;
++        case SDL_CONTROLLER_BUTTON_A: row_step(sel_row(), +1, 1); break;
++        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: set_tab(s_tab - 1); break;
++        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: set_tab(s_tab + 1); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_UP: move_row(-1); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: move_row(+1); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: {
++            const int d = e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1;
++            row_step(sel_row(), d, 0); start_repeat(d, 2, e->cbutton.button, (int)e->cbutton.which);
++            break; }
++        case SDL_CONTROLLER_BUTTON_LEFTSTICK: LOCK(); s_in.l3 = 1; UNLOCK(); break;
++        case SDL_CONTROLLER_BUTTON_RIGHTSTICK: reset_camera(); break;
++        default: break;
++        }
++        return 1; }
++    case SDL_CONTROLLERBUTTONUP:
++        if (e->cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK) { LOCK(); s_in.l3 = 0; UNLOCK(); }
++        if (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) s_rep_dir = 0;
++        return 1;
++    case SDL_CONTROLLERAXISMOTION: {
++        const int v = e->caxis.value;
++        LOCK();
++        switch (e->caxis.axis) {
++        case SDL_CONTROLLER_AXIS_LEFTX: s_in.lx = v; break;
++        case SDL_CONTROLLER_AXIS_LEFTY: s_in.ly = v; break;
++        case SDL_CONTROLLER_AXIS_RIGHTX: s_in.rx = v; break;
++        case SDL_CONTROLLER_AXIS_RIGHTY: s_in.ry = v; break;
++        case SDL_CONTROLLER_AXIS_TRIGGERLEFT: s_in.lt = v; break;
++        case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: s_in.rt = v; break;
++        default: break;
++        }
++        UNLOCK();
++        if (abs(v) > 12000) s_last_pad = 1;
++        return 1; }
++    case SDL_MOUSEMOTION:
++        if (e->motion.which == SDL_TOUCH_MOUSEID) return 1;
++        if (SDL_GetRelativeMouseMode()) { LOCK(); s_in.mdx += e->motion.xrel; s_in.mdy += e->motion.yrel; UNLOCK(); return 1; }
++        {   int t, r;
++            if (mouse_hit(e->motion.x, e->motion.y, &t, &r, NULL) && r >= 0) {
++                int idx[16]; const int n = tab_rows(s_tab, idx, 16);
++                for (int i = 0; i < n; i++) if (idx[i] == r) s_sel[s_tab] = i;
++            } }
++        return 1;
++    case SDL_MOUSEBUTTONDOWN:
++        if (e->button.which == SDL_TOUCH_MOUSEID) return 1;
++        s_last_pad = 0;
++        if (e->button.button == SDL_BUTTON_RIGHT) { LOCK(); s_in.keys |= KB_RMB; s_in.mdx = s_in.mdy = 0; UNLOCK(); relative_mouse(1); return 1; }
++        if (e->button.button == SDL_BUTTON_LEFT) {
++            int t, r, v;
++            if (!mouse_hit(e->button.x, e->button.y, &t, &r, &v)) return 1;
++            if (t >= 0) { set_tab(t); return 1; }
++            if (r >= 0) {
++                int idx[16]; const int n = tab_rows(s_tab, idx, 16);
++                for (int i = 0; i < n; i++) if (idx[i] == r) s_sel[s_tab] = i;
++                const ph_row* row = &k_prow[r];
++                if (row->kind == RK_ACTION) row_step(row, +1, 1);
++                else if (v) row_step(row, v, 0);
++                else if (row->kind == RK_ENUM) row_step(row, +1, 0);
++            }
++        }
++        return 1;
++    case SDL_MOUSEBUTTONUP:
++        if (e->button.button == SDL_BUTTON_RIGHT) { LOCK(); s_in.keys &= ~KB_RMB; UNLOCK(); relative_mouse(0); }
++        return 1;
++    case SDL_MOUSEWHEEL: {
++        int x = 0, y = 0, t, r, v;
++        SDL_GetMouseState(&x, &y);
++        if (!SDL_GetRelativeMouseMode() && mouse_hit(x, y, &t, &r, &v) && r >= 0) {
++            const ph_row* row = &k_prow[r];
++            if (row->kind != RK_ACTION && e->wheel.y) row_step(row, e->wheel.y > 0 ? 1 : -1, 0);
++            return 1;
++        }
++        LOCK(); s_in.wheel += e->wheel.y; UNLOCK();
++        return 1; }
++    case SDL_WINDOWEVENT:
++        if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
++            LOCK(); memset(&s_in, 0, sizeof s_in); UNLOCK();
++            relative_mouse(0); s_rep_dir = 0;
++        }
++        return 0;   /* the overlay sees window events too */
++    default:
++        return 0;
++    }
++}
++
++/* rsx_host_ui.c's test hook ("hold <ms> <key>") holds keys for the camera too. */
++int rsx_host_ui_test_key(int key);
++
++void rsx_photo_pump(void)
++{
++    if (!rsx_photo_enabled()) return;
++    if (__atomic_load_n(&s_req_open, __ATOMIC_ACQUIRE)) rsx_photo_open(1, "Select + R3");
++    if (!rsx_photo_active()) return;
++    /* Hold to repeat on the panel: after 0.35 s, 16 steps a second, 40 after 1.5 s. */
++    if (s_rep_dir) {
++        int held = 0;
++        if (s_rep_src == 1) { int nk = 0; const Uint8* ks = SDL_GetKeyboardState(&nk); held = ks && s_rep_code < nk && ks[s_rep_code]; }
++        else if (s_rep_src == 2) { SDL_GameController* gc = SDL_GameControllerFromInstanceID((SDL_JoystickID)s_rep_pad);
++                                   held = gc && SDL_GameControllerGetButton(gc, (SDL_GameControllerButton)s_rep_code); }
++        const unsigned long long t = now_ms();
++        if (!held) s_rep_dir = 0;
++        else if (t >= s_rep_next) {
++            const ph_row* r = sel_row();
++            if (r && r->kind == RK_SLIDER) row_step(r, s_rep_dir, 0);
++            s_rep_next = t + (t - s_rep_t0 > 1500 ? 25 : 60);   /* faster the longer it is held */
++        }
++    }
++    {   /* test keys (agent runs): the camera's keys, held for a while */
++        static const struct { int sc; unsigned bit; } tk[] = {
++            { SDL_SCANCODE_W, KB_W }, { SDL_SCANCODE_A, KB_A }, { SDL_SCANCODE_S, KB_S }, { SDL_SCANCODE_D, KB_D },
++            { SDL_SCANCODE_Q, KB_Q }, { SDL_SCANCODE_E, KB_E } };
++        static unsigned held;
++        unsigned now_held = 0;
++        if (rsx_host_ui_test_key(-1))
++            for (int i = 0; i < N_OF(tk); i++) if (rsx_host_ui_test_key(tk[i].sc)) now_held |= tk[i].bit;
++        if (now_held != held) {
++            LOCK(); s_in.keys = (s_in.keys & ~held) | now_held; UNLOCK();
++            held = now_held;
++        }
++    }
++    {   /* the free camera needs the title's hook: say so when it never comes */
++        LOCK();
++        const unsigned long long t = now_ms(), vm = s_cam.view_ms, om = s_cam.open_ms;
++        UNLOCK();
++        static unsigned long long said;
++        if (!vm && om && t - om > 1500 && said != om) {
++            said = om;
++            toast("The free camera is not available in this version of the game");
++        }
++    }
++    /* Photo mode closes when the game leaves play (a load, a movie). */
++    if (!title_allows(NULL, 0)) rsx_photo_open(0, "the game left play");
++}
++
++/* ---------------------------------------------------------------------------
++ * The photo pass and the capture
++ * -------------------------------------------------------------------------*/
++int rsx_photo_pass(float par[24], int gw, int gh, int crop[4])
++{
++    if (!rsx_photo_active() || gw <= 0 || gh <= 0) return 0;
++    LOCK();
++    const ph_opts o = s_o;
++    UNLOCK();
++    /* The crop: the frame's aspect inside the picture. */
++    float cw = (float)gw, ch = (float)gh;
++    const float want = o.aspect > 0 && o.aspect < N_OF(k_aspect_val) ? k_aspect_val[o.aspect] : 0.0f;
++    if (want > 0.0f) {
++        if ((float)gw / (float)gh > want) cw = (float)gh * want; else ch = (float)gw / want;
++    }
++    crop[2] = (int)(cw + 0.5f); crop[3] = (int)(ch + 0.5f);
++    crop[0] = (gw - crop[2]) / 2; crop[1] = (gh - crop[3]) / 2;
++    memset(par, 0, 24 * sizeof(float));
++    par[0] = exp2f((float)o.exposure / 10.0f);
++    par[1] = 1.0f + (float)o.contrast / 100.0f;
++    par[2] = 1.0f + (float)o.saturation / 100.0f;
++    par[3] = (float)o.filter;
++    par[4] = (float)o.filter_amt / 100.0f;
++    par[5] = (float)o.temperature / 50.0f;
++    par[6] = (float)o.tint / 50.0f;
++    par[7] = (float)o.vignette / 100.0f;
++    par[8] = (float)o.grain / 100.0f;
++    par[9] = (float)o.chroma / 100.0f;
++    par[10] = (float)o.dof;
++    par[11] = (float)o.blur / 100.0f;
++    par[12] = (float)o.focus / 100.0f;
++    par[13] = 0.04f + (float)o.focus_w / 100.0f * 0.8f;
++    par[14] = (float)crop[0] / (float)gw;
++    par[15] = (float)crop[1] / (float)gh;
++    par[16] = (float)(crop[0] + crop[2]) / (float)gw;
++    par[17] = (float)(crop[1] + crop[3]) / (float)gh;
++    par[18] = (float)fmod(now_s(), 1000.0);
++    par[19] = (float)o.sharpen / 100.0f;
++    par[20] = (float)crop[2] / (float)crop[3];
++    par[21] = (float)gw; par[22] = (float)gh;
++    return 1;
++}
++
++/* The pass reports the view (where the game's picture is in the window) so
++ * the panel and the decorations can find the frame. */
++void rsx_photo_set_view(const int view[4], const int crop[4])
++{
++    LOCK();
++    for (int i = 0; i < 4; i++) s_view[i] = view[i];
++    s_crop[0] = view[0] + crop[0]; s_crop[1] = view[1] + crop[1]; s_crop[2] = crop[2]; s_crop[3] = crop[3];
++    UNLOCK();
++}
++
++int rsx_photo_take_request(void)
++{
++    if (!rsx_photo_active()) { __atomic_store_n(&s_cap_req, 0, __ATOMIC_RELEASE); return 0; }
++    if (!__atomic_exchange_n(&s_cap_req, 0, __ATOMIC_ACQ_REL)) return 0;
++    LOCK(); s_flash_ms = now_ms(); UNLOCK();
++    return 1;
++}
++
++static void photo_dir(char* out, size_t n)
++{
++    const char* e = getenv("RACACIT_PHOTO_DIR");
++    if (e && *e) { snprintf(out, n, "%s", e); return; }
++    /* Beside the launcher's data folder (<game>\data\settings.txt -> <game>\photos),
++     * else beside the settings file, else in the working folder. */
++    const char* s = getenv("RACACIT_SETTINGS_FILE");
++    if (s && *s) {
++        snprintf(out, n, "%s", s);
++        char* cut = NULL;
++        for (char* p = out; *p; p++) if (*p == '/' || *p == '\\') cut = p;
++        if (cut) {
++            *cut = 0;
++            char* up = NULL;
++            for (char* p = out; *p; p++) if (*p == '/' || *p == '\\') up = p;
++            if (up) {
++                char last[8] = { 0 };
++                for (int i = 0; i < 7 && up[1 + i]; i++) last[i] = (char)(up[1 + i] | 0x20);
++                if (!strcmp(last, "data")) cut = up;
++            }
++            snprintf(cut, n - (size_t)(cut - out), "/photos");
++            return;
++        }
++    }
++    snprintf(out, n, "photos");
++}
++
++static void local_tm(struct tm* out)
++{
++    const time_t t = time(NULL);
++#if defined(_MSC_VER)
++    localtime_s(out, &t);
++#elif defined(_WIN32)
++    const struct tm* p = localtime(&t);   /* per thread in the Windows C runtime */
++    if (p) *out = *p; else memset(out, 0, sizeof *out);
++#else
++    localtime_r(&t, out);
++#endif
++}
++
++static FILE* fopen_utf8(const char* path, const char* mode)
++{
++#ifdef _WIN32
++    wchar_t wp[1024], wm[8];
++    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1024) > 0 && MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 8) > 0)
++        return _wfopen(wp, wm);
++#endif
++    return fopen(path, mode);
++}
++static void make_dir(const char* path)
++{
++#ifdef _WIN32
++    wchar_t wp[1024];
++    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 1024) > 0) CreateDirectoryW(wp, NULL);
++#else
++    mkdir(path, 0755);
++#endif
++}
++
++typedef struct { unsigned char* rgb; int w, h; char path[600], shown[200]; } ph_job;
++static void png_out(void* ctx, void* data, int size) { fwrite(data, 1, (size_t)size, (FILE*)ctx); }
++static int SDLCALL save_thread(void* p)
++{
++    ph_job* j = (ph_job*)p;
++    FILE* f = fopen_utf8(j->path, "wb");
++    int ok = 0;
++    if (f) {
++        ok = stbi_write_png_to_func(png_out, f, j->w, j->h, 3, j->rgb, j->w * 3) != 0;
++        ok = fclose(f) == 0 && ok;
++    }
++    char m[260];
++    if (ok) snprintf(m, sizeof m, "Photo saved: %s", j->shown);
++    else snprintf(m, sizeof m, "Could not save the photo (%s)", j->path);
++    toast(m);
++    free(j->rgb); free(j);
++    __atomic_fetch_sub(&s_saving, 1, __ATOMIC_ACQ_REL);
++    return 0;
++}
++
++void rsx_photo_save(const unsigned char* rgba, int w, int h, int stride, const int crop[4])
++{
++    int x0 = crop[0], y0 = crop[1], cw = crop[2], ch = crop[3];
++    if (x0 < 0) { cw += x0; x0 = 0; }
++    if (y0 < 0) { ch += y0; y0 = 0; }
++    if (x0 + cw > w) cw = w - x0;
++    if (y0 + ch > h) ch = h - y0;
++    if (cw <= 0 || ch <= 0) { toast("Could not save the photo (empty frame)"); return; }
++    ph_job* j = (ph_job*)calloc(1, sizeof *j);
++    if (!j) return;
++    j->rgb = (unsigned char*)malloc((size_t)cw * (size_t)ch * 3);
++    if (!j->rgb) { free(j); return; }
++    for (int y = 0; y < ch; y++) {
++        const unsigned char* s = rgba + (size_t)(y0 + y) * (size_t)stride + (size_t)x0 * 4;
++        unsigned char* d = j->rgb + (size_t)y * (size_t)cw * 3;
++        for (int x = 0; x < cw; x++) { d[x * 3] = s[x * 4]; d[x * 3 + 1] = s[x * 4 + 1]; d[x * 3 + 2] = s[x * 4 + 2]; }
++    }
++    j->w = cw; j->h = ch;
++    char dir[480]; photo_dir(dir, sizeof dir);
++    make_dir(dir);
++    struct tm tmv; local_tm(&tmv);
++    char name[64];
++    snprintf(name, sizeof name, "RACiT_%04d%02d%02d_%02d%02d%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
++             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
++    static char last[64]; static int seq;
++    if (!strcmp(last, name)) seq++; else { seq = 0; snprintf(last, sizeof last, "%s", name); }
++    char file[96];
++    if (seq) snprintf(file, sizeof file, "%s_%d.png", name, seq + 1); else snprintf(file, sizeof file, "%s.png", name);
++    snprintf(j->path, sizeof j->path, "%s/%s", dir, file);
++    {   /* the folder's own name, as it really is (RACACIT_PHOTO_DIR may move it) */
++        const char* leaf = dir;
++        for (const char* p = dir; *p; p++) if ((*p == '/' || *p == '\\') && p[1]) leaf = p + 1;
++        int ln = (int)strlen(leaf);
++        while (ln > 0 && (leaf[ln - 1] == '/' || leaf[ln - 1] == '\\')) ln--;
++        snprintf(j->shown, sizeof j->shown, "%.*s/%s (%dx%d)", ln, leaf, file, cw, ch);
++    }
++    __atomic_fetch_add(&s_saving, 1, __ATOMIC_ACQ_REL);
++    SDL_Thread* th = SDL_CreateThread(save_thread, "photo save", j);
++    if (th) SDL_DetachThread(th);
++    else save_thread(j);
++}
++
++/* ---------------------------------------------------------------------------
++ * The overlay
++ * -------------------------------------------------------------------------*/
++typedef struct { rsx_ui_vtx* v; int n, cap; const rsx_ui_font* f; float aw, ah; } po;
++static uint32_t rgba(int r, int g, int b, int a) { return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24); }
++static void pq(po* o, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t c)
++{
++    if (o->n + 6 > o->cap) return;
++    rsx_ui_vtx* v = o->v + o->n;
++    v[0] = (rsx_ui_vtx){ x0, y0, u0, v0, c }; v[1] = (rsx_ui_vtx){ x1, y0, u1, v0, c };
++    v[2] = (rsx_ui_vtx){ x1, y1, u1, v1, c }; v[3] = v[0]; v[4] = v[2];
++    v[5] = (rsx_ui_vtx){ x0, y1, u0, v1, c };
++    o->n += 6;
++}
++static void prect(po* o, float x0, float y0, float x1, float y1, uint32_t c)
++{
++    const float u = 2.0f / o->aw, v = 2.0f / o->ah;
++    pq(o, x0, y0, x1, y1, u, v, u, v, c);
++}
++static float ptw(const rsx_ui_font* f, const char* s)
++{
++    float w = 0.0f;
++    for (; *s; s++) { const unsigned c = (unsigned char)*s; if (c >= 32 && c < 127) w += (float)f->g[c - 32].adv; }
++    return w;
++}
++static void ptext(po* o, float x, float y, const char* s, uint32_t c)
++{
++    const rsx_ui_font* f = o->f;
++    const float iw = 1.0f / o->aw, ih = 1.0f / o->ah;
++    for (; *s; s++) {
++        const unsigned ch = (unsigned char)*s;
++        if (ch < 32 || ch >= 127) continue;
++        const rsx_ui_glyph* g = &f->g[ch - 32];
++        if (ch != ' ')
++            pq(o, x + g->xoff, y, x + g->xoff + g->w, y + g->h, g->x * iw, g->y * ih, (g->x + g->w) * iw, (g->y + g->h) * ih, c);
++        x += (float)g->adv;
++    }
++}
++static void ptext_shadow(po* o, float x, float y, const char* s, uint32_t c)
++{
++    const float d = o->f->px > 24 ? 2.0f : 1.0f;
++    ptext(o, x + d, y + d, s, rgba(0, 0, 0, (int)((c >> 24) * 0.7f)));
++    ptext(o, x, y, s, c);
++}
++static void pline(po* o, float x0, float y0, float x1, float y1, float th, uint32_t c)
++{
++    if (fabsf(x1 - x0) < 0.5f || fabsf(y1 - y0) < 0.5f) { prect(o, fminf(x0, x1) - th * 0.5f, fminf(y0, y1) - th * 0.5f,
++                                                              fmaxf(x0, x1) + th * 0.5f, fmaxf(y0, y1) + th * 0.5f, c); return; }
++    /* a diagonal: short steps */
++    const int n = (int)(fmaxf(fabsf(x1 - x0), fabsf(y1 - y0)) / (th * 1.5f)) + 1;
++    for (int i = 0; i < n; i++) {
++        const float t0 = (float)i / (float)n, t1 = (float)(i + 1) / (float)n;
++        const float ax = x0 + (x1 - x0) * t0, ay = y0 + (y1 - y0) * t0, bx = x0 + (x1 - x0) * t1, by = y0 + (y1 - y0) * t1;
++        prect(o, fminf(ax, bx) - th * 0.5f, fminf(ay, by) - th * 0.5f, fmaxf(ax, bx) + th * 0.5f, fmaxf(ay, by) + th * 0.5f, c);
++    }
++}
++
++static const char* pad_name(int which)
++{
++    /* 0 photo, 1 hide, 2 leave, 3 select, 4 pages */
++    static const char* const k[3][5] = {
++        { "Square", "Triangle", "Circle", "Cross", "L1 R1" },
++        { "X",      "Y",        "B",      "A",     "LB RB" },
++        { "Y",      "X",        "A",      "B",     "L R" },
++    };
++    const int f = g_racacit_pad_family;
++    return k[f == 1 ? 1 : f == 2 ? 2 : 0][which];
++}
++
++static void value_str(const ph_row* r, const ph_opts* o, char* b, size_t n)
++{
++    const int* p;
++    switch (r->id) {
++    case P_FOV: snprintf(b, n, "%d deg", o->fov); return;
++    case P_ROLL: snprintf(b, n, "%+d deg", o->roll); return;
++    case P_EXPO: snprintf(b, n, "%+.1f EV", (double)o->exposure / 10.0); return;
++    default: break;
++    }
++    p = (const int*)((const char*)o + ((char*)opt_ptr(r->id) - (char*)&s_o));
++    if (r->kind == RK_ENUM && r->names) snprintf(b, n, "%s", r->names[*p - r->lo]);
++    else if (r->id == P_CONTRAST || r->id == P_SAT || r->id == P_TEMP || r->id == P_TINT) snprintf(b, n, "%+d", *p);
++    else snprintf(b, n, "%d", *p);
++}
++
++/* The decorations the photo holds: border and stamp, inside the crop. */
++static void decorations(po* o, const ph_opts* op, const int c[4])
++{
++    const float x0 = (float)c[0], y0 = (float)c[1], x1 = (float)(c[0] + c[2]), y1 = (float)(c[1] + c[3]);
++    const float m = fminf((float)c[2], (float)c[3]);
++    const uint32_t white = rgba(244, 241, 234, 255), black = rgba(8, 8, 10, 255);
++    float sx0 = x0, sy0 = y0, sx1 = x1, sy1 = y1;   /* the picture's area left inside the border (the stamp goes there) */
++    int stamp_dark = 0;
++    switch (op->border) {
++    case 1: {   /* thin white line, inset */
++        const float in = m * 0.035f, th = fmaxf(2.0f, m * 0.006f);
++        prect(o, x0 + in, y0 + in, x1 - in, y0 + in + th, white); prect(o, x0 + in, y1 - in - th, x1 - in, y1 - in, white);
++        prect(o, x0 + in, y0 + in, x0 + in + th, y1 - in, white); prect(o, x1 - in - th, y0 + in, x1 - in, y1 - in, white);
++        sx0 += in; sy0 += in; sx1 -= in; sy1 -= in;
++        break; }
++    case 2: {   /* polaroid: white margins, a deep one below */
++        const float s = m * 0.045f, b = m * 0.16f;
++        prect(o, x0, y0, x1, y0 + s, white); prect(o, x0, y1 - b, x1, y1, white);
++        prect(o, x0, y0 + s, x0 + s, y1 - b, white); prect(o, x1 - s, y0 + s, x1, y1 - b, white);
++        sx0 = x0; sx1 = x1; sy0 = y1 - b; sy1 = y1; stamp_dark = 1;
++        break; }
++    case 3: {   /* black mat */
++        const float s = m * 0.04f;
++        prect(o, x0, y0, x1, y0 + s, black); prect(o, x0, y1 - s, x1, y1, black);
++        prect(o, x0, y0 + s, x0 + s, y1 - s, black); prect(o, x1 - s, y0 + s, x1, y1 - s, black);
++        sx0 += s; sy0 += s; sx1 -= s; sy1 -= s;
++        break; }
++    case 4: {   /* film strip: black bands with sprocket holes, and the edge print */
++        const float band = m * 0.11f, hole_h = band * 0.36f, hole_w = band * 0.26f, pitch = band * 0.52f;
++        prect(o, x0, y0, x1, y0 + band, black); prect(o, x0, y1 - band, x1, y1, black);
++        for (float x = x0 + pitch * 0.4f; x + hole_w < x1; x += pitch) {
++            prect(o, x, y0 + band * 0.32f, x + hole_w, y0 + band * 0.32f + hole_h, rgba(214, 208, 196, 255));
++            prect(o, x, y1 - band * 0.32f - hole_h, x + hole_w, y1 - band * 0.32f, rgba(214, 208, 196, 255));
++        }
++        const char* print = "RACiT 400   >  24";
++        ptext(o, x0 + m * 0.03f, y0 + band + (float)o->f->line_h * 0.15f, print, rgba(255, 150, 40, 200));
++        sy0 += band; sy1 -= band;
++        break; }
++    case 5: {   /* gallery: wide white mat and a thin dark line */
++        const float s = m * 0.07f, th = fmaxf(1.5f, m * 0.003f);
++        prect(o, x0, y0, x1, y0 + s, white); prect(o, x0, y1 - s, x1, y1, white);
++        prect(o, x0, y0 + s, x0 + s, y1 - s, white); prect(o, x1 - s, y0 + s, x1, y1 - s, white);
++        const uint32_t ln = rgba(60, 58, 54, 255);
++        prect(o, x0 + s - th, y0 + s - th, x1 - s + th, y0 + s, ln); prect(o, x0 + s - th, y1 - s, x1 - s + th, y1 - s + th, ln);
++        prect(o, x0 + s - th, y0 + s, x0 + s, y1 - s, ln); prect(o, x1 - s, y0 + s, x1 - s + th, y1 - s, ln);
++        sx0 += s; sy0 += s; sx1 -= s; sy1 -= s;
++        break; }
++    default: break;
++    }
++    if (!op->stamp) return;
++    char date[32] = "";
++    { struct tm tmv; local_tm(&tmv);
++      static const char* const mon[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
++      snprintf(date, sizeof date, "%d %s %d", tmv.tm_mday, mon[tmv.tm_mon], tmv.tm_year + 1900); }
++    const rsx_ui_font* f = o->f;
++    const float lh = (float)f->line_h, pad = lh * 0.6f;
++    const char* name = "RACiT";
++    const float nw = (op->stamp & 1) ? ptw(f, name) : 0.0f, dw = (op->stamp & 2) ? ptw(f, date) : 0.0f;
++    const float gap = (nw > 0.0f && dw > 0.0f) ? lh * 0.6f : 0.0f;
++    const float w = nw + gap + dw;
++    float x, y;
++    if (op->border == 2) {   /* on the polaroid's bottom margin, centred */
++        x = (sx0 + sx1 - w) * 0.5f; y = (sy0 + sy1 - lh) * 0.5f;
++    } else {
++        const int right = op->stamp_pos == 0 || op->stamp_pos == 2, bottom = op->stamp_pos < 2;
++        x = right ? sx1 - pad - w : sx0 + pad;
++        y = bottom ? sy1 - pad - lh : sy0 + pad;
++    }
++    const uint32_t tc = stamp_dark ? rgba(46, 44, 40, 255) : rgba(255, 255, 255, 235);
++    if (op->stamp & 1) {
++        if (stamp_dark) ptext(o, x, y, name, rgba(214, 110, 24, 255));
++        else ptext_shadow(o, x, y, name, rgba(255, 168, 64, 245));
++        prect(o, x, y + lh * 0.98f, x + nw, y + lh * 0.98f + fmaxf(2.0f, lh * 0.07f), stamp_dark ? rgba(214, 110, 24, 255) : rgba(255, 168, 64, 230));
++    }
++    if (op->stamp & 2) {
++        if (stamp_dark) ptext(o, x + nw + gap, y, date, tc); else ptext_shadow(o, x + nw + gap, y, date, tc);
++    }
++}
++
++static void grid(po* o, int mode, const int c[4])
++{
++    const float x0 = (float)c[0], y0 = (float)c[1], w = (float)c[2], h = (float)c[3];
++    const uint32_t col = rgba(255, 255, 255, 110);
++    const float th = fmaxf(1.0f, h / 720.0f);
++    if (mode == 1) {
++        for (int k = 1; k < 3; k++) {
++            pline(o, x0 + w * k / 3.0f, y0, x0 + w * k / 3.0f, y0 + h, th, col);
++            pline(o, x0, y0 + h * k / 3.0f, x0 + w, y0 + h * k / 3.0f, th, col);
++        }
++    } else if (mode == 2) {
++        pline(o, x0 + w * 0.5f, y0, x0 + w * 0.5f, y0 + h, th, col);
++        pline(o, x0, y0 + h * 0.5f, x0 + w, y0 + h * 0.5f, th, col);
++        const float s = h * 0.03f;
++        prect(o, x0 + w * 0.5f - s, y0 + h * 0.5f - th, x0 + w * 0.5f + s, y0 + h * 0.5f + th, rgba(255, 170, 60, 200));
++    } else if (mode == 3) {
++        pline(o, x0, y0, x0 + w, y0 + h, th, col);
++        pline(o, x0 + w, y0, x0, y0 + h, th, col);
++        pline(o, x0, y0 + h * 0.5f, x0 + w, y0 + h * 0.5f, th, rgba(255, 255, 255, 60));
++    }
++}
++
++int rsx_photo_visible(void)
++{
++    if (rsx_photo_active()) return 1;
++    LOCK(); const int t = s_toast[0] && now_ms() - s_toast_ms < 4000; UNLOCK();
++    return t;
++}
++
++static void toast_build(po* o, int sw, int sh)
++{
++    LOCK();
++    char msg[200]; snprintf(msg, sizeof msg, "%s", s_toast);
++    const unsigned long long age = now_ms() - s_toast_ms;
++    UNLOCK();
++    if (!msg[0] || age > 4000) return;
++    const rsx_ui_font* f = o->f;
++    const float lh = (float)f->line_h, pad = lh * 0.55f;
++    const float a = age > 3400 ? (float)(4000 - age) / 600.0f : 1.0f;
++    const float w = ptw(f, msg) + pad * 2.0f;
++    const float x0 = ((float)sw - w) * 0.5f, y0 = (float)sh * 0.06f;
++    prect(o, x0, y0, x0 + w, y0 + lh + pad * 1.4f, rgba(16, 18, 26, (int)(225 * a)));
++    prect(o, x0, y0, x0 + fmaxf(3.0f, lh * 0.12f), y0 + lh + pad * 1.4f, rgba(242, 140, 40, (int)(255 * a)));
++    ptext(o, x0 + pad, y0 + pad * 0.7f, msg, rgba(235, 235, 240, (int)(255 * a)));
++}
++
++int rsx_photo_build(const rsx_ui_font* f, float atlas_w, float atlas_h, int sw, int sh,
++                    rsx_ui_vtx* out, int cap, int for_capture)
++{
++    po o = { out, 0, cap, f, atlas_w, atlas_h };
++    if (!f || !f->pixels) return 0;
++    if (!rsx_photo_active()) { if (!for_capture) toast_build(&o, sw, sh); return o.n; }
++    LOCK();
++    const ph_opts op = s_o;
++    int crop[4]; for (int i = 0; i < 4; i++) crop[i] = s_crop[i];
++    const unsigned long long flash = s_flash_ms;
++    UNLOCK();
++    if (crop[2] <= 0 || crop[3] <= 0) { crop[0] = 0; crop[1] = 0; crop[2] = sw; crop[3] = sh; }
++    decorations(&o, &op, crop);
++    if (for_capture) return o.n;
++
++    const unsigned long long t = now_ms();
++    if (op.grid && !s_ui_hidden) grid(&o, op.grid, crop);
++    if (flash && t - flash < 300) {   /* the shutter */
++        const float a = 1.0f - (float)(t - flash) / 300.0f;
++        prect(&o, 0, 0, (float)sw, (float)sh, rgba(255, 255, 255, (int)(230 * a * a)));
++    }
++    toast_build(&o, sw, sh);
++
++    const float px = (float)f->px, lh = (float)f->line_h;
++    const float pad = px * 0.9f;
++    if (s_ui_hidden) {
++        if (t - s_hidden_ms < 2500) {
++            char hint[96];
++            snprintf(hint, sizeof hint, "%s  show the panel", s_last_pad ? pad_name(1) : "H");
++            const float a = t - s_hidden_ms > 1800 ? (float)(2500 - (t - s_hidden_ms)) / 700.0f : 1.0f;
++            ptext_shadow(&o, pad, (float)sh - lh - pad, hint, rgba(235, 235, 240, (int)(220 * a)));
++        }
++        LOCK(); s_hit.n = 0; s_hit.px0 = s_hit.px1 = 0; UNLOCK();
++        return o.n;
++    }
++
++    /* The panel: left side, tabs on top, rows, the selected row's help, controls. */
++    int idx[16]; const int nrows = tab_rows(s_tab, idx, 16);
++    if (s_sel[s_tab] >= nrows) s_sel[s_tab] = nrows - 1;
++    int maxrows = 0;
++    for (int tb = 0; tb < N_TABS; tb++) { int ii[16]; const int k = tab_rows(tb, ii, 16); if (k > maxrows) maxrows = k; }
++    const float row_h = lh * 1.42f;
++    enum { N_FOOT = 4 };
++    char foot[N_FOOT][128];
++    if (s_last_pad) {
++        snprintf(foot[0], sizeof foot[0], "Left stick  fly     Right stick  look");
++        snprintf(foot[1], sizeof foot[1], "LT RT  down / up     L3  fast     %s  page", pad_name(4));
++        snprintf(foot[2], sizeof foot[2], "%s  photo     %s  hide panel", pad_name(0), pad_name(1));
++        snprintf(foot[3], sizeof foot[3], "R3  reset camera     %s  leave", pad_name(2));
++    } else {
++        snprintf(foot[0], sizeof foot[0], "WASD  fly     Q E  down / up     Shift  fast");
++        snprintf(foot[1], sizeof foot[1], "Right mouse  look     Wheel  zoom     Z X  roll");
++        snprintf(foot[2], sizeof foot[2], "Arrows  change     Tab  page     P  photo");
++        snprintf(foot[3], sizeof foot[3], "H  hide panel     R  reset     Esc  leave");
++    }
++    float pw = px * 22.0f;
++    { float tw = pad * 2.0f; for (int k = 0; k < N_TABS; k++) tw += ptw(f, k_tab_names[k]) + px * 1.2f;
++      if (pw < tw) pw = tw; }
++    for (int k = 0; k < N_FOOT; k++) { const float fw = ptw(f, foot[k]) + pad * 2.0f; if (pw < fw) pw = fw; }
++    if (pw > (float)sw * 0.46f) pw = (float)sw * 0.46f;
++    const float title_h = lh * 1.7f, tabs_h = lh * 1.6f, help_h = lh * 1.5f, foot_h = lh * (1.1f * N_FOOT + 0.3f);
++    const float ph = pad * 0.6f + title_h + tabs_h + row_h * (float)maxrows + help_h + foot_h + pad * 0.4f;
++    const float x0 = (float)sw * 0.025f, y0 = ((float)sh - ph) * 0.5f, x1 = x0 + pw;
++    prect(&o, x0, y0, x1, y0 + ph, rgba(14, 16, 24, 214));
++    prect(&o, x0, y0, x1, y0 + fmaxf(3.0f, px * 0.16f), rgba(242, 140, 40, 255));
++    float y = y0 + pad * 0.6f;
++    ptext(&o, x0 + pad, y + lh * 0.25f, "PHOTO MODE", rgba(255, 178, 80, 255));
++    {   const char* sub = !(__atomic_load_n(&s_caps, __ATOMIC_ACQUIRE) & RSX_PHOTO_CAP_TIME) ? ""
++                        : op.time_mode == 0 ? "World paused" : op.time_mode == 1 ? "Slow motion" : "World running";
++        ptext(&o, x1 - pad - ptw(f, sub), y + lh * 0.25f, sub, rgba(150, 152, 165, 255)); }
++    y += title_h;
++    {   /* tabs */
++        float tx = x0 + pad;
++        LOCK(); s_hit.tab_y0 = (int)(y - px * 0.15f); s_hit.tab_y1 = (int)(y + lh + px * 0.2f); UNLOCK();
++        for (int k = 0; k < N_TABS; k++) {
++            const float tw = ptw(f, k_tab_names[k]);
++            if (k == s_tab) {
++                prect(&o, tx - px * 0.35f, y - px * 0.12f, tx + tw + px * 0.35f, y + lh + px * 0.08f, rgba(242, 140, 40, 235));
++                ptext(&o, tx, y, k_tab_names[k], rgba(20, 16, 10, 255));
++            } else ptext(&o, tx, y, k_tab_names[k], rgba(196, 198, 210, 255));
++            LOCK(); s_hit.tab_x0[k] = (int)(tx - px * 0.35f); s_hit.tab_x1[k] = (int)(tx + tw + px * 0.35f); UNLOCK();
++            tx += tw + px * 1.2f;
++        }
++        y += tabs_h;
++        prect(&o, x0 + pad, y - lh * 0.35f, x1 - pad, y - lh * 0.35f + fmaxf(1.0f, px * 0.05f), rgba(255, 255, 255, 40));
++    }
++    const float val_x0 = x0 + pw * 0.56f, val_x1 = x1 - pad;
++    LOCK(); s_hit.x0 = (int)x0; s_hit.x1 = (int)x1; s_hit.val_x0 = (int)val_x0; s_hit.n = 0; UNLOCK();
++    for (int i = 0; i < nrows; i++) {
++        const ph_row* r = &k_prow[idx[i]];
++        const int sel = i == s_sel[s_tab];
++        const float ry = y + row_h * (float)i, ty = ry + (row_h - lh) * 0.5f;
++        if (sel) {
++            prect(&o, x0 + pad * 0.4f, ry, x1 - pad * 0.4f, ry + row_h, rgba(255, 255, 255, 30));
++            prect(&o, x0 + pad * 0.4f, ry, x0 + pad * 0.4f + fmaxf(3.0f, px * 0.15f), ry + row_h, rgba(242, 140, 40, 255));
++        }
++        LOCK(); if (s_hit.n < 16) { s_hit.rows_y0[s_hit.n] = (int)ry; s_hit.rows_y1[s_hit.n] = (int)(ry + row_h); s_hit.row_idx[s_hit.n] = idx[i]; s_hit.n++; } UNLOCK();
++        if (r->kind == RK_ACTION) {
++            ptext(&o, x0 + pad, ty, r->label, sel ? rgba(255, 190, 110, 255) : rgba(225, 226, 235, 255));
++            if (r->id == P_TAKE) {
++                const char* k = s_last_pad ? pad_name(0) : "P";
++                ptext(&o, val_x1 - ptw(f, k), ty, k, rgba(150, 152, 165, 255));
++            }
++            continue;
++        }
++        ptext(&o, x0 + pad, ty, r->label, sel ? rgba(255, 255, 255, 255) : rgba(205, 206, 216, 255));
++        char v[64]; value_str(r, &op, v, sizeof v);
++        if (r->kind == RK_SLIDER) {
++            const int* p = (const int*)((const char*)&op + ((char*)opt_ptr(r->id) - (char*)&s_o));
++            const float vw = ptw(f, "-100 deg");
++            const float bx0 = val_x0, bx1 = val_x1 - vw - px * 0.5f, by = ry + row_h * 0.5f;
++            const float th = fmaxf(2.0f, px * 0.14f);
++            prect(&o, bx0, by - th * 0.5f, bx1, by + th * 0.5f, rgba(255, 255, 255, 50));
++            float t01 = (float)(*p - r->lo) / (float)(r->hi - r->lo);
++            if (t01 < 0) t01 = 0;
++            if (t01 > 1) t01 = 1;
++            const float zero = r->lo < 0 ? bx0 + (bx1 - bx0) * (float)(-r->lo) / (float)(r->hi - r->lo) : bx0;
++            const float kx = bx0 + (bx1 - bx0) * t01;
++            prect(&o, fminf(zero, kx), by - th * 0.5f, fmaxf(zero, kx), by + th * 0.5f, rgba(242, 140, 40, sel ? 255 : 200));
++            const float kr = px * 0.32f;
++            prect(&o, kx - kr * 0.5f, by - kr, kx + kr * 0.5f, by + kr, sel ? rgba(255, 255, 255, 255) : rgba(210, 210, 220, 255));
++            ptext(&o, val_x1 - ptw(f, v), ty, v, sel ? rgba(255, 255, 255, 255) : rgba(190, 192, 204, 255));
++        } else {
++            const uint32_t c = sel ? rgba(255, 255, 255, 255) : rgba(190, 192, 204, 255);
++            const float vw = ptw(f, v);
++            const float cx = (val_x0 + val_x1) * 0.5f;
++            ptext(&o, cx - vw * 0.5f, ty, v, c);
++            if (sel) {
++                ptext(&o, val_x0, ty, "<", rgba(242, 140, 40, 255));
++                ptext(&o, val_x1 - ptw(f, ">"), ty, ">", rgba(242, 140, 40, 255));
++            }
++        }
++    }
++    y += row_h * (float)maxrows;
++    {   const ph_row* r = nrows ? &k_prow[idx[s_sel[s_tab] < 0 ? 0 : s_sel[s_tab]]] : NULL;
++        if (r && r->help && r->help[0]) ptext(&o, x0 + pad, y + lh * 0.2f, r->help, rgba(150, 152, 165, 255)); }
++    y += help_h;
++    prect(&o, x0 + pad, y - lh * 0.2f, x1 - pad, y - lh * 0.2f + fmaxf(1.0f, px * 0.05f), rgba(255, 255, 255, 40));
++    for (int k = 0; k < N_FOOT; k++) {   /* the controls; cut to fit on a very narrow window */
++        char a[128]; snprintf(a, sizeof a, "%s", foot[k]);
++        const float maxw = pw - pad * 2.0f;
++        while (ptw(f, a) > maxw && strlen(a) > 4) a[strlen(a) - 1] = 0;
++        ptext(&o, x0 + pad, y + lh * 1.1f * (float)k, a, rgba(170, 172, 184, 255));
++    }
++    LOCK(); s_hit.px0 = (int)x0; s_hit.py0 = (int)y0; s_hit.px1 = (int)x1; s_hit.py1 = (int)(y0 + ph); UNLOCK();
++    return o.n;
++}
++
++/* Mouse points to pixels (the overlay's scale). */
++void rsx_photo_set_hit_scale(float sx, float sy) { LOCK(); s_hit.sx = sx; s_hit.sy = sy; UNLOCK(); }
++
++#else   /* no SDL: photo mode is off */
++int rsx_photo_active(void) { return 0; }
++void rsx_photo_title_allow(int allowed, const char* why_not) { (void)allowed; (void)why_not; }
++void rsx_photo_title_caps(unsigned caps) { (void)caps; }
++void rsx_photo_title_scene(rsx_photo_scene* out) { memset(out, 0, sizeof *out); }
++int rsx_photo_view(float right[3], float up[3], float fwd[3], float pos[3]) { (void)right; (void)up; (void)fwd; (void)pos; return 0; }
++int rsx_photo_fov(float* fov) { (void)fov; return 0; }
++int rsx_photo_event(const union SDL_Event* e) { (void)e; return 0; }
++void rsx_photo_open(int open, const char* src) { (void)open; (void)src; }
++void rsx_photo_request_open(void) {}
++int rsx_photo_open_pending(void) { return 0; }
++void rsx_photo_pump(void) {}
++int rsx_photo_build(const rsx_ui_font* f, float aw, float ah, int sw, int sh, rsx_ui_vtx* out, int cap, int for_capture)
++{ (void)f; (void)aw; (void)ah; (void)sw; (void)sh; (void)out; (void)cap; (void)for_capture; return 0; }
++int rsx_photo_pass(float par[24], int gw, int gh, int crop[4]) { (void)par; (void)gw; (void)gh; (void)crop; return 0; }
++void rsx_photo_set_view(const int view[4], const int crop[4]) { (void)view; (void)crop; }
++int rsx_photo_take_request(void) { return 0; }
++void rsx_photo_save(const unsigned char* rgba, int w, int h, int stride, const int crop[4]) { (void)rgba; (void)w; (void)h; (void)stride; (void)crop; }
++int rsx_photo_visible(void) { return 0; }
++void rsx_photo_set_hit_scale(float sx, float sy) { (void)sx; (void)sy; }
++#endif
+diff --git a/libs/video/rsx_photo.h b/libs/video/rsx_photo.h
+new file mode 100644
+index 00000000..26500d86
+--- /dev/null
++++ b/libs/video/rsx_photo.h
+@@ -0,0 +1,130 @@
++/*
++ * ps3recomp - photo mode (RaCACiT)
++ *
++ * The launcher's "Photo mode" mod (RACACIT_PHOTO_MODE=1) gives the game a
++ * photo mode like the ones in Rift Apart and Spider-Man: the world stops, a
++ * free camera flies around the scene, and a panel of tabs sets the shot --
++ * lens, colour grading and filters, depth effects, frames, a stamp -- before
++ * the picture is saved as a PNG without the panel.
++ *
++ * Opened with F2, from the Settings menu's first row, or with Select + R3 on a
++ * controller; only while the title says play is going on (no loads, menus or
++ * movies).
++ *
++ * Split in three:
++ *   - this module (platform-neutral C + SDL2): the state, the input while it
++ *     is open (the game then sees an idle pad, as with the Settings menu), the
++ *     free camera's flight, the panel as overlay quads and the PNG writer;
++ *   - the title (game/photo_mode.cpp): it stops and restarts the game's clock,
++ *     hides Ratchet, and moves the game's camera to the free camera's through
++ *     rsx_photo_view / rsx_photo_fov from a hook in its camera code;
++ *   - the Vulkan backend: the photo pass (grading, filters, blur, frame bars)
++ *     and the capture of the composed frame (rsx_vulkan_backend.c).
++ *
++ * Threads: rsx_photo_event on the window's event thread; rsx_photo_build and
++ * rsx_photo_pass on the render worker; rsx_photo_view, rsx_photo_fov and
++ * rsx_photo_title_* on the game thread. Shared state is behind one lock.
++ */
++#ifndef PS3RECOMP_RSX_PHOTO_H
++#define PS3RECOMP_RSX_PHOTO_H
++
++#include <stdint.h>
++#include "rsx_host_ui.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* RACACIT_PHOTO_MODE=1 (read once). */
++int rsx_photo_enabled(void);
++
++/* Photo mode is open (any thread). */
++int rsx_photo_active(void);
++
++/* ---- The title (game thread) ---------------------------------------------- */
++
++/* Each frame: whether photo mode may open now (play is going on), and why not
++ * when it may not ("Loading", "In a movie" ...). Photo mode closes by itself
++ * when it stops being allowed. */
++void rsx_photo_title_allow(int allowed, const char* why_not);
++
++/* What the game can do in the Scene tab (title, once or each frame): rows it
++ * cannot carry out are not shown. */
++#define RSX_PHOTO_CAP_TIME 1u   /* freeze / slow the world (rsx_photo_scene.time_mode) */
++#define RSX_PHOTO_CAP_HERO 2u   /* hide the player (rsx_photo_scene.hide_hero)        */
++void rsx_photo_title_caps(unsigned caps);
++
++/* What the scene should be like this frame; the title applies it. */
++typedef struct rsx_photo_scene {
++    int active;        /* photo mode is open                                   */
++    int time_mode;     /* 0 frozen, 1 slow motion (a quarter), 2 running        */
++    int hide_hero;     /* 1: the player character is hidden                    */
++    int hide_hud;      /* 1: the game's HUD is hidden                           */
++} rsx_photo_scene;
++void rsx_photo_title_scene(rsx_photo_scene* out);
++
++/* The game's camera for this frame: unit rows right, up and forward (world
++ * space, Y up, right = up x forward) and its position. While photo mode is
++ * open they are replaced by the free camera's and 1 is returned; the first
++ * call after opening takes the game's camera as the starting point. */
++int rsx_photo_view(float right[3], float up[3], float fwd[3], float pos[3]);
++/* The field of view (degrees, as the title's camera states it): replaced
++ * while open (returns 1). */
++int rsx_photo_fov(float* fov);
++
++/* ---- Window side ------------------------------------------------------------ */
++
++/* One SDL event (event thread). Returns 1 when photo mode took it. */
++union SDL_Event;
++int rsx_photo_event(const union SDL_Event* e);
++
++/* Open or close (event thread; `src` is logged). */
++void rsx_photo_open(int open, const char* src);
++
++/* Select + R3 on a controller (cellPad.c, guest threads): opens it at the next
++ * event pump. */
++void rsx_photo_request_open(void);
++
++/* Select + R3 was pressed and photo mode opens at the next pump: the pad
++ * already reads idle for the game (rsx_host_ui_capturing). */
++int rsx_photo_open_pending(void);
++
++/* Run once per event pump (event thread): a pending open, hold-to-repeat on
++ * the panel, the test hook's held keys, closing when play stops. */
++void rsx_photo_pump(void);
++
++/* Anything to draw: open, or a notice ("Photo saved ...") still up. */
++int rsx_photo_visible(void);
++
++/* The overlay's scale from window points to pixels (the mouse). */
++void rsx_photo_set_hit_scale(float sx, float sy);
++
++/* Where the game's picture sits in the window (x, y, w, h) and the crop
++ * rsx_photo_pass chose inside it: the panel and the frame's decorations are
++ * placed from them. */
++void rsx_photo_set_view(const int view[4], const int crop[4]);
++
++/* The overlay while open: the panel (unless hidden), grid, toast and flash,
++ * and the frame's decorations (border, stamp). `for_capture`: only what the
++ * photo itself holds. Same contract as rsx_host_ui_build. */
++int rsx_photo_build(const rsx_ui_font* f, float atlas_w, float atlas_h, int sw, int sh,
++                    rsx_ui_vtx* out, int cap, int for_capture);
++
++/* The photo pass's parameters (render worker): 24 floats for the shader's
++ * push constants (see k_photo_ps in rsx_vulkan_backend.c), and the crop: the
++ * part of a gw x gh picture the frame keeps (x, y, w, h, relative to the
++ * picture). Returns 0 when photo mode is closed. */
++int rsx_photo_pass(float par[24], int gw, int gh, int crop[4]);
++
++/* A photo was asked for (render worker): 1 once per request. */
++int rsx_photo_take_request(void);
++
++/* The captured frame (render worker): RGBA8 rows of `stride` bytes; the crop
++ * (x, y, w, h) is saved as a PNG on a thread of its own. */
++void rsx_photo_save(const unsigned char* rgba, int w, int h, int stride, const int crop[4]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3RECOMP_RSX_PHOTO_H */
 diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
 index 4aa4a176..322614af 100644
 --- a/libs/video/rsx_shader_spirv.cpp
@@ -23864,7 +25302,7 @@ index ba6c18eb..ce97e038 100644
          "    Out.t0=o[7];  Out.t1=o[8];  Out.t2=o[9];  Out.t3=o[10];\n"
          "    Out.t4=o[11]; Out.t5=o[12]; Out.t6=o[13]; Out.t7=o[14];\n"
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index f78c66f2..dc5fd691 100644
+index f78c66f2..d05ef597 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -38,10 +38,13 @@
@@ -23882,7 +25320,7 @@ index f78c66f2..dc5fd691 100644
  
  #include "rsx_vulkan_backend.h"
  #include "rsx_vertex_fetch.h"
-@@ -52,19 +55,49 @@
+@@ -52,19 +55,50 @@
  #include "rsx_draw_engine.h"
  #include "vulkan/rsx_vk_fallback_vert.spv.h"
  #include "vulkan/rsx_vk_fallback_frag.spv.h"
@@ -23890,6 +25328,7 @@ index f78c66f2..dc5fd691 100644
 +#include "vulkan/rsx_vk_overlay_frag.spv.h"
 +#include "../input/touch_controls.h"
 +#include "rsx_host_ui.h"
++#include "rsx_photo.h"
 +#include <math.h>
 +#include <stdio.h>
 +
@@ -23935,7 +25374,7 @@ index f78c66f2..dc5fd691 100644
  
  /* ---------------------------------------------------------------------------
   * Run-time loaded entry points (Vulkan 1.0 core only)
-@@ -93,20 +126,21 @@
+@@ -93,20 +127,21 @@
      X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkResetDescriptorPool) \
      X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
      X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
@@ -23961,7 +25400,7 @@ index f78c66f2..dc5fd691 100644
  #define VK_WSI_DEVICE_FNS(X) \
      X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
      X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
-@@ -138,10 +172,22 @@ typedef struct vk_buffer {
+@@ -138,10 +173,22 @@ typedef struct vk_buffer {
  
  typedef struct vk_image {
      VkImage        img;
@@ -23985,7 +25424,7 @@ index f78c66f2..dc5fd691 100644
  #define VK_SAMPLER_CACHE 32
  #define VK_PIPELINE_SLOTS (2 * 2 * 8)   /* ztest x zwrite x compare op */
  
-@@ -154,11 +200,24 @@ typedef struct vk_state {
+@@ -154,11 +201,24 @@ typedef struct vk_state {
      u32              queue_family;
      VkPhysicalDeviceMemoryProperties memprops;
  
@@ -24012,7 +25451,7 @@ index f78c66f2..dc5fd691 100644
  
      VkRenderPass     render_pass;
      VkFramebuffer    framebuffer;
-@@ -171,6 +230,7 @@ typedef struct vk_state {
+@@ -171,6 +231,7 @@ typedef struct vk_state {
      VkSampler        sampler;
  
      vk_image         dummy;           /* 1x1 magenta: "nothing bound"    */
@@ -24020,7 +25459,7 @@ index f78c66f2..dc5fd691 100644
      vk_image         tex[RSX_MAX_TEXTURES];   /* decoded guest textures  */
      int              tex_ready[RSX_MAX_TEXTURES];
      /* Guest path only: each unit's sampler, built from its wrap, filter and
-@@ -190,33 +250,11 @@ typedef struct vk_state {
+@@ -190,33 +251,11 @@ typedef struct vk_state {
      VkCommandBuffer  cmd;
      VkFence          fence;
  
@@ -24054,7 +25493,7 @@ index f78c66f2..dc5fd691 100644
      int              windowed;
      SDL_Window*      window;
      const char*      inst_exts[16];
-@@ -224,10 +262,11 @@ typedef struct vk_state {
+@@ -224,10 +263,11 @@ typedef struct vk_state {
      VkSurfaceKHR     surface;
      VkSwapchainKHR   swapchain;
      VkExtent2D       sc_extent;
@@ -24069,7 +25508,7 @@ index f78c66f2..dc5fd691 100644
      double           hold_seconds;
  
      const rsx_state* state;           /* live RSX state, for draws       */
-@@ -235,28 +274,53 @@ typedef struct vk_state {
+@@ -235,28 +275,53 @@ typedef struct vk_state {
      u32              last_center;
      u32              presented;
      const char*      dump_path;
@@ -24126,7 +25565,7 @@ index f78c66f2..dc5fd691 100644
          return -1;
      }
      pvkGetInstanceProcAddr =
-@@ -278,6 +342,25 @@ static int vk_load_instance_functions(void)
+@@ -278,6 +343,25 @@ static int vk_load_instance_functions(void)
      return 0;
  }
  
@@ -24152,7 +25591,7 @@ index f78c66f2..dc5fd691 100644
  static int vk_load_wsi_instance_functions(void)
  {
      VK_WSI_INSTANCE_FNS(LOAD_I)
-@@ -299,6 +382,55 @@ static int vk_load_wsi_device_functions(void)
+@@ -299,6 +383,55 @@ static int vk_load_wsi_device_functions(void)
      return 0;
  }
  
@@ -24208,7 +25647,7 @@ index f78c66f2..dc5fd691 100644
  /* ---------------------------------------------------------------------------
   * Device selection: PS3RECOMP_VK_DEVICE if set, else the first discrete GPU,
   * else integrated, else anything that is not a CPU rasteriser, else whatever
-@@ -357,14 +489,20 @@ static int vk_pick_device(void)
+@@ -357,14 +490,20 @@ static int vk_pick_device(void)
      VK_CHECK(pvkEnumeratePhysicalDevices(s_vk.instance, &n, devs), "vkEnumeratePhysicalDevices");
  
      int best = -1, best_rank = -1;
@@ -24232,7 +25671,7 @@ index f78c66f2..dc5fd691 100644
          VK_LOG("device %u: %s (type %d, api %u.%u.%u)%s\n", i, p.deviceName,
                 (int)p.deviceType, VK_API_VERSION_MAJOR(p.apiVersion),
                 VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion),
-@@ -372,25 +510,23 @@ static int vk_pick_device(void)
+@@ -372,25 +511,23 @@ static int vk_pick_device(void)
                                              : " -- no graphics queue"));
          if (!usable) continue;
          if (forced) {
@@ -24263,7 +25702,7 @@ index f78c66f2..dc5fd691 100644
      VK_LOG("using device %d: %s\n", best, p.deviceName);
      return 0;
  }
-@@ -408,10 +544,296 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
+@@ -408,10 +545,296 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
      return -1;
  }
  
@@ -24560,7 +25999,7 @@ index f78c66f2..dc5fd691 100644
      VkImageCreateInfo ici = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
          .format = fmt, .extent = { w, h, 1 }, .mipLevels = levels, .arrayLayers = 1,
-@@ -419,201 +841,623 @@ static int vk_create_image_levels(vk_image* im, VkFormat fmt, u32 w, u32 h, u32
+@@ -419,201 +842,623 @@ static int vk_create_image_levels(vk_image* im, VkFormat fmt, u32 w, u32 h, u32
          .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
      };
@@ -25275,7 +26714,7 @@ index f78c66f2..dc5fd691 100644
  {
      VkImageMemoryBarrier b = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-@@ -622,18 +1466,13 @@ static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFl
+@@ -622,18 +1467,13 @@ static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFl
          .oldLayout = old_layout, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -25297,7 +26736,7 @@ index f78c66f2..dc5fd691 100644
  /* ---------------------------------------------------------------------------
   * Texture unit 0
   * -------------------------------------------------------------------------*/
-@@ -715,6 +1554,14 @@ static VkSamplerAddressMode vk_gcm_wrap(u32 w)
+@@ -715,6 +1555,14 @@ static VkSamplerAddressMode vk_gcm_wrap(u32 w)
      }
  }
  
@@ -25312,7 +26751,7 @@ index f78c66f2..dc5fd691 100644
  /* A unit's sampler from its registers, decoded as the Metal backend's
   * samp_slot_for does: SET_TEXTURE_FILTER min at [18:16] (1 NEAREST,
   * 2 LINEAR, 3..6 the four nearest/linear x nearest/linear-mip pairs), mag at
-@@ -749,7 +1596,7 @@ static VkSampler vk_unit_sampler(const rsx_texture_state* t)
+@@ -749,7 +1597,7 @@ static VkSampler vk_unit_sampler(const rsx_texture_state* t)
          .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
      };
      VkSampler smp = VK_NULL_HANDLE;
@@ -25321,7 +26760,7 @@ index f78c66f2..dc5fd691 100644
      s_vk.samp_cache[s_vk.samp_count].key = key;
      s_vk.samp_cache[s_vk.samp_count].s   = smp;
      s_vk.samp_count++;
-@@ -842,13 +1689,30 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
+@@ -842,13 +1690,30 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
  /* ---------------------------------------------------------------------------
   * Render pass, framebuffer, pipelines
   * -------------------------------------------------------------------------*/
@@ -25356,7 +26795,7 @@ index f78c66f2..dc5fd691 100644
          VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D16_UNORM
      };
      const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
-@@ -857,7 +1721,7 @@ static int vk_pick_depth_format(void)
+@@ -857,7 +1722,7 @@ static int vk_pick_depth_format(void)
          VkFormatProperties fp;
          pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
          if ((fp.optimalTilingFeatures & need) == need) {
@@ -25365,7 +26804,7 @@ index f78c66f2..dc5fd691 100644
          }
      }
      /* TRANSFER_DST is a 1.1 format feature bit; 1.0 drivers may not report
-@@ -866,17 +1730,11 @@ static int vk_pick_depth_format(void)
+@@ -866,17 +1731,11 @@ static int vk_pick_depth_format(void)
          VkFormatProperties fp;
          pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
          if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
@@ -25384,7 +26823,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  static int vk_create_render_pass(void)
-@@ -889,8 +1747,8 @@ static int vk_create_render_pass(void)
+@@ -889,8 +1748,8 @@ static int vk_create_render_pass(void)
            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
          { .format = s_vk.depth_format, .samples = VK_SAMPLE_COUNT_1_BIT,
            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -25395,7 +26834,7 @@ index f78c66f2..dc5fd691 100644
            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
      };
      VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_GENERAL };
-@@ -908,7 +1766,7 @@ static int vk_create_render_pass(void)
+@@ -908,7 +1767,7 @@ static int vk_create_render_pass(void)
                                      .renderPass = s_vk.render_pass, .attachmentCount = 2,
                                      .pAttachments = views, .width = s_vk.width,
                                      .height = s_vk.height, .layers = 1 };
@@ -25404,7 +26843,7 @@ index f78c66f2..dc5fd691 100644
      return 0;
  }
  
-@@ -959,7 +1817,7 @@ static int vk_create_pipeline_objects(void)
+@@ -959,7 +1818,7 @@ static int vk_create_pipeline_objects(void)
                                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
                                  .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
                                  .maxLod = 0.0f };
@@ -25413,7 +26852,7 @@ index f78c66f2..dc5fd691 100644
  
      /* A 1x1 magenta dummy keeps the descriptor valid before any bind --
       * the same "not bound" colour the null backend's sampler returns. */
-@@ -1034,7 +1892,7 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
+@@ -1034,7 +1893,7 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
          .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
          .subpass = 0 };
      VkPipeline p = VK_NULL_HANDLE;
@@ -25422,7 +26861,7 @@ index f78c66f2..dc5fd691 100644
      if (r != VK_SUCCESS) { VK_LOG("vkCreateGraphicsPipelines failed (%d)\n", (int)r); return VK_NULL_HANDLE; }
      s_vk.pipelines[slot] = p;
      return p;
-@@ -1167,6 +2025,9 @@ static struct {
+@@ -1167,6 +2026,9 @@ static struct {
      char                  log[4096];
      VkDescriptorSetLayout set_layout;
      VkPipelineLayout      pipe_layout;
@@ -25432,7 +26871,7 @@ index f78c66f2..dc5fd691 100644
      VkDescriptorPool      pool;
      VkDescriptorSet       set;
      vk_buffer             ubo;              /* VPConst at 0, PSConstants at ps_off */
-@@ -1375,7 +2236,7 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
+@@ -1375,7 +2237,7 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
          .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
          .subpass = 0 };
      VkPipeline p = VK_NULL_HANDLE;
@@ -25441,7 +26880,7 @@ index f78c66f2..dc5fd691 100644
      if (r != VK_SUCCESS) {
          VK_LOG("guest pipeline: vkCreateGraphicsPipelines failed (%d)\n", (int)r);
          return VK_NULL_HANDLE;
-@@ -1407,6 +2268,201 @@ static void vk_guest_tri(const rsx_state* st, u32 i0, u32 i1, u32 i2)
+@@ -1407,6 +2269,201 @@ static void vk_guest_tri(const rsx_state* st, u32 i0, u32 i1, u32 i2)
      vk_guest_push(st, i2);
  }
  
@@ -25643,7 +27082,7 @@ index f78c66f2..dc5fd691 100644
  static int vk_guest_init(void)
  {
      if (!rsx_vulkan_backend_guest_programs()) return 0;
-@@ -1427,22 +2483,29 @@ static int vk_guest_init(void)
+@@ -1427,22 +2484,29 @@ static int vk_guest_init(void)
      }
  
      const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -25679,7 +27118,7 @@ index f78c66f2..dc5fd691 100644
          { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES },
      };
      VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-@@ -1463,6 +2526,9 @@ static int vk_guest_init(void)
+@@ -1463,6 +2527,9 @@ static int vk_guest_init(void)
          VK_LOG("guest programs: no host-coherent uniform memory\n");
          return -1;
      }
@@ -25689,7 +27128,7 @@ index f78c66f2..dc5fd691 100644
      s_g.on = 1;
      VK_LOG("guest programs: on (HLSL -> SPIR-V through glslang)\n");
      return 0;
-@@ -1470,6 +2536,8 @@ static int vk_guest_init(void)
+@@ -1470,6 +2537,8 @@ static int vk_guest_init(void)
  
  static void vk_guest_shutdown(void)
  {
@@ -25698,7 +27137,7 @@ index f78c66f2..dc5fd691 100644
      if (s_vk.device) {
          for (u32 i = 0; i < s_g.pipe_count; i++)
              if (s_g.pipes[i].pipe) pvkDestroyPipeline(s_vk.device, s_g.pipes[i].pipe, NULL);
-@@ -1573,10 +2641,10 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
+@@ -1573,10 +2642,10 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
      VkWriteDescriptorSet w[4] = {
          { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_g.set,
            .dstBinding = RSX_SPIRV_VPCONST_BINDING, .descriptorCount = 1,
@@ -25711,7 +27150,7 @@ index f78c66f2..dc5fd691 100644
          { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_g.set,
            .dstBinding = RSX_SPIRV_TEXTURE_BINDING, .descriptorCount = RSX_MAX_TEXTURES,
            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii },
-@@ -1588,18 +2656,20 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
+@@ -1588,18 +2657,20 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
  
      if (vk_begin()) return 0;
      vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
@@ -25735,7 +27174,7 @@ index f78c66f2..dc5fd691 100644
      VkDeviceSize off = 0;
      pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_g.vertices.buf, &off);
      pvkCmdDraw(s_vk.cmd, (u32)s_g.cpu_count, 1, 0, 0);
-@@ -1633,12 +2703,13 @@ static void vk_draw(u32 prim, u32 first, u32 count)
+@@ -1633,12 +2704,13 @@ static void vk_draw(u32 prim, u32 first, u32 count)
  
      if (vk_begin()) return;
      vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
@@ -25750,7 +27189,7 @@ index f78c66f2..dc5fd691 100644
      /* Whole target, as the null backend's ndc_to_px maps it. */
      VkViewport vp = { 0.0f, 0.0f, (float)s_vk.width, (float)s_vk.height, 0.0f, 1.0f };
      VkRect2D sc = { { 0, 0 }, { s_vk.width, s_vk.height } };
-@@ -1695,7 +2766,7 @@ static void vk_cb_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+@@ -1695,7 +2767,7 @@ static void vk_cb_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
      if (do_depth) {
          VkClearDepthStencilValue d = { depth, 0 };
          VkImageSubresourceRange r = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
@@ -25759,7 +27198,7 @@ index f78c66f2..dc5fd691 100644
          pvkCmdClearDepthStencilImage(s_vk.cmd, s_vk.depth.img, VK_IMAGE_LAYOUT_GENERAL, &d, 1, &r);
      }
      vk_submit_and_wait();
-@@ -1715,49 +2786,120 @@ static int vk_env_on(const char* name)
+@@ -1715,49 +2787,120 @@ static int vk_env_on(const char* name)
      return v && v[0] && v[0] != '0';
  }
  
@@ -25898,7 +27337,7 @@ index f78c66f2..dc5fd691 100644
      s_vk.windowed = 1;          /* so vk_window_drop also shuts SDL video down */
      if (!s_vk.window) {
          char why[256];
-@@ -1765,8 +2907,9 @@ static void vk_window_open(const char* title)
+@@ -1765,8 +2908,9 @@ static void vk_window_open(const char* title)
          vk_window_drop(why);
          return;
      }
@@ -25910,7 +27349,7 @@ index f78c66f2..dc5fd691 100644
      unsigned n = 0;
      if (!SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, NULL) || n == 0 || n > 16 ||
          !SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, s_vk.inst_exts)) {
-@@ -1782,7 +2925,65 @@ static void vk_window_open(const char* title)
+@@ -1782,7 +2926,65 @@ static void vk_window_open(const char* title)
             SDL_GetCurrentVideoDriver(), n);
  }
  
@@ -25977,7 +27416,7 @@ index f78c66f2..dc5fd691 100644
  static int vk_create_swapchain(void)
  {
      VkSurfaceCapabilitiesKHR caps;
-@@ -1817,17 +3018,11 @@ static int vk_create_swapchain(void)
+@@ -1817,17 +3019,11 @@ static int vk_create_swapchain(void)
          VK_LOG("swapchain format %d cannot be a blit destination\n", (int)fmt.format); return -1;
      }
  
@@ -26000,7 +27439,7 @@ index f78c66f2..dc5fd691 100644
  
      u32 count = caps.minImageCount + 1;
      if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
-@@ -1840,6 +3035,14 @@ static int vk_create_swapchain(void)
+@@ -1840,6 +3036,14 @@ static int vk_create_swapchain(void)
      for (size_t k = 0; k < 4; k++)
          if (caps.supportedCompositeAlpha & alphas[k]) { alpha = alphas[k]; break; }
  
@@ -26015,7 +27454,7 @@ index f78c66f2..dc5fd691 100644
      VkSwapchainKHR old = s_vk.swapchain;
      VkSwapchainCreateInfoKHR sci = {
          .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-@@ -1848,104 +3051,690 @@ static int vk_create_swapchain(void)
+@@ -1848,104 +3052,836 @@ static int vk_create_swapchain(void)
          .imageExtent = ext, .imageArrayLayers = 1,
          .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
          .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -26221,6 +27660,95 @@ index f78c66f2..dc5fd691 100644
 +"    return float4(pow(saturate(c), pc_par.z), 1.0);\n"
 +"}\n";
 +
++/* Photo mode's pass (rsx_photo.h): the picture graded and filtered, the focus
++ * effect, vignette, colour fringes and grain, and black bars outside the
++ * frame's crop. pc_src / pc_par as k_pp_ps (pc_par.z the brightness exponent);
++ * ph0 = (exposure multiplier, contrast, saturation, filter), ph1 = (filter
++ * strength, temperature -1..1, tint -1..1, vignette), ph2 = (grain, fringes,
++ * focus effect 0 off / 1 tilt-shift / 2 radial, blur), ph3 = (focus position,
++ * focus width, crop u0, crop v0), ph4 = (crop u1, crop v1, seconds, sharpen),
++ * ph5 = (crop aspect, -, -, -). Filters: rsx_photo.c k_filters. */
++static const char* const k_photo_ps =
++"Texture2D src : register(t0);\n"
++"SamplerState smp : register(s0);\n"
++"[[vk::push_constant]] cbuffer PC { float4 pc_src; float4 pc_par; float4 ph0; float4 ph1; float4 ph2; float4 ph3; float4 ph4; float4 ph5; };\n"
++"float3 tap(float2 uv) { return src.SampleLevel(smp, uv, 0.0).rgb; }\n"
++"float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
++"float hash12(float2 p) { float3 p3 = frac(p.xyx * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return frac((p3.x + p3.y) * p3.z); }\n"
++"float3 disc(float2 uv, float r) {\n"
++"    float3 acc = tap(uv);\n"
++"    [unroll] for (int i = 0; i < 20; i++) {\n"
++"        float fi = (float)i + 0.5;\n"
++"        float a = fi * 2.3999632;\n"
++"        float rr = sqrt(fi / 20.0) * r;\n"
++"        acc += tap(uv + float2(cos(a), sin(a)) * rr * pc_src.zw);\n"
++"    }\n"
++"    return acc / 21.0;\n"
++"}\n"
++"float3 sharp(float2 uv, float3 c, float k) {\n"
++"    float2 t = pc_src.zw;\n"
++"    float3 n = tap(uv + float2(0.0, -t.y)), s = tap(uv + float2(0.0, t.y));\n"
++"    float3 e = tap(uv + float2(t.x, 0.0)), w = tap(uv + float2(-t.x, 0.0));\n"
++"    return saturate(c + (4.0 * c - n - s - e - w) * k * 0.35);\n"
++"}\n"
++"float3 filt(float3 c, float2 uv, int f, float3 soft) {\n"
++"    float l = luma(c);\n"
++"    if (f == 1) { c = lerp(l.xxx, c, 1.4); c = (c - 0.5) * 1.12 + 0.5; }\n"
++"    else if (f == 2) { c = c * float3(1.10, 1.01, 0.86) + float3(0.02, 0.01, 0.0); }\n"
++"    else if (f == 3) { c = c * float3(0.88, 0.98, 1.12); }\n"
++"    else if (f == 4) { float k = smoothstep(0.15, 0.85, l); c += lerp(float3(-0.03, 0.05, 0.09), float3(0.10, 0.03, -0.06), k);\n"
++"                       c = (c - 0.5) * 1.1 + 0.5; c = lerp(luma(c).xxx, c, 0.9); }\n"
++"    else if (f == 5) { c = lerp(l.xxx, c, 0.6); c = c * 0.82 + 0.09; c *= float3(1.08, 1.0, 0.84); }\n"
++"    else if (f == 6) { c = float3(dot(c, float3(0.393, 0.769, 0.189)), dot(c, float3(0.349, 0.686, 0.168)), dot(c, float3(0.272, 0.534, 0.131))); }\n"
++"    else if (f == 7) { c = saturate((l - 0.5) * 1.08 + 0.5).xxx; }\n"
++"    else if (f == 8) { float n = smoothstep(0.08, 0.82, l); c = (n * n * (3.0 - 2.0 * n)).xxx; }\n"
++"    else if (f == 9) { float3 g = max(soft - 0.35, 0.0) * 1.4; c = 1.0 - (1.0 - c) * (1.0 - saturate(soft * 0.45 + g));\n"
++"                       c = lerp(luma(c).xxx, c, 0.85) * float3(1.02, 0.99, 1.03); }\n"
++"    else if (f == 10) { float d = (hash12(uv * pc_src.xy) - 0.5) / 6.0; c = floor(saturate(lerp(l.xxx, c, 1.25)) * 6.0 + 0.5 + d) / 6.0; }\n"
++"    else if (f == 11) {\n"
++"        float2 t = pc_src.zw * 1.2;\n"
++"        float gx = luma(tap(uv + float2(t.x, 0.0))) - luma(tap(uv - float2(t.x, 0.0)));\n"
++"        float gy = luma(tap(uv + float2(0.0, t.y))) - luma(tap(uv - float2(0.0, t.y)));\n"
++"        float e = smoothstep(0.10, 0.25, sqrt(gx * gx + gy * gy));\n"
++"        c = floor(saturate(lerp(l.xxx, c, 1.3)) * 4.0 + 0.5) / 4.0;\n"
++"        c *= 1.0 - e * 0.9;\n"
++"    }\n"
++"    else if (f == 12) { float g = saturate(c.g * 1.6 - c.r * 0.3 - c.b * 0.3);\n"
++"                        c = float3(saturate(l * 0.7 + g * 0.9), saturate(l * 0.75 + g * 0.55), saturate(l * 0.8 + g * 0.6)); }\n"
++"    else if (f == 13) { c = lerp(l.xxx, c, 1.8); c = (c - 0.5) * 1.25 + 0.5; c += float3(0.06, -0.02, 0.08) * (1.0 - l); }\n"
++"    return c;\n"
++"}\n"
++"float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
++"    if (uv.x < ph3.z || uv.y < ph3.w || uv.x > ph4.x || uv.y > ph4.y) return float4(0.0, 0.0, 0.0, 1.0);\n"
++"    float2 cuv = (uv - ph3.zw) / max(ph4.xy - ph3.zw, float2(1e-4, 1e-4));\n"
++"    float3 c;\n"
++"    if (ph2.y > 0.0) { float2 d = (cuv - 0.5) * (ph2.y * 0.012) * (ph4.xy - ph3.zw);\n"
++"                       c = float3(tap(uv - d).r, tap(uv).g, tap(uv + d).b); }\n"
++"    else c = tap(uv);\n"
++"    if (ph4.w > 0.0) c = sharp(uv, c, ph4.w);\n"
++"    int dm = (int)(ph2.z + 0.5);\n"
++"    if (dm > 0 && ph2.w > 0.0) {\n"
++"        float d;\n"
++"        if (dm == 1) d = abs(cuv.y - ph3.x) - ph3.y * 0.5;\n"
++"        else { float2 q = (cuv - float2(0.5, ph3.x)) * float2(ph5.x, 1.0); d = length(q) - ph3.y * 0.5; }\n"
++"        float k = saturate(d / 0.22);\n"
++"        float r = k * k * ph2.w * 12.0 * pc_src.y / 720.0;\n"
++"        if (r > 0.35) c = lerp(c, disc(uv, r), saturate(r));\n"
++"    }\n"
++"    int f = (int)(ph0.w + 0.5);\n"
++"    float3 soft = c;\n"
++"    if (f == 9) soft = disc(uv, 7.0 * pc_src.y / 720.0);\n"
++"    c *= ph0.x;\n"
++"    c *= float3(1.0 + ph1.y * 0.10 + ph1.z * 0.03, 1.0 - ph1.z * 0.08, 1.0 - ph1.y * 0.10 + ph1.z * 0.03);\n"
++"    c = saturate(c);\n"
++"    c = (c - 0.5) * ph0.y + 0.5;\n"
++"    c = lerp(luma(c).xxx, c, ph0.z);\n"
++"    if (f > 0) c = lerp(c, filt(saturate(c), uv, f, soft), ph1.x);\n"
++"    if (ph1.w > 0.0) { float2 q = (cuv - 0.5) * 2.0; float v = dot(q, q) * 0.5; c *= 1.0 - ph1.w * smoothstep(0.12, 1.0, v) * 0.85; }\n"
++"    if (ph2.x > 0.0) { float n = hash12(pos.xy + frac(ph4.z * 7.13) * 917.0) - 0.5; c += n * ph2.x * 0.16 * (1.0 - luma(saturate(c)) * 0.6); }\n"
++"    return float4(pow(saturate(c), pc_par.z), 1.0);\n"
++"}\n";
++
 +static const char* const k_ui_vs =
 +"[[vk::push_constant]] cbuffer PC { float4 pc_src; float4 pc_par; };\n"
 +"struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
@@ -26247,7 +27775,7 @@ index f78c66f2..dc5fd691 100644
 +    VkDescriptorSetLayout dsl;
 +    VkPipelineLayout layout;
 +    VkRenderPass rp;
-+    VkPipeline post, ui;
++    VkPipeline post, ui, photo;   /* photo: rsx_photo.h's pass (none if it did not build) */
 +    VkSampler lin, near_;
 +    vk_image img; u32 w, h; VkFramebuffer fb;
 +    vk_image font; unsigned font_gen, sheet_gen; int atlas_w, atlas_h;
@@ -26329,7 +27857,7 @@ index f78c66f2..dc5fd691 100644
 +    VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
 +                                           .bindingCount = 2, .pBindings = b };
 +    if (pvkCreateDescriptorSetLayout(s_vk.device, &dl, NULL, &s_pp.dsl) != VK_SUCCESS) return -1;
-+    VkPushConstantRange pr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
++    VkPushConstantRange pr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128 };   /* photo: 32 floats */
 +    VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 +                                      .setLayoutCount = 1, .pSetLayouts = &s_pp.dsl,
 +                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
@@ -26364,6 +27892,15 @@ index f78c66f2..dc5fd691 100644
 +    if (fs) pvkDestroyShaderModule(s_vk.device, fs, NULL);
 +    if (uvs) pvkDestroyShaderModule(s_vk.device, uvs, NULL);
 +    if (ufs) pvkDestroyShaderModule(s_vk.device, ufs, NULL);
++    if (!bad && rsx_photo_enabled()) {
++        VkShaderModule pfs = VK_NULL_HANDLE;
++        if (!vk_pp_shader(k_photo_ps, RSX_SHADER_STAGE_FRAGMENT, &pfs)) {
++            VkShaderModule pvs = VK_NULL_HANDLE;
++            if (!vk_pp_shader(k_pp_vs, RSX_SHADER_STAGE_VERTEX, &pvs)) { s_pp.photo = vk_pp_pipeline(pvs, pfs, 0); pvkDestroyShaderModule(s_vk.device, pvs, NULL); }
++            pvkDestroyShaderModule(s_vk.device, pfs, NULL);
++        }
++        if (!s_pp.photo) VK_LOG("photo mode's filters unavailable (its pass did not build)\n");
++    }
 +    if (bad) { VK_LOG("presentation pass unavailable; plain blit to the window\n"); return -1; }
 +    s_pp.verts = (rsx_ui_vtx*)malloc(VK_UI_MAX_VERTS * sizeof(rsx_ui_vtx));
 +    if (!s_pp.verts) return -1;
@@ -26380,6 +27917,7 @@ index f78c66f2..dc5fd691 100644
 +    vk_destroy_image(&s_pp.font);
 +    if (s_pp.post) pvkDestroyPipeline(s_vk.device, s_pp.post, NULL);
 +    if (s_pp.ui) pvkDestroyPipeline(s_vk.device, s_pp.ui, NULL);
++    if (s_pp.photo) pvkDestroyPipeline(s_vk.device, s_pp.photo, NULL);
 +    if (s_pp.lin) pvkDestroySampler(s_vk.device, s_pp.lin, NULL);
 +    if (s_pp.near_) pvkDestroySampler(s_vk.device, s_pp.near_, NULL);
 +    if (s_pp.rp) pvkDestroyRenderPass(s_vk.device, s_pp.rp, NULL);
@@ -26485,6 +28023,10 @@ index f78c66f2..dc5fd691 100644
 +
 +static struct { vk_buffer b; char path[512]; u32 w, h; int pending; } s_pp_shot;
 +static void vk_pp_write_shot(void);
++/* Photo mode's picture (rsx_photo_save): the composed frame read back with the
++ * crop, written once the present's batch has been submitted. */
++static struct { vk_buffer b; u32 w, h; int crop[4]; int pending; } s_pp_photo;
++static void vk_pp_write_photo(const int crop[4]);
 +
 +/* Record the frame into swapchain image `dst` (in TRANSFER_DST_OPTIMAL).
 + * Returns 0 when it did, -1 to have the caller do the plain blit. */
@@ -26492,21 +28034,34 @@ index f78c66f2..dc5fd691 100644
 +{
 +    if (!s_pp.shot[0]) rsx_host_ui_take_shot(s_pp.shot, (int)sizeof s_pp.shot);
 +    const int ui = rsx_host_ui_visible();
-+    const int need = o->upscale == RSX_UI_UPSCALE_SHARP || o->brightness || ui || s_pp.shot[0];
++    const int photo = rsx_photo_active();
++    const int need = o->upscale == RSX_UI_UPSCALE_SHARP || o->brightness || ui || s_pp.shot[0] || photo;
 +    if (!need || vk_pp_init() || vk_pp_target(w, h)) return -1;
 +    if (ui && vk_pp_font(w, h)) return -1;
 +    if (vk_begin()) return -1;
 +    VkDescriptorSet scene = vk_pp_set(s_vk.color.view, o->upscale == RSX_UI_UPSCALE_NEAREST ? s_pp.near_ : s_pp.lin);
 +    VkDescriptorSet font = (ui && s_pp.font.view) ? vk_pp_set(s_pp.font.view, s_pp.lin) : VK_NULL_HANDLE;
 +    if (!scene) return -1;
++    int32_t r[4]; vk_pp_rect(o, w, h, r);
++    /* Photo mode: its pass's parameters and the frame's crop, before the
++     * overlay is laid out around them; a photo asked for is this frame,
++     * drawn with only what the photo holds (no panel). */
++    float ppar[24]; int pcrop[4] = { 0, 0, r[2], r[3] };
++    const int photo_pass = photo && rsx_photo_pass(ppar, r[2], r[3], pcrop);
++    if (photo_pass) { const int view[4] = { r[0], r[1], r[2], r[3] }; rsx_photo_set_view(view, pcrop); }
++    const int photo_shot = photo_pass && !s_pp_photo.pending && rsx_photo_take_request();
 +    int nv = 0;
-+    if (font) nv = rsx_host_ui_build(&s_pp.cpu_font, (int)w, (int)h, s_pp.verts, (int)VK_UI_MAX_VERTS);
++    if (font) {
++        if (photo_shot) {
++            int aw = 0, ah = 0; rsx_host_ui_atlas_size(&s_pp.cpu_font, &aw, &ah);
++            nv = rsx_photo_build(&s_pp.cpu_font, (float)aw, (float)ah, (int)w, (int)h, s_pp.verts, (int)VK_UI_MAX_VERTS, 1);
++        } else nv = rsx_host_ui_build(&s_pp.cpu_font, (int)w, (int)h, s_pp.verts, (int)VK_UI_MAX_VERTS);
++    }
 +    VkDeviceSize voff = 0;
 +    void* vdst = nv ? vk_bt_alloc((VkDeviceSize)nv * sizeof(rsx_ui_vtx), 16, &voff) : NULL;
 +    if (vdst) memcpy(vdst, s_pp.verts, (size_t)nv * sizeof(rsx_ui_vtx));
 +    else nv = 0;
 +
-+    int32_t r[4]; vk_pp_rect(o, w, h, r);
 +    VkClearValue black = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
 +    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = s_pp.rp,
 +                                  .framebuffer = s_pp.fb, .renderArea = { { 0, 0 }, { w, h } },
@@ -26517,12 +28072,15 @@ index f78c66f2..dc5fd691 100644
 +    VkRect2D sc = { { r[0], r[1] }, { (u32)r[2], (u32)r[3] } };
 +    pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
 +    pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
-+    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pp.post);
++    const int use_photo = photo_pass && s_pp.photo;
++    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, use_photo ? s_pp.photo : s_pp.post);
 +    pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pp.layout, 0, 1, &scene, 0, NULL);
-+    const float pc[8] = { (float)s_vk.width, (float)s_vk.height, 1.0f / (float)s_vk.width, 1.0f / (float)s_vk.height,
-+                          o->upscale == RSX_UI_UPSCALE_SHARP ? 1.0f : 0.0f, (float)o->sharpness / 10.0f,
-+                          exp2f(-0.1f * (float)o->brightness), 0.0f };
-+    pvkCmdPushConstants(s_vk.cmd, s_pp.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
++    float pc[32] = { (float)s_vk.width, (float)s_vk.height, 1.0f / (float)s_vk.width, 1.0f / (float)s_vk.height,
++                     o->upscale == RSX_UI_UPSCALE_SHARP ? 1.0f : 0.0f, (float)o->sharpness / 10.0f,
++                     exp2f(-0.1f * (float)o->brightness), 0.0f };
++    if (use_photo) memcpy(pc + 8, ppar, sizeof ppar);
++    pvkCmdPushConstants(s_vk.cmd, s_pp.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++                        use_photo ? (uint32_t)sizeof pc : 32u, pc);
 +    pvkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
 +    if (nv) {
 +        VkViewport fvp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
@@ -26546,7 +28104,24 @@ index f78c66f2..dc5fd691 100644
 +    pvkCmdBlitImage(s_vk.cmd, s_pp.img.img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 +                    1, &bl, VK_FILTER_NEAREST);
 +    if (s_pp.shot[0]) vk_pp_write_shot();
++    if (photo_shot) { const int c[4] = { r[0] + pcrop[0], r[1] + pcrop[1], pcrop[2], pcrop[3] }; vk_pp_write_photo(c); }
 +    return 0;
++}
++
++/* Photo mode's picture: like the dev shot, read back with the frame. */
++static void vk_pp_write_photo(const int crop[4])
++{
++    vk_buffer st = {0};
++    if (vk_create_host_buffer(&st, (VkDeviceSize)s_pp.w * s_pp.h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
++        vk_destroy_buffer(&st); VK_LOG("photo: no buffer for the picture\n"); return;
++    }
++    vk_full_barrier();
++    VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                                 .imageExtent = { s_pp.w, s_pp.h, 1 } };
++    pvkCmdCopyImageToBuffer(s_vk.cmd, s_pp.img.img, VK_IMAGE_LAYOUT_GENERAL, st.buf, 1, &region);
++    s_pp_photo.b = st; s_pp_photo.w = s_pp.w; s_pp_photo.h = s_pp.h;
++    memcpy(s_pp_photo.crop, crop, sizeof s_pp_photo.crop);
++    s_pp_photo.pending = 1;
 +}
 +
 +/* Dev: the composed frame as a PPM (RACACIT_UI_FILE "shot <path>"). The
@@ -26571,9 +28146,19 @@ index f78c66f2..dc5fd691 100644
 +
 +static void vk_pp_flush_shot(void)
 +{
++    int waited = 0;   /* one wait for both copies when a photo and a dev shot share a frame */
++    if (s_pp_photo.pending) {
++        s_pp_photo.pending = 0;
++        vk_bt_submit(1, VK_NULL_HANDLE, VK_NULL_HANDLE);
++        waited = 1;
++        vk_invalidate(&s_pp_photo.b);
++        rsx_photo_save((const unsigned char*)s_pp_photo.b.ptr, (int)s_pp_photo.w, (int)s_pp_photo.h,
++                       (int)s_pp_photo.w * 4, s_pp_photo.crop);
++        vk_destroy_buffer(&s_pp_photo.b);
++    }
 +    if (!s_pp_shot.pending) return;
 +    s_pp_shot.pending = 0;
-+    vk_bt_submit(1, VK_NULL_HANDLE, VK_NULL_HANDLE);
++    if (!waited) vk_bt_submit(1, VK_NULL_HANDLE, VK_NULL_HANDLE);
 +    vk_invalidate(&s_pp_shot.b);
 +    FILE* f = fopen(s_pp_shot.path, "wb");
 +    if (f) {
@@ -26652,14 +28237,14 @@ index f78c66f2..dc5fd691 100644
 +    if (!s_vk.windowed) return 0;
 +    if (swap_gen != s_pp.swap_gen) {
 +        s_pp.swap_gen = swap_gen;
-         vk_swapchain_lost();
--        if (!s_vk.windowed || s_vk_resized) return;
++        vk_swapchain_lost();
 +    } else if (s_vk_win_minimized) {
 +        VkSurfaceCapabilitiesKHR caps;
 +        const VkResult r = pvkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_vk.phys, s_vk.surface, &caps);
 +        if (r == VK_ERROR_SURFACE_LOST_KHR) { vk_surface_lost(); return 0; }
 +        if (r != VK_SUCCESS || !caps.currentExtent.width || !caps.currentExtent.height) return 0;
-+        vk_swapchain_lost();
+         vk_swapchain_lost();
+-        if (!s_vk.windowed || s_vk_resized) return;
 +    }
 +    return s_vk.windowed && !s_vk_win_minimized && s_vk.swapchain;
 +}
@@ -26769,7 +28354,7 @@ index f78c66f2..dc5fd691 100644
      VkImageMemoryBarrier b = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
          .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-@@ -1953,134 +3742,416 @@ static void vk_present_window(void)
+@@ -1953,134 +3889,416 @@ static void vk_present_window(void)
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = s_vk.sc_images[idx], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
      };
@@ -26917,14 +28502,14 @@ index f78c66f2..dc5fd691 100644
  
  /* ---------------------------------------------------------------------------
 - * Present
-- *
++ * Host overlay: on-screen touch controls (touch_controls.h)
+  *
 - * In two halves. The first records, on the present's own command buffer,
 - * whatever puts the frame into the offscreen target (the engine's blit of
 - * the flipped surface) and the copy of that target into `readback`, and
 - * submits it without waiting. The second waits for it, reads the centre
 - * pixel and the frame dump back, and blits the target into the window.
-+ * Host overlay: on-screen touch controls (touch_controls.h)
-  *
+- *
 - * The first half reads the frame, so it must not run while the walker is
 - * recording; the second touches only the target, `readback` and the
 - * present's own objects, none of which the engine path draws into, so a host
@@ -27273,7 +28858,7 @@ index f78c66f2..dc5fd691 100644
                              s_vk.readback.buf, 1, &region);
      VkBufferMemoryBarrier host = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-@@ -2088,30 +4159,19 @@ static void vk_present_record_end(VkCommandBuffer cb)
+@@ -2088,30 +4306,19 @@ static void vk_present_record_end(VkCommandBuffer cb)
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
      };
@@ -27301,19 +28886,21 @@ index f78c66f2..dc5fd691 100644
 -    VkCommandBuffer cb = vk_present_record_begin();
 -    if (cb) vk_present_record_end(cb);
 -    pthread_mutex_unlock(&s_vk.present_mu);
+-    s_g.last_draws = s_g.draws;
+-    s_g.draws = 0;
 +    vk_invalidate(&s_vk.readback);
 +    const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
 +    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
 +    s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
 +    s_vk.presented++;
-     s_g.last_draws = s_g.draws;
-     s_g.draws = 0;
++    s_g.last_draws = s_g.draws;
++    s_g.draws = 0;
 +    if (dump_this) vk_dump_ppm(px);
 +    vk_present_window();
  }
  
  /* ---------------------------------------------------------------------------
-@@ -2131,27 +4191,37 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+@@ -2131,27 +4338,37 @@ static void vk_cb_present(void* ud, u32 buffer_id)
   * Pipelines, draws and textures are the next stages; until then
   * pipeline_create reports 0, which the engine caches as "cannot build".
   * -------------------------------------------------------------------------*/
@@ -27356,7 +28943,7 @@ index f78c66f2..dc5fd691 100644
  static void vk_eng2_shutdown(void* user);
  
  static struct {
-@@ -2177,120 +4247,65 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
+@@ -2177,120 +4394,65 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
      }
  }
  
@@ -27422,11 +29009,8 @@ index f78c66f2..dc5fd691 100644
      if (!handle || handle >= VK_ENG_MAX_OBJ) return NULL;
      vk_eng_obj* o = &s_eobj[handle];
 -    return (o->kind == kind) ? o : NULL;
-+    if (o->kind != kind) return NULL;
-+    if (o->lazy && vk_eng_color_back(o)) return NULL;
-+    return o;
- }
- 
+-}
+-
 -/* Host staging kept across readbacks and uploads. One buffer allocated,
 - * mapped and freed per call is three driver round trips, and on Windows
 - * those took from tens of milliseconds to seconds each under load. Each
@@ -27441,8 +29025,11 @@ index f78c66f2..dc5fd691 100644
 -    while (cap < size) cap *= 2u;
 -    if (vk_create_host_buffer(b, cap, usage)) { vk_destroy_buffer(b); return NULL; }
 -    return b;
--}
--
++    if (o->kind != kind) return NULL;
++    if (o->lazy && vk_eng_color_back(o)) return NULL;
++    return o;
+ }
+ 
 -/* Copy `rows` rows of `w` texels from host memory into a w x h rectangle at
 - * (x, y) of one level / layer of an image that is in GENERAL. */
 -static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
@@ -27516,7 +29103,7 @@ index f78c66f2..dc5fd691 100644
  static int vk_eng_upload(VkImage img, u32 layer, u32 mip, u32 w, u32 h, u32 bpp,
                           const void* src, u32 row_bytes)
  {
-@@ -2320,8 +4335,8 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
+@@ -2320,8 +4482,8 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
                               vk_remap_sel(sel[3]), vk_remap_sel(sel[0]) };
      return m;
  }
@@ -27527,7 +29114,7 @@ index f78c66f2..dc5fd691 100644
  {
      VkImageViewCreateInfo vci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
-@@ -2329,7 +4344,45 @@ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMa
+@@ -2329,7 +4491,45 @@ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMa
          .format = fmt, .components = map,
          .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0, cube ? 6u : 1u },
      };
@@ -27574,7 +29161,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  static int vk_eng_init(void* user, u32 width, u32 height)
-@@ -2340,145 +4393,196 @@ static int vk_eng_init(void* user, u32 width, u32 height)
+@@ -2340,145 +4540,196 @@ static int vk_eng_init(void* user, u32 width, u32 height)
      return s_vk.device ? 0 : -1;
  }
  
@@ -27856,7 +29443,7 @@ index f78c66f2..dc5fd691 100644
      return hd;
  }
  
-@@ -2501,16 +4605,13 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+@@ -2501,16 +4752,13 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
                        ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |
                         (u32)(rgba[2] * 255.0f + 0.5f);
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
@@ -27875,7 +29462,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
-@@ -2518,18 +4619,16 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -2518,18 +4766,16 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  {
      (void)user;
      vk_eng_obj* o = vk_eng_get(depth, VK_ENG_DEPTH);
@@ -27902,7 +29489,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  /* The named surface becomes the frame: blit it onto the display image, then
-@@ -2537,125 +4636,167 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -2537,125 +4783,167 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  static void vk_eng_present(void* user, u32 surface)
  {
      (void)user;
@@ -28141,7 +29728,7 @@ index f78c66f2..dc5fd691 100644
      return hd;
  fail:
      vk_destroy_image(&o->im);
-@@ -2668,7 +4809,7 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+@@ -2668,7 +4956,7 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
  {
      (void)user;
      vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
@@ -28150,7 +29737,7 @@ index f78c66f2..dc5fd691 100644
      /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
      const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
      vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
-@@ -2678,105 +4819,26 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+@@ -2678,105 +4966,26 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
   * image, cached by (surface, crossbar, format) and released with the target. */
  static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
  {
@@ -28264,7 +29851,7 @@ index f78c66f2..dc5fd691 100644
  /* ---- E4: depth snapshots --------------------------------------------------
   * A depth target read as a texture, which the engine asks for only after a
   * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
-@@ -2787,123 +4849,348 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+@@ -2787,123 +4996,348 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
   * Each depth target keeps ONE snapshot texture (its handle in `surface`),
   * refilled on every request, so nothing accumulates however often the engine
   * invalidates and asks again; it goes when the depth target goes. */
@@ -28686,7 +30273,7 @@ index f78c66f2..dc5fd691 100644
  /* ---- E2: pipelines and draws ---------------------------------------------
   * A pipeline handle carries the two translated modules and the render state
   * the engine keyed it on. Topology is not part of that key (Metal sets it on
-@@ -2915,38 +5202,85 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+@@ -2915,38 +5349,93 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
   * vtable guest path already creates. Vertex inputs are the engine's compact
   * layout: slot n is a float4 at n*16, at location n, as Metal reads it.
   * Known gaps, stated rather than guessed: vertex-texture units (their
@@ -28742,6 +30329,11 @@ index f78c66f2..dc5fd691 100644
 +     * stalls matching two compiles). Merged into the main one before that
 +     * is saved (vk_pcache_save). */
 +    VkPipelineCache cache;
++    /* RACACIT_PIPE_BUILDERS (default 3, 1-8): more builders, each with a
++     * cache of its own (the lock above is per cache). One builder made a
++     * level's burst of 20-30 new pipelines arrive one after another, and a
++     * driver-cache hit waited behind a 140 ms compile (2026-12-08 Zolar). */
++    SDL_Thread* more[7]; VkPipelineCache more_cache[7]; u32 nmore;
 +} s_ap;
 +
 +/* Finished pipeline objects outlive their creation caches. Merge the
@@ -28766,7 +30358,10 @@ index f78c66f2..dc5fd691 100644
 +static void vk_ap_merge(void)
 +{
 +    if (!s_ap.cache || s_ap.merged == s_ap.built || SDL_AtomicGet(&s_pw_running)) return;
-+    if (pvkMergePipelineCaches(s_vk.device, s_g.pcache, 1, &s_ap.cache) == VK_SUCCESS) s_ap.merged = s_ap.built;
++    VkPipelineCache all[8]; u32 n = 0;
++    all[n++] = s_ap.cache;
++    for (u32 i = 0; i < s_ap.nmore; i++) if (s_ap.more_cache[i]) all[n++] = s_ap.more_cache[i];
++    if (pvkMergePipelineCaches(s_vk.device, s_g.pcache, n, all) == VK_SUCCESS) s_ap.merged = s_ap.built;
 +}
  
  static struct {
@@ -28783,7 +30378,7 @@ index f78c66f2..dc5fd691 100644
      u32          tex[RSX_BE_MAX_TEXTURES];
      rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
      u32          tex_mask;
-@@ -2954,49 +5288,131 @@ static struct {
+@@ -2954,49 +5443,131 @@ static struct {
      u32          sc[4];
      int          have_vp, have_sc;
      u32          stencil_ref;
@@ -28938,7 +30533,7 @@ index f78c66f2..dc5fd691 100644
              .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
              .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
              .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
-@@ -3009,10 +5425,23 @@ static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
+@@ -3009,10 +5580,23 @@ static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
      VkRenderPassCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
                                     .attachmentCount = n + 1, .pAttachments = att,
                                     .subpassCount = 1, .pSubpasses = &sub };
@@ -28964,7 +30559,7 @@ index f78c66f2..dc5fd691 100644
  
  /* Tables carried from the Metal backend, itself copied from the D3D12 live
   * draw engine a title has shipped on. */
-@@ -3030,6 +5459,10 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
+@@ -3030,6 +5614,10 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
      case 0x0306: return VK_BLEND_FACTOR_DST_COLOR;
      case 0x0307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
      case 0x0308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
@@ -28975,7 +30570,7 @@ index f78c66f2..dc5fd691 100644
      default:     return VK_BLEND_FACTOR_ONE;
      }
  }
-@@ -3071,85 +5504,210 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
+@@ -3071,85 +5659,210 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
      return s;
  }
  
@@ -29019,6 +30614,39 @@ index f78c66f2..dc5fd691 100644
 - * one binding of sixteen. Those pipelines use this layout, made on first use
 - * so a title without cube maps never builds it. */
 -static VkPipelineLayout vk_eng_split_layout(void)
+-{
+-    if (s_e2.split_pipe_layout) return s_e2.split_pipe_layout;
+-    const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+-    VkDescriptorSetLayoutBinding b[3 + RSX_MAX_TEXTURES];
+-    b[0] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_VPCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, NULL };
+-    b[1] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_PSCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, NULL };
+-    b[2] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_SAMPLER_BINDING, VK_DESCRIPTOR_TYPE_SAMPLER,
+-                                           RSX_MAX_TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+-    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++)
+-        b[3 + u] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_TEXTURE_BINDING + u,
+-                                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+-                                                   VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+-    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+-                                            .bindingCount = 3 + RSX_MAX_TEXTURES, .pBindings = b };
+-    VkDescriptorPoolSize ps[3] = {
+-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
+-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RSX_MAX_TEXTURES },
+-        { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES },
+-    };
+-    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+-                                       .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps };
+-    if (pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_e2.split_layout) != VK_SUCCESS ||
+-        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_e2.split_pool) != VK_SUCCESS)
+-        return VK_NULL_HANDLE;
+-    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+-                                        .descriptorPool = s_e2.split_pool, .descriptorSetCount = 1,
+-                                        .pSetLayouts = &s_e2.split_layout };
+-    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+-                                        .setLayoutCount = 1, .pSetLayouts = &s_e2.split_layout };
+-    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &s_e2.split_set) != VK_SUCCESS ||
+-        pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_e2.split_pipe_layout) != VK_SUCCESS) {
+-        s_e2.split_pipe_layout = VK_NULL_HANDLE;
+-        return VK_NULL_HANDLE;
 +/* ---- programlist.bin: what each pipeline's shader text was generated from ----
 + * RSX_PROGRAM_LIST=<file> (main.cpp: programlist.bin next to the exe): each new program pair the engine
 + * builds a pipeline from -- its rsx_prog_inputs and both programs' bytes, with
@@ -29058,66 +30686,33 @@ index f78c66f2..dc5fd691 100644
 +            t[j] = s_pg.seen[i];
 +        }
 +        free(s_pg.seen); s_pg.seen = t; s_pg.cap = cap;
-+    }
+     }
+-    return s_e2.split_pipe_layout;
 +    u32 j = (u32)(k ^ (k >> 32)) & (s_pg.cap - 1u);
 +    while (s_pg.seen[j]) { if (s_pg.seen[j] == k) return 1; j = (j + 1u) & (s_pg.cap - 1u); }
 +    s_pg.seen[j] = k; s_pg.n++;
 +    return 0;
-+}
-+
-+static u64 vk_prog_key(const rsx_prog_inputs* in, const u8* vp, const u8* fp)
- {
--    if (s_e2.split_pipe_layout) return s_e2.split_pipe_layout;
--    const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
--    VkDescriptorSetLayoutBinding b[3 + RSX_MAX_TEXTURES];
--    b[0] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_VPCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, NULL };
--    b[1] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_PSCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, NULL };
--    b[2] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_SAMPLER_BINDING, VK_DESCRIPTOR_TYPE_SAMPLER,
--                                           RSX_MAX_TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
--    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++)
--        b[3 + u] = (VkDescriptorSetLayoutBinding){ RSX_SPIRV_TEXTURE_BINDING + u,
--                                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
--                                                   VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
--    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
--                                            .bindingCount = 3 + RSX_MAX_TEXTURES, .pBindings = b };
--    VkDescriptorPoolSize ps[3] = {
--        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
--        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RSX_MAX_TEXTURES },
--        { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES },
--    };
--    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
--                                       .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps };
--    if (pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_e2.split_layout) != VK_SUCCESS ||
--        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_e2.split_pool) != VK_SUCCESS)
--        return VK_NULL_HANDLE;
--    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
--                                        .descriptorPool = s_e2.split_pool, .descriptorSetCount = 1,
--                                        .pSetLayouts = &s_e2.split_layout };
--    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
--                                        .setLayoutCount = 1, .pSetLayouts = &s_e2.split_layout };
--    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &s_e2.split_set) != VK_SUCCESS ||
--        pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_e2.split_pipe_layout) != VK_SUCCESS) {
--        s_e2.split_pipe_layout = VK_NULL_HANDLE;
--        return VK_NULL_HANDLE;
--    }
--    return s_e2.split_pipe_layout;
-+    u64 k = vk_fnv1a64(in, sizeof *in, 1469598103934665603ull);
-+    if (vp && in->vp_bytes) k = vk_fnv1a64(vp, in->vp_bytes, k);
-+    if (fp && in->fp_bytes) k = vk_fnv1a64(fp, in->fp_bytes, k);
-+    return k ? k : 1u;
  }
  
 -/* Which units a pixel program declares as TextureCube. */
 -static u32 vk_eng_cube_units(const char* ps_hlsl)
-+/* One record from f at its current position: 1 read, 0 end, -1 torn. *vp / *fp point
-+ * into buf (cap bytes). */
-+static int vk_prog_read(FILE* f, vk_prog_hdr* h, u8* buf, u32 cap, const u8** vp, const u8** fp)
++static u64 vk_prog_key(const rsx_prog_inputs* in, const u8* vp, const u8* fp)
  {
 -    u32 mask = 0;
 -    char decl[40];
 -    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
 -        snprintf(decl, sizeof decl, "TextureCube rsx_tex%u ", u);
 -        if (strstr(ps_hlsl, decl)) mask |= 1u << u;
++    u64 k = vk_fnv1a64(in, sizeof *in, 1469598103934665603ull);
++    if (vp && in->vp_bytes) k = vk_fnv1a64(vp, in->vp_bytes, k);
++    if (fp && in->fp_bytes) k = vk_fnv1a64(fp, in->fp_bytes, k);
++    return k ? k : 1u;
++}
++
++/* One record from f at its current position: 1 read, 0 end, -1 torn. *vp / *fp point
++ * into buf (cap bytes). */
++static int vk_prog_read(FILE* f, vk_prog_hdr* h, u8* buf, u32 cap, const u8** vp, const u8** fp)
++{
 +    u32 len = 0;
 +    if (fread(&len, 4, 1, f) != 1) return 0;
 +    if (len < sizeof *h + 4u || len - sizeof *h - 4u > cap) return -1;
@@ -29178,7 +30773,8 @@ index f78c66f2..dc5fd691 100644
 +    } else {
 +        s_pg.f = fopen(path, "r+b");                       /* cut a torn tail: append after the last good record */
 +        if (s_pg.f) fseek(s_pg.f, good, SEEK_SET);
-+    }
+     }
+-    return mask;
 +    s_pg.bytes = good;
 +    VK_LOG("program list: %s, %u programs%s\n", path, s_pg.n, s_pg.f ? "" : " (cannot write)");
 +}
@@ -29213,8 +30809,7 @@ index f78c66f2..dc5fd691 100644
 +        VK_LOG("program list: write failed; no more programs recorded this run%c", 10);
 +        fclose(s_pg.f); s_pg.f = NULL;
 +        return;
-     }
--    return mask;
++    }
 +    s_pg.bytes += add;
  }
  
@@ -29240,7 +30835,7 @@ index f78c66f2..dc5fd691 100644
          if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
          return 0;
      }
-@@ -3158,183 +5716,1348 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+@@ -3158,183 +5871,1396 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
      u32 slot = VK_ENG_MAX_PIPE;
      for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) if (!s_epipe[i].used) { slot = i; break; }
      if (slot == VK_ENG_MAX_PIPE) {
@@ -30439,7 +32034,8 @@ index f78c66f2..dc5fd691 100644
 +
 +static int SDLCALL vk_ap_thread(void* arg)
 +{
-+    (void)arg;
++    const uintptr_t idx = (uintptr_t)arg;                 /* 0: s_ap.cache, i: more_cache[i-1] */
++    const VkPipelineCache cache = idx ? s_ap.more_cache[idx - 1u] : s_ap.cache;
 +    for (;;) {
 +        SDL_LockMutex(s_ap.mu);
 +        while (s_ap.head == s_ap.tail && !s_ap.stop) SDL_CondWait(s_ap.cv, s_ap.mu);
@@ -30453,7 +32049,7 @@ index f78c66f2..dc5fd691 100644
 +        vk_vdesc_from(&d, P, k_vk_topo[t]);
 +        const unsigned long long t0 = ps3_qpc_us();
 +        VkPipeline out = VK_NULL_HANDLE;
-+        if (vk_vdesc_build(&d, P->vs, P->fs, rp, &out, 0, s_ap.cache) != VK_SUCCESS) out = VK_NULL_HANDLE;
++        if (vk_vdesc_build(&d, P->vs, P->fs, rp, &out, 0, cache) != VK_SUCCESS) out = VK_NULL_HANDLE;
 +        P->build_ms[t] = (u32)((ps3_qpc_us() - t0) / 1000u);
 +        P->ready[t] = out;
 +        SDL_MemoryBarrierRelease();
@@ -30466,14 +32062,48 @@ index f78c66f2..dc5fd691 100644
 +/* RACACIT_ASYNC_PIPELINES=wait: new pipelines compile on the background
 + * builder and the draw that needs one waits for it -- no draw is skipped, so
 + * no pass is left incomplete -- while the window thread keeps pumping events
-+ * (vk_keep_responsive). =1 (the default): skip the draw until it is ready;
-+ * =0: compile on the render thread. */
++ * (vk_keep_responsive). =skip: skip the draw until it is ready (1.3 and
++ * before; a skipped lighting or scene pass flashes the screen -- the Zoni
++ * capsule pickup in Zolar skipped up to 3623 draws behind one compile, owner
++ * 2026-12-08). =0: compile on the render thread. Default (3): wait, as =wait,
++ * but at most RACACIT_PIPE_WAIT_MS (default 250) at a time; a compile that
++ * takes longer is skipped as before for half a second, so a slow driver
++ * never freezes the game for long. Driver-cache hits queued behind a slow
++ * compile (0-7 ms each) are then drawn instead of skipped. */
 +static int vk_ap_mode(void)
 +{
 +    static int m = -1;
 +    if (m < 0) { const char* e = getenv("RACACIT_ASYNC_PIPELINES");
-+                 m = (e && *e == '0') ? 0 : (e && !strcmp(e, "wait")) ? 2 : 1; }
++                 m = (e && *e == '0') ? 0 : (e && !strcmp(e, "wait")) ? 2
++                   : (e && (!strcmp(e, "skip") || *e == '1')) ? 1 : 3; }
 +    return m;
++}
++
++/* Mode 3: wait for a queued variant within the current wait window. 1 when it
++ * is ready (pend 2), 0 when the window ran out (the caller skips the draw). */
++static unsigned long long s_ap_win_end, s_ap_nowait_until;
++static u32 s_ap_waits, s_ap_wait_ms, s_ap_giveups;
++static int vk_ap_wait_ready(vk_eng_pipe* P, u32 t)
++{
++    static long cap_ms = -1;
++    if (cap_ms < 0) { const char* e = getenv("RACACIT_PIPE_WAIT_MS");
++                      cap_ms = e && *e ? strtol(e, NULL, 10) : 250; if (cap_ms < 0) cap_ms = 0; }
++    const unsigned long long t0 = ps3_qpc_us();
++    if (t0 < s_ap_nowait_until || !cap_ms) return 0;
++    if (t0 >= s_ap_win_end) s_ap_win_end = t0 + (unsigned long long)cap_ms * 1000ull;
++    while (SDL_AtomicGet(&P->pend[t]) == 1) {
++        const unsigned long long now = ps3_qpc_us();
++        if (now >= s_ap_win_end) {
++            s_ap_nowait_until = now + 500000ull;
++            s_ap_wait_ms += (u32)((now - t0) / 1000u);
++            if (s_ap_giveups++ < 20)
++                VK_LOG("pipeline wait: new pipelines still compiling after %ld ms; new ones skip their draws for 0.5 s\n", cap_ms);
++            return 0;
++        }
++        vk_keep_responsive(); SDL_Delay(1);
++    }
++    s_ap_waits++; s_ap_wait_ms += (u32)((ps3_qpc_us() - t0) / 1000u);
++    return 1;
 +}
 +
 +/* Queue a background build (render thread). 0 when it cannot. */
@@ -30485,8 +32115,18 @@ index f78c66f2..dc5fd691 100644
 +        s_ap.mu = SDL_CreateMutex(); s_ap.cv = SDL_CreateCond();
 +        VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
 +        if (pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_ap.cache) != VK_SUCCESS) s_ap.cache = VK_NULL_HANDLE;
-+        if (s_ap.mu && s_ap.cv && s_ap.cache) s_ap.th = SDL_CreateThread(vk_ap_thread, "pipeline-build", NULL);
++        if (s_ap.mu && s_ap.cv && s_ap.cache) s_ap.th = SDL_CreateThread(vk_ap_thread, "pipeline-build", (void*)(uintptr_t)0);
 +        if (!s_ap.th) { s_ap.off = 1; return 0; }
++        { const char* e = getenv("RACACIT_PIPE_BUILDERS");
++          long nb = e && *e ? strtol(e, NULL, 10) : 3; if (nb < 1) nb = 1; if (nb > 8) nb = 8;
++          for (long i = 1; i < nb; i++) {
++              const u32 k = s_ap.nmore;
++              if (pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_ap.more_cache[k]) != VK_SUCCESS) break;
++              s_ap.more[k] = SDL_CreateThread(vk_ap_thread, "pipeline-build", (void*)(uintptr_t)(k + 1u));
++              if (!s_ap.more[k]) { pvkDestroyPipelineCache(s_vk.device, s_ap.more_cache[k], NULL); s_ap.more_cache[k] = VK_NULL_HANDLE; break; }
++              s_ap.nmore++;
++          }
++          VK_LOG("new pipelines: %u background builder(s)\n", 1u + s_ap.nmore); }
 +    }
 +    SDL_LockMutex(s_ap.mu);
 +    const int ok = s_ap.tail - s_ap.head < VK_AP_QUEUE;
@@ -30495,7 +32135,7 @@ index f78c66f2..dc5fd691 100644
 +               * signal, a fast build's 2 was overwritten with 1 and the variant
 +               * stayed "still compiling" for good (public PR #39). */
 +              vk_eng_pipe* P = &s_epipe[pipe_index];
-+              P->skipped[t] = 1; P->build_ms[t] = 0;
++              P->skipped[t] = vk_ap_mode() == 3 ? 0 : 1; P->build_ms[t] = 0;   /* mode 3 counts its own skips */
 +              SDL_AtomicSet(&P->pend[t], 1);
 +              SDL_AtomicAdd(&s_ap.active, 1);
 +              s_ap.q[s_ap.tail % VK_AP_QUEUE].pipe = pipe_index; s_ap.q[s_ap.tail % VK_AP_QUEUE].topo = t;
@@ -30518,8 +32158,9 @@ index f78c66f2..dc5fd691 100644
 -    memset(P, 0, sizeof *P);
 -    if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
 +    if (!s_ap.th) return;
-+    SDL_LockMutex(s_ap.mu); s_ap.stop = 1; SDL_CondSignal(s_ap.cv); SDL_UnlockMutex(s_ap.mu);
++    SDL_LockMutex(s_ap.mu); s_ap.stop = 1; SDL_CondBroadcast(s_ap.cv); SDL_UnlockMutex(s_ap.mu);
 +    SDL_WaitThread(s_ap.th, NULL);
++    for (u32 i = 0; i < s_ap.nmore; i++) { SDL_WaitThread(s_ap.more[i], NULL); s_ap.more[i] = NULL; }
 +    s_ap.th = NULL; s_ap.off = 1;
  }
  
@@ -30542,6 +32183,8 @@ index f78c66f2..dc5fd691 100644
 +    if (P->variant[topo_idx]) return P->variant[topo_idx];
 +    if (vk_ap_mode() == 2)
 +        while (SDL_AtomicGet(&P->pend[topo_idx]) == 1) { vk_keep_responsive(); SDL_Delay(1); }   /* never skipped */
++    else if (vk_ap_mode() == 3 && SDL_AtomicGet(&P->pend[topo_idx]) == 1)
++        (void)vk_ap_wait_ready(P, topo_idx);                            /* bounded wait, then skip */
 +    const int pend = SDL_AtomicGet(&P->pend[topo_idx]);
 +    if (pend == 1) { P->skipped[topo_idx]++; return VK_NULL_HANDLE; }   /* still compiling */
 +    if (pend == 2) {                                                    /* the builder is done */
@@ -30677,7 +32320,7 @@ index f78c66f2..dc5fd691 100644
 +     * stall behind a 164 ms compile). The new one joins the queue; a cached
 +     * one is made there within a frame or two. */
 +    if (s_vk_pcc && s_ap.th && SDL_AtomicGet(&s_ap.active) > 0 && vk_ap_queue((u32)(P - s_epipe), topo_idx, rp)) {
-+        return vk_ap_mode() == 2 ? vk_eng_variant(P, topo_idx) : VK_NULL_HANDLE;
++        return vk_ap_mode() >= 2 ? vk_eng_variant(P, topo_idx) : VK_NULL_HANDLE;
 +    }
 +    if (s_vk_pcc && !s_ap.off) {
 +        /* In the pipeline cache: made now. Not: compiled in the background. */
@@ -30697,7 +32340,7 @@ index f78c66f2..dc5fd691 100644
 -            }
 +        P->variant[topo_idx] = VK_NULL_HANDLE;
 +        if (rc == VK_PIPELINE_COMPILE_REQUIRED_EXT && vk_ap_queue((u32)(P - s_epipe), topo_idx, rp)) {
-+            return vk_ap_mode() == 2 ? vk_eng_variant(P, topo_idx) : VK_NULL_HANDLE;
++            return vk_ap_mode() >= 2 ? vk_eng_variant(P, topo_idx) : VK_NULL_HANDLE;
          }
 -        cba[r] = (VkPipelineColorBlendAttachmentState){
 -            .blendEnable = tblend ? VK_TRUE : VK_FALSE,
@@ -30739,7 +32382,7 @@ index f78c66f2..dc5fd691 100644
      }
      return P->variant[topo_idx];
  }
-@@ -3343,59 +7066,67 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
+@@ -3343,59 +7269,67 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
  
  static void vk_eng2_shutdown(void* user)
  {
@@ -30830,7 +32473,7 @@ index f78c66f2..dc5fd691 100644
      }
      s_e2.tex_mask = mask;
  }
-@@ -3416,20 +7147,10 @@ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+@@ -3416,20 +7350,10 @@ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
      s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
  }
  static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
@@ -30854,7 +32497,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
-@@ -3448,7 +7169,7 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
+@@ -3448,7 +7372,7 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
                                      .renderPass = rp, .attachmentCount = n + 1, .pAttachments = views,
                                      .width = w, .height = h, .layers = 1 };
      VkFramebuffer fb = VK_NULL_HANDLE;
@@ -30863,7 +32506,7 @@ index f78c66f2..dc5fd691 100644
      memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
      s_e2.fb[s_e2.fb_count++].fb = fb;
      return fb;
-@@ -3462,19 +7183,101 @@ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
+@@ -3462,19 +7386,101 @@ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
          return s_e2.scratch_depth.view;
      vk_eng_drop_framebuffers();
      vk_destroy_image(&s_e2.scratch_depth);
@@ -30969,7 +32612,7 @@ index f78c66f2..dc5fd691 100644
  static int vk_eng_ensure_indices(VkDeviceSize bytes)
  {
      if (s_e2.indices.buf && s_e2.indices.size >= bytes) return 0;
-@@ -3495,383 +7298,600 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+@@ -3495,383 +7501,600 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
                    | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
                    | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
                    | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
@@ -31867,7 +33510,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  static const rsx_draw_backend s_vk_engine_backend = {
-@@ -3881,14 +7901,20 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3881,14 +8104,20 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .submit_and_wait      = vk_eng_submit_and_wait,
      .texture_create       = vk_eng_texture_create,
      .texture_upload       = vk_eng_texture_upload,
@@ -31891,7 +33534,7 @@ index f78c66f2..dc5fd691 100644
      .pipeline_create      = vk_eng_pipeline_create,
      .pipeline_release     = vk_eng_pipeline_release,
      .bind_targets         = vk_eng_bind_targets,
-@@ -3900,17 +7926,13 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3900,17 +8129,13 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .set_viewport         = vk_eng_set_viewport,
      .set_scissor          = vk_eng_set_scissor,
      .set_stencil_ref      = vk_eng_set_stencil_ref,
@@ -31911,7 +33554,7 @@ index f78c66f2..dc5fd691 100644
  };
  
  static rsx_backend s_vulkan_backend = {
-@@ -3930,37 +7952,90 @@ static rsx_backend s_vulkan_backend = {
+@@ -3930,37 +8155,90 @@ static rsx_backend s_vulkan_backend = {
   * -------------------------------------------------------------------------*/
  static int vk_init_all(u32 width, u32 height, const char* title)
  {
@@ -32015,7 +33658,7 @@ index f78c66f2..dc5fd691 100644
      if (vk_load_instance_functions()) return -1;
      if (s_vk.windowed) {
          if (vk_load_wsi_instance_functions()) {
-@@ -3971,45 +8046,108 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3971,45 +8249,108 @@ static int vk_init_all(u32 width, u32 height, const char* title)
              vk_window_drop(why);
          }
      }
@@ -32141,7 +33784,7 @@ index f78c66f2..dc5fd691 100644
      if (vk_load_device_functions()) return -1;
      if (s_vk.windowed && vk_load_wsi_device_functions())
          vk_window_drop("the driver has no swapchain functions");
-@@ -4026,24 +8164,23 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4026,24 +8367,23 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, &s_vk.cmd), "vkAllocateCommandBuffers");
      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
      VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.fence), "vkCreateFence");
@@ -32173,7 +33816,7 @@ index f78c66f2..dc5fd691 100644
      if (vk_guest_init()) {
          VK_LOG("guest programs: setup failed, fixed-function path only\n");
          vk_guest_shutdown();
-@@ -4056,31 +8193,77 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4056,31 +8396,77 @@ static int vk_init_all(u32 width, u32 height, const char* title)
       * null backend makes the same choice). */
      if (vk_begin()) return -1;
      vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -32256,7 +33899,7 @@ index f78c66f2..dc5fd691 100644
      /* One path at a time: the FIFO walker feeds both the rsx_state vtable
       * and the register-file engine, so registering both would record every
       * draw twice (the rule the Metal backend's init follows).
-@@ -4090,13 +8273,14 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -4090,13 +8476,14 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
       * pipeline from the guest's programs, so without them it has nothing to
       * draw with, and the vtable's fixed-function path stays the default.
       * Either way PS3RECOMP_RSX_ENGINE=dispatch|vtable overrides. */
@@ -32273,7 +33916,7 @@ index f78c66f2..dc5fd691 100644
      VK_LOG("offscreen target %ux%u ready, depth format %d (%s)\n",
             s_vk.width, s_vk.height, (int)s_vk.depth_format, title ? title : "");
      return 0;
-@@ -4104,7 +8288,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -4104,7 +8491,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
  
  void rsx_vulkan_backend_shutdown(void)
  {
@@ -32282,7 +33925,7 @@ index f78c66f2..dc5fd691 100644
      if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
      if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
      rsx_draw_engine_set_backend(NULL);
-@@ -4118,8 +8302,14 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4118,8 +8505,14 @@ void rsx_vulkan_backend_shutdown(void)
          }
      }
      if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
@@ -32298,7 +33941,7 @@ index f78c66f2..dc5fd691 100644
          vk_guest_shutdown();
          for (int i = 0; i < VK_PIPELINE_SLOTS; i++)
              if (s_vk.pipelines[i]) pvkDestroyPipeline(s_vk.device, s_vk.pipelines[i], NULL);
-@@ -4139,72 +8329,39 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4139,72 +8532,39 @@ void rsx_vulkan_backend_shutdown(void)
          vk_destroy_image(&s_vk.color);
          vk_destroy_buffer(&s_vk.vertices);
          vk_destroy_buffer(&s_vk.readback);
@@ -32379,7 +34022,7 @@ index f78c66f2..dc5fd691 100644
  }
  
  u32 rsx_vulkan_backend_debug_color(void) { return s_vk.clear_argb; }
-@@ -4220,9 +8377,14 @@ u32 rsx_vulkan_backend_guest_draws(void)
+@@ -4220,9 +8580,14 @@ u32 rsx_vulkan_backend_guest_draws(void)
      return s_vk.eng_active ? rsx_draw_engine_guest_draws() : s_g.last_draws;
  }
  

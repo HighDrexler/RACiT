@@ -1,5 +1,10 @@
 // Append as an AVM1 DoAction after this movie's ButtonPrompt class definition.
 // The native frame update publishes the same mode as the font keycaps.
+// Modes (menu_keycaps.h): "keyboard" keys, "pad" an Xbox-style, Switch or remapped
+// PlayStation pad's button names, "controller" the game's own pictures. A label may be
+// "<colour>|<text>" (decimal RGB): <text> drawn in that colour (the Xbox face letters).
+// 2026-12-08: the compiled actions (menu_keycaps.actions.bin) were made from PR #46's by
+// scripts/dev/menu_actions_pad.py (no ActionScript compiler kept here); keep both in step.
 if (!_root.__rccitPromptDriver && typeof ButtonPrompt == "function")
 {
    _root.__rccitPrompts = new Array();
@@ -41,6 +46,7 @@ if (!_root.__rccitPromptDriver && typeof ButtonPrompt == "function")
    _root.__rccitPromptDriver.onEnterFrame = function()
    {
       var keyboard = _root.__rccit_mode == "keyboard";
+      var drawn = keyboard || _root.__rccit_mode == "pad";
       for (var i = _root.__rccitPrompts.length - 1; i >= 0; --i)
       {
          var prompt = _root.__rccitPrompts[i];
@@ -50,12 +56,23 @@ if (!_root.__rccitPromptDriver && typeof ButtonPrompt == "function")
             continue;
          }
          var type = prompt.buttonType;
+         if (type == "x") type = "cross";
          if (type == "enter") type = "cross";
          if (type == "back") type = "circle";
          if (type == "ljoystick") type = "lstick";
          if (type == "rjoystick") type = "rstick";
          var label = _root["__rccit_" + type];
-         var showKey = keyboard && label != undefined && label.length > 0;
+         var ink = 16777215;
+         if (label != undefined)
+         {
+            var bar = label.indexOf("|");
+            if (bar >= 0)
+            {
+               ink = Number(label.substr(0,bar));
+               label = label.substr(bar + 1);
+            }
+         }
+         var showKey = drawn && label != undefined && label.length > 0;
          if (showKey && !prompt.__rccitShowingKey)
          {
             prompt.__rccitIconVisible = prompt.btn_icon._visible;
@@ -65,7 +82,7 @@ if (!_root.__rccitPromptDriver && typeof ButtonPrompt == "function")
          {
             prompt.btn_icon._visible = false;
             if (prompt.buttonGlow) prompt.buttonGlow._visible = false;
-            if (prompt.__rccitKeycap.text != label)
+            if (prompt.__rccitKeycap.text != label || prompt.__rccitInk != ink)
             {
                prompt.__rccitKeycap.text = label;
                var size = 16;
@@ -76,7 +93,9 @@ if (!_root.__rccitPromptDriver && typeof ButtonPrompt == "function")
                   format.size = --size;
                   prompt.__rccitKeycap.setTextFormat(format);
                }
-               prompt.__rccitKeycap.textColor = 0xFFFFFF;
+               prompt.__rccitKeycap.textColor = ink;
+               prompt.__rccitKeycap.borderColor = ink;
+               prompt.__rccitInk = ink;
             }
          }
          else if (prompt.__rccitShowingKey)

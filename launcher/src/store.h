@@ -42,8 +42,11 @@ struct GameInfo {
 };
 
 // One game the launcher plays. RACiT (A Crack in Time) lives in the launcher folder itself,
-// as it always has; another game lives in a folder of its own beside it (nexus\) with the
+// as it always has; another game lives in a folder of its own beside it (nexus\, tod\) with the
 // same layout (data\, builds\, game\, backups\, assets\, mods\).
+// Tools of Destruction (tod\) is a different program: Tools of Destruction Recompiled by TeRo17
+// (HighDrexler's fork), retargeted to the USA disc in ../rac-tod. It has its own settings file
+// (data\tod.ini) and mods folder (data\mods), and Store::launch starts it its own way.
 struct GameDisc {
     const char* id;              // BCUS98124
     const char* region;          // "USA"
@@ -52,7 +55,7 @@ struct GameDisc {
     const char* elf_sha256;      // the 1.00 EBOOT.elf the build is made from
 };
 struct GameProfile {
-    const char* key;             // "racit", "nexus"
+    const char* key;             // "racit", "nexus", "tod"
     const char* name;            // "A Crack in Time" (screen titles)
     const char* full_name;       // "Ratchet & Clank Future: A Crack in Time"
     const char* brand;           // the header's small line: "RATCHET & CLANK FUTURE"
@@ -63,7 +66,7 @@ struct GameProfile {
     const char* version;         // the game's version on screen: RACiT "1.0.2", Into the Nexus "0.1.1"
     std::string disc_list() const;   // "BCUS98124 or BCES00511"
 };
-extern const GameProfile kRacitProfile, kNexusProfile;
+extern const GameProfile kRacitProfile, kNexusProfile, kTodProfile;
 extern const GameProfile* g_prof;   // the game on screen: what the Store helpers check against
 
 extern const char* g_launcher_version;   // app.cpp
@@ -116,6 +119,9 @@ public:
     fs::path backups() const { return root / L"backups"; }
     fs::path assets() const { return root / L"assets"; }
     fs::path game_copy() const { return root / L"game"; }
+    // Tools of Destruction's own files (Store::launch_tod).
+    fs::path tod_ini() const { return data() / L"tod.ini"; }
+    fs::path tod_mods() const { return data() / L"mods"; }
 
     void reload();
 
@@ -151,6 +157,12 @@ public:
     fs::path icon() const { return assets() / L"icon0.png"; }
     fs::path background() const { return assets() / L"pic1.png"; }
     fs::path logo() const { return assets() / L"pic0.png"; }   // the game's title logo
+    // 2026-12-11: ICON0.PNG is the game's logo on a see-through background for A Crack in Time and Into the
+    // Nexus, but a picture of Ratchet and Clank (no alpha) for Tools of Destruction, whose disc has no logo
+    // image at all (PIC0 blank, the logo only in the intro movie). Such an icon is not shown as a logo: the
+    // header and the game bar then draw the title in the launcher's own lettering.
+    bool icon_is_logo() const;
+    mutable int icon_logo_ = -1;            // icon_is_logo, read once per art refresh
 
     // An existing release folder (RaCACiT_vNN): its settings, saves and caches.
     std::vector<fs::path> find_old_installs() const;
@@ -234,6 +246,7 @@ public:
     fs::path launched_dir;
 private:
     fs::path bench_result_;   // set by launch() for a benchmark run
+    std::string launch_tod(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark);
     bool plays_update(const std::string& title_id) const;
     BuildInfo build_for(bool update120, const std::string& title_id) const;
     std::string prepare_update_hdd();   // update files and the disc's installed data into hdd_update()
