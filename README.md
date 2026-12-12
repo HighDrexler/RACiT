@@ -140,7 +140,7 @@ These are on the in-game menu's Game page too. The game reads most of them when 
 
 ### Photo mode
 
-A photo mode like the ones in Rift Apart and Spider-Man, in both games. Turn on the **Photo Mode** mod on the launcher's Mods page, then open it in play with **F2**, **Select + R3** on a controller, or **Photo mode** in the F1 menu. The world pauses and a panel with five pages opens (Tab or L1/R1 changes page, the arrows or the d-pad change a row, the mouse works too):
+A photo mode, in all games. Turn on the **Photo Mode** mod on the launcher's Mods page, then open it in play with **F2**, **Select + R3** on a controller, or **Photo mode** in the F1 menu. The world pauses and a panel with five pages opens (Tab or L1/R1 changes page, the arrows or the d-pad change a row, the mouse works too):
 
 - **Camera**: fly freely (WASD or the left stick, Q/E or the triggers for down/up, the mouse with the right button held or the right stick to look; Shift or L3 faster, Ctrl slower), field of view (also the mouse wheel), roll, camera speed and a framing grid. The camera stays within 40 units of where it started.
 - **Lens**: exposure, focus blur (tilt-shift or round, with focus distance and width), vignette, chromatic aberration, film grain and sharpening.
