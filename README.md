@@ -45,6 +45,7 @@ Saves are currently not transferable between windows and android. Feature will b
 
 As of 11/18 Android and MacOS versions are available, along with a windows build for Into The Nexus.
 
+As of 12/12, ToD is also available as a forked version of TeRo17's recompilation project. Will soon be on android.
 ## Settings
 
 The launcher's Settings screen and the in-game menu have the same settings, except Game build (the launcher picks the program before the game starts) the graphics preset (a shortcut in the menu for settings that are in both) and the two Into the Nexus settings. To open the in-game menu, press **F1** (or **Esc** when keyboard and mouse play is off), or **L3+R3** on a controller. On Android, hold Select. Changes made in either place are saved to the same `settings.txt`, so the other one sees them too. Each setting is a `NAME=value` line in that file if you'd rather edit it by hand. The names are in the tables below.
