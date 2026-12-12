@@ -36,6 +36,8 @@ struct SettingsFile {
 struct GameInfo {
     bool ok = false;
     bool need_decrypt = false;          // the right game, but no decrypted EBOOT.elf yet
+    bool wrong_elf = false;             // ...or another version's in the disc's place (status says whose)
+    std::string fix;                    // with wrong_elf: how to get the right one
     std::string status;                 // "Ready", or what is wrong
     fs::path root;                      // the folder holding PS3_GAME
     std::string title, title_id, app_ver;
