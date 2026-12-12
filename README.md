@@ -43,10 +43,7 @@ The two `RACACIT_SPU_*=0` switches lift the SPU code in the form the Android run
 `android_spu_fast2.py`, `ppu_nan_first.py` and `android_native_cull.py` are the Android speed passes over the lifted code;
 each leaves a module it has already done alone. The released APKs' lifted code also carries a few
 profile-picked SPU register caches (`android_spu_fast.py --regcache`) and `ctx __restrict` on the
-PPU functions, which this recipe does not add: a build from it runs the same game. Two hooks are
-also in the released lift by hand and not in `scripts/patch_lift.py` yet: the fast loading screens
-(the frame-end call in `func_0032DCC0`) and photo mode's camera hooks; without them loading screens
-run at the game's own speed and photo mode's camera and lens settings have no effect.
+PPU functions, which this recipe does not add: a build from it runs the same game.
 
 The APK lands in `artifacts/`. The first build makes its own signing key
 (`android/racit-independent.keystore`, never committed); an APK installs over another only when

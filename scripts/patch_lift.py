@@ -934,6 +934,51 @@ def patch_file(path):
             src = src[:i] + 'extern "C" int racacit_frame_limit(ppu_context* ctx);\n' + src[i:]
         changed = True
 
+    # 30. Fast loading screens (game/stubs.cpp racacit_loading_frame; public PR #167, the Windows
+    #     lift's step 30): in the level loader's screen frame func_0032DCC0, around its one call
+    #     of the frame end func_0052BFE0. RACACIT_FAST_LOAD=0 turns it off at run time.
+    sp = func_span(src, 'func_0032DCC0') if BUILD_TITLE == 'BCUS98124' else None
+    if sp and 'racacit_loading_frame(' not in src[sp[0]:sp[2]]:
+        a_, body_, end_ = sp
+        fn = src[body_:end_]
+        calls = [m.start() for m in re.finditer(r'func_0052BFE0\(ctx\)', fn)]
+        if len(calls) != 1 or 'ctx->gpr[29] + 0x29' not in fn or 'ppu_timebase_now()' not in fn:
+            sys.exit('patch_lift #30: func_0032DCC0 is not the loading screen frame on this disc '
+                     '(%d frame end calls). Stopping rather than hooking the wrong function.' % len(calls))
+        line = fn.rfind('\n', 0, calls[0]) + 1
+        eol = fn.index('\n', calls[0]) + 1
+        ind = re.match(r'[ \t]*', fn[line:]).group(0)
+        fn = (fn[:line] + ind + 'racacit_loading_frame(1);   /* racacit: fast loading screens */\n' +
+              fn[line:eol] + ind + 'racacit_loading_frame(0);\n' + fn[eol:])
+        src = src[:body_] + fn + src[end_:]
+        if 'void racacit_loading_frame' not in src:
+            i = src.index('\n', src.index('#include')) + 1
+            src = src[:i] + 'extern "C" void racacit_loading_frame(int in_frame_end);\n' + src[i:]
+        changed = True
+
+    # 31. Photo mode's free camera (game/photo_mode.cpp, RACACIT_PHOTO_MODE=1; the Windows lift's
+    #     step 31): in the camera manager's per-frame finish func_004E60E4 (mgr = r31), just
+    #     before it builds the projection from the lens at mgr+0x2940 (func_004E4EB8) and just
+    #     before it builds the view from the rows at mgr+0x28D0..0x290C (func_00627BE8).
+    for hook, anchor31 in (('racit_photo_lens', 'func_004E4EB8(ctx); DRAIN_TRAMPOLINE(ctx);'),
+                           ('racit_photo_view', 'func_00627BE8(ctx); DRAIN_TRAMPOLINE(ctx);')):
+        sp = func_span(src, 'func_004E60E4') if BUILD_TITLE == 'BCUS98124' else None
+        if not sp or (hook + '(') in src[sp[0]:sp[2]]:
+            continue
+        a_, body_, end_ = sp
+        fn = src[body_:end_]
+        hits = [m.start() for m in re.finditer(re.escape(anchor31), fn)]
+        if len(hits) != 1:
+            print('patch_lift #31: func_004E60E4: anchor for %s not found once (%d)' % (hook, len(hits)))
+            continue
+        line = fn.rfind('\n', 0, hits[0]) + 1
+        fn = fn[:line] + '        %s((uint32_t)ctx->gpr[31]);   /* racacit: photo mode */\n' % hook + fn[line:]
+        src = src[:body_] + fn + src[end_:]
+        if 'void %s(' % hook not in src:
+            i = src.index('\n', src.index('#include')) + 1
+            src = src[:i] + 'extern "C" void %s(uint32_t mgr);\n' % hook + src[i:]
+        changed = True
+
     if (('racacit_jb_push(' in src or 'racacit_longjmp(' in src)
             and 'racacit: guest setjmp' not in src):
         # declarations after the first include
