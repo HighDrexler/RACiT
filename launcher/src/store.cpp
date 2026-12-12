@@ -57,7 +57,7 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 // github.com/Re-TeRo17/ratchet-tod-recomp) by way of HighDrexler's fork, retargeted to the USA
 // disc in ../rac-tod. Windows only; no older-processor version, no releases of its own yet.
 const GameProfile kTodProfile = { "tod", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction", "RATCHET & CLANK FUTURE", L"tod",
-    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "1.3.0 US" };
+    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "0.1" };
 const GameProfile* g_prof = &kRacitProfile;
 
 std::string GameProfile::disc_list() const
@@ -677,6 +677,14 @@ bool Store::icon_is_logo() const
     return icon_logo_ == 1;
 }
 
+fs::path Store::logo_art() const
+{
+    if (icon_is_logo()) return icon();
+    std::error_code ec;
+    if (art_disc(game()) && fs::exists(game_logo(), ec)) return game_logo();
+    return {};
+}
+
 std::string Store::refresh_art()
 {
     const GameInfo g = game();
@@ -684,7 +692,7 @@ std::string Store::refresh_art()
     icon_logo_ = -1;
     const fs::path pg = g.root / L"PS3_GAME";
     if (!art_disc(g)) {   // another game's disc (or none): its art is not this game's
-        for (const fs::path& p : { icon(), background(), logo(), assets() / L"art_source.txt" }) fs::remove(p, ec);
+        for (const fs::path& p : { icon(), background(), logo(), game_logo(), assets() / L"art_source.txt" }) fs::remove(p, ec);
         art_stamp_cache_.clear();
         return {};
     }

@@ -163,6 +163,10 @@ public:
     // header and the game bar then draw the title in the launcher's own lettering.
     bool icon_is_logo() const;
     mutable int icon_logo_ = -1;            // icon_is_logo, read once per art refresh
+    // Tools of Destruction: tod.exe cuts the title logo out of the intro movie the first time it plays
+    // (tod src/ui/tod_logo.cpp) and saves it here; nothing of the game ships with the launcher.
+    fs::path game_logo() const { return assets() / L"logo_game.png"; }
+    fs::path logo_art() const;              // the logo to draw: a see-through icon, else game_logo(), else none
 
     // An existing release folder (RaCACiT_vNN): its settings, saves and caches.
     std::vector<fs::path> find_old_installs() const;
