@@ -3105,7 +3105,7 @@ extern "C" void racacit_clock_tick(ppu_context* ctx)
 extern "C" uint64_t ppu_timebase_now(void);
 static uint64_t racacit_rd64(uint32_t ea) { return ((uint64_t)vm_read32(ea) << 32) | vm_read32(ea + 4u); }
 static void racacit_wr64(uint32_t ea, uint64_t v) { vm_write32(ea, (uint32_t)(v >> 32)); vm_write32(ea + 4u, (uint32_t)v); }
-/* 0.2.0.36, Android: an even 40 fps below 60 on a 120 Hz screen (RACACIT_CADENCE=40, the default; 0 = off,
+/* 0.2.0.36, Android: an even 40 fps below 60 on a 120 Hz screen (RACACIT_CADENCE=40; 0 = off, the default since 0.3:
  * frames go when ready as before). Measured 2026-12-03 at the owner's SAVE_2 view (~40 fps, SurfaceFlinger's
  * display times, out/thor_ab_20261108/judder_capture.sh): the game presents every ~24.5 ms and steps its clock
  * by real time, but each frame lands on 2, 3 or 4 refreshes of a 120 Hz screen (71% 3s, frame to frame the time
@@ -3122,7 +3122,7 @@ extern "C" { volatile int g_racacit_cadence40 = 0; }   /* 1 while holding: rsx_b
 static int racacit_cadence40(ppu_context* ctx)
 {
     static int mode = -1;
-    if (mode < 0) { const char* e = getenv("RACACIT_CADENCE"); mode = e && *e ? atoi(e) : 40; }
+    if (mode < 0) { const char* e = getenv("RACACIT_CADENCE"); mode = e && *e ? atoi(e) : 0; }
     if (mode != 40) return 0;
     const uint64_t tb_hz = 79800000ull;
     const uint64_t now = ppu_timebase_now();

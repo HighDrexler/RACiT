@@ -190,13 +190,13 @@ public final class LauncherActivity extends Activity {
         new Def("Performance", "RACACIT_PRESENT_PACE", "Frame pacing", "1",
                 "Spreads frames evenly so motion looks steady at 60 Hz. Leave on unless you are testing.",
                 "1:On (even 60 Hz)", "0:Off"),
-        new Def("Performance", "RACACIT_CADENCE", "Below 60 fps", "40",
-                "When the game cannot hold 60 on a 120 Hz screen, it holds an even 40 fps instead: every frame stays "
+        new Def("Performance", "RACACIT_CADENCE", "Below 60 fps", "0",
+                "As fast as it can (the default) shows every frame as soon as it is ready. Even 40 fps: when the game cannot hold 60 on a 120 Hz screen, it holds an even 40 fps instead: every frame stays "
                 + "on screen exactly 3 refreshes (25 ms) and the game's clock steps the same, so motion stays smooth "
                 + "instead of stuttering between frames shown for 17, 25 and 33 ms. It goes back to 60 as soon as 60 "
                 + "is held again. Needs the screen at 120 Hz (the Thor's refresh-rate quick setting); at 60 Hz the "
                 + "game runs as fast as it can.",
-                "40:Even 40 fps (smooth)", "0:As fast as it can"),
+                "0:As fast as it can", "40:Even 40 fps"),
         new Def("Performance", "RACACIT_CPU_MODE", "CPU usage", "efficient",
                 "Maximum keeps the game's SPU worker threads spinning between jobs instead of resting: slightly faster "
                 + "on a desktop, but on a phone it mostly makes heat, and heat lowers the clocks. Efficient is recommended.",
