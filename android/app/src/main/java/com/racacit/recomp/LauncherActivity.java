@@ -174,9 +174,29 @@ public final class LauncherActivity extends Activity {
         new Def("Display", "RACACIT_FPS", "FPS counter", "0",
                 "Shows the frame rate in the top-left corner while you play.",
                 "0:Off", "1:On"),
+        new Def("Display", "RACACIT_PHOTO_MODE", "Photo mode", "0",
+                "Pause the world in play, fly a free camera, change the lens, filter and frame, hide Ratchet, and "
+                + "save the picture as a PNG in the photos folder beside the game files. Open it with Select + R3 "
+                + "or Photo mode in the in-game settings menu. Takes effect the next time the game starts.",
+                "0:Off", "1:On"),
+        new Def("Performance", "RACACIT_TEMP_LIMIT", "Temperature limit", "0",
+                "Keeps the processor under this temperature in every scene. Near the limit the game first lowers the "
+                + "CPU clocks a little (the most heat saved for the speed lost), then, if that is not enough, holds an "
+                + "even lower frame rate (40, 30, 24 or 20 fps) until the device cools. On the AYN Thor the hottest "
+                + "core stays near 90 C even at 20 fps, so a limit can hold the game at 20 fps for the rest of the "
+                + "session. Off (the default) lets the device run as hot as its own limits allow (about 95 C on the Thor). "
+                + "Takes effect the next time the game starts.",
+                "0:Off (recommended)", "85:85 C", "80:80 C (cooler, can hold 20 fps)", "75:75 C (coolest, slowest)"),
         new Def("Performance", "RACACIT_PRESENT_PACE", "Frame pacing", "1",
                 "Spreads frames evenly so motion looks steady at 60 Hz. Leave on unless you are testing.",
                 "1:On (even 60 Hz)", "0:Off"),
+        new Def("Performance", "RACACIT_CADENCE", "Below 60 fps", "40",
+                "When the game cannot hold 60 on a 120 Hz screen, it holds an even 40 fps instead: every frame stays "
+                + "on screen exactly 3 refreshes (25 ms) and the game's clock steps the same, so motion stays smooth "
+                + "instead of stuttering between frames shown for 17, 25 and 33 ms. It goes back to 60 as soon as 60 "
+                + "is held again. Needs the screen at 120 Hz (the Thor's refresh-rate quick setting); at 60 Hz the "
+                + "game runs as fast as it can.",
+                "40:Even 40 fps (smooth)", "0:As fast as it can"),
         new Def("Performance", "RACACIT_CPU_MODE", "CPU usage", "efficient",
                 "Maximum keeps the game's SPU worker threads spinning between jobs instead of resting: slightly faster "
                 + "on a desktop, but on a phone it mostly makes heat, and heat lowers the clocks. Efficient is recommended.",

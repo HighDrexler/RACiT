@@ -32,7 +32,9 @@ public class RecompActivity extends SDLActivity {
          * not the peak it reaches for a minute before throttling. */
         if ("1".equals(store.setting("RACACIT_SUSTAINED", "0")) && Build.VERSION.SDK_INT >= 24)
             getWindow().setSustainedPerformanceMode(true);
-        if (!"system".equals(store.setting("RACACIT_REFRESH", "max"))) preferFastestRefresh();
+        final boolean fastest = !"system".equals(store.setting("RACACIT_REFRESH", "max"));
+        if (fastest) preferFastestRefresh();
+        watchRefresh(fastest && !getIntent().getBooleanExtra(EXTRA_PREPARE, false));
         if (getIntent().getBooleanExtra(EXTRA_PREPARE, false)) prepareOverlay();
         else if (store.companionEnabled()) {
             companion = new Companion(this);
@@ -164,6 +166,70 @@ public class RecompActivity extends SDLActivity {
 
     @Override protected void onDestroy() {
         if (companion != null) { companion.stop(); companion = null; }
+        if (refreshListener != null) {
+            android.hardware.display.DisplayManager dm =
+                (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+            if (dm != null) dm.unregisterDisplayListener(refreshListener);
+            refreshListener = null;
+        }
         super.onDestroy();
+    }
+
+    /* 0.2.0.36: the game screen's refresh rate, to the game (NativeBridge.setRefreshRate) now and at every
+     * mode change: below 60 fps the frame limiter holds an even 40 (3 refreshes) only at 120 Hz. And a
+     * warning when the screen stays below its fastest mode: on the Thor the system's refresh-rate setting
+     * (its quick tile) at 60 overrides the game's 120 Hz request, and below 60 fps frames then alternate
+     * 1 and 2 refreshes -- the stutter measured 2026-12-03 (69% of frames shown for a different time than
+     * the one before at 60 Hz, 24% at 120). */
+    private android.hardware.display.DisplayManager.DisplayListener refreshListener;
+    private boolean refreshWarned;
+
+    private android.view.Display gameDisplay() {
+        return Build.VERSION.SDK_INT >= 30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+    }
+
+    private void reportRefresh() {
+        try {
+            android.view.Display d = gameDisplay();
+            if (d != null) NativeBridge.setRefreshRate(d.getRefreshRate());
+        } catch (UnsatisfiedLinkError | RuntimeException e) { /* the game library not loaded yet: the next change says */ }
+    }
+
+    private void watchRefresh(boolean warn) {
+        android.hardware.display.DisplayManager dm =
+            (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+        if (dm == null) return;
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        refreshListener = new android.hardware.display.DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) { }
+            @Override public void onDisplayRemoved(int id) { }
+            @Override public void onDisplayChanged(int id) { reportRefresh(); }
+        };
+        dm.registerDisplayListener(refreshListener, h);
+        reportRefresh();
+        h.postDelayed(this::reportRefresh, 2000);   /* the mode switch the game asked for lands a moment later */
+        if (warn) h.postDelayed(this::warnIfCapped, 8000);
+    }
+
+    private void warnIfCapped() {
+        if (refreshWarned || isFinishing()) return;
+        try {
+            android.view.Display d = gameDisplay();
+            if (d == null) return;
+            android.view.Display.Mode cur = d.getMode();
+            float now = d.getRefreshRate(), top = now;
+            for (android.view.Display.Mode m : d.getSupportedModes())
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
+                    top = Math.max(top, m.getRefreshRate());
+            if (top < now + 1f) return;
+            refreshWarned = true;
+            String msg = String.format(java.util.Locale.US,
+                "The screen is held at %.0f Hz (it can run at %.0f). Below 60 fps the game stutters at %.0f Hz: "
+                + "set the screen's refresh rate to %.0f Hz in the quick settings.", now, top, now, top);
+            android.util.Log.w("racacit", "screen refresh: held at " + now + " Hz of " + top + " (the system's setting)");
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+        } catch (RuntimeException e) {
+            android.util.Log.w("racacit", "screen refresh check: " + e);
+        }
     }
 }

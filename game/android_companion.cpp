@@ -116,11 +116,15 @@ unsigned long long now_us()
  * APerformanceHint session with a 16.7 ms target, and each frame (a new guest
  * flip, seen from the pad poll) reports how long that frame took. Loaded with
  * dlsym: API 29-32 devices can run this APK without these newer APIs. */
+extern "C" volatile unsigned g_racacit_frame_work_us, g_racacit_frame_target_us;   /* stubs.cpp racacit_frame_work */
+extern "C" volatile int g_racacit_thermal_level;                                    /* thermal_gov.cpp */
 namespace {
 struct APerformanceHintManager; struct APerformanceHintSession;
 typedef APerformanceHintManager* (*hint_mgr_fn)(void);
 typedef APerformanceHintSession* (*hint_create_fn)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 typedef int (*hint_report_fn)(APerformanceHintSession*, int64_t);
+typedef int (*hint_target_fn)(APerformanceHintSession*, int64_t);
+hint_target_fn s_hint_target;
 int32_t s_hint_tids[16]; int s_hint_n;   /* filled by the log pump before the session exists */
 int s_main_tid;                          /* the PPU main thread's, once announced */
 pthread_mutex_t s_metadata_mutex=PTHREAD_MUTEX_INITIALIZER;
@@ -163,11 +167,32 @@ void hint_tick()
         s_hint_report = lib ? (hint_report_fn)dlsym(lib, "APerformanceHint_reportActualWorkDuration") : nullptr;
         APerformanceHintManager* m = mgr ? mgr() : nullptr;
         s_hint = (m && create && s_hint_report) ? create(m, tids, (size_t)count, 16666667) : nullptr;
-        fprintf(stderr, "[android] performance hints: %s (%d threads)%c",
+        s_hint_target = lib ? (hint_target_fn)dlsym(lib, "APerformanceHint_updateTargetWorkDuration") : nullptr;
+        fprintf(stderr, "[android] performance hints: %s (%d threads; reporting each frame's work, not its waits)%c",
                 s_hint ? "on" : "not available", count, 10);
         if (!s_hint) { s_hint_failed = 1; return; }
     }
-    if (dt > 0 && dt < 1000000) s_hint_report(s_hint, (int64_t)dt * 1000);
+    /* 0.2.0.39: the frame's work as the frame limiter measured it (stubs.cpp racacit_frame_work), against the
+     * cadence's target; the flip-to-flip time (waits included) only until the limiter has measured one. */
+    const unsigned work_us = g_racacit_frame_work_us, target_us = g_racacit_frame_target_us;
+    static unsigned s_target_us = 16667;
+    if (s_hint_target && target_us && target_us != s_target_us) {
+        s_hint_target(s_hint, (int64_t)target_us * 1000);
+        s_target_us = target_us;
+    }
+    unsigned long long rep = work_us ? work_us : dt;
+    /* 0.2.0.43: while the temperature limit acts (thermal_gov.cpp), no frame is reported as late -- at most 90% of
+     * the target -- so Android lowers the clocks it adds for the hints instead of raising them against the limit. */
+    if (__atomic_load_n(&g_racacit_thermal_level, __ATOMIC_RELAXED) > 0 && target_us && rep > target_us * 9ull / 10ull)
+        rep = target_us * 9ull / 10ull;
+    if (rep > 0 && rep < 1000000) s_hint_report(s_hint, (int64_t)rep * 1000);
+    { static int st = -1; static unsigned long long n, sum_rep, sum_dt, t0;
+      if (st < 0) st = getenv("RACACIT_PACE_STATS") ? 1 : 0;
+      if (st && rep < 1000000 && dt < 1000000) { n++; sum_rep += rep; sum_dt += dt; if (!t0) t0 = t;
+          if (t - t0 >= 5000000ull) {
+              fprintf(stderr, "[hints] 5 s: %llu frames, reported work %.1f ms avg against %.1f ms target (flip to flip %.1f ms)%c",
+                      n, sum_rep / 1e3 / (double)n, s_target_us / 1e3, sum_dt / 1e3 / (double)n, 10);
+              n = sum_rep = sum_dt = 0; t0 = t; } } }
 }
 }  // namespace
 
@@ -343,7 +368,19 @@ extern "C" int racacit_companion_step(unsigned* mask, int* sticks, unsigned char
 
 extern "C" void rsx_vulkan_prepare_progress(int out[5]);
 
+/* 0.2.0.36: the game screen's refresh rate (Hz) as Android runs it now, from RecompActivity (its display
+ * listener); 0 until it says. stubs.cpp's frame limiter holds an even 40 fps (3 refreshes) below 60 only
+ * on a screen running at 120 Hz: at 60 Hz 25 ms frames would alternate 1 and 2 refreshes. */
+extern "C" { volatile float g_racacit_display_hz = 0.0f; }
+
 extern "C" {
+
+JNIEXPORT void JNICALL Java_com_racacit_recomp_NativeBridge_setRefreshRate(JNIEnv*, jclass, jfloat hz)
+{
+    if (hz != g_racacit_display_hz)
+        fprintf(stderr, "[cadence] game screen at %.1f Hz%c", (double)hz, 10);
+    g_racacit_display_hz = hz;
+}
 
 /* The shader prepare's progress (RACACIT_PREPARE): state (0 starting, 1 reading,
  * 2 building, 3 done, 4 failed), handled, total, failed, without programs. */

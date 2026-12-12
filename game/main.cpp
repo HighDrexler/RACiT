@@ -54,15 +54,16 @@ extern "C" void ppu_threads_dump_stacks(ppu_context* main_ctx);
 #include <sys/mman.h>
 #include <unistd.h>   /* _exit */
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <filesystem>
+#include <fstream>
+#endif
 
 #ifdef __ANDROID__
 /* SDLActivity loads libmain.so and calls SDL_main: SDL.h renames main(). */
 #include <SDL.h>
 #include <android/log.h>
 #include <fcntl.h>
-#ifdef __ANDROID__
-extern "C" { extern volatile long g_racacit_walker_tid; }   /* the FIFO walker thread, for racacit_lend_top_begin */
-#endif
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sched.h>
@@ -121,6 +122,7 @@ uint8_t* vm_base = nullptr;
 extern "C" void racacit_ring_dump(void);   /* spu_channels.c: RACACIT_LINE_RING */
 extern "C" void racacit_collrec_stats(void);   /* stubs.cpp: collision record write-backs dropped */
 extern "C" uint32_t ppu_hle_inject_base;   /* libs/video/cellGcmSys.c */
+extern "C" uint32_t sys_mapper_base;       /* runtime/syscalls/sys_memory.c */
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* At a stall: the state of the game's SPU job queues, always (owner logs have
@@ -269,6 +271,10 @@ static int rsx_backend_init_linux(uint32_t w, uint32_t h, const char* title)
         fprintf(stderr, "[rsx] Vulkan initialization failed; Android requires a working Vulkan renderer\n");
         return -1;
 #    else
+#    if defined(__linux__) && !defined(__ANDROID__)
+        const char* window = getenv("PS3RECOMP_VK_WINDOW");
+        if (window && *window && *window != '0') return -1;
+#    endif
         fprintf(stderr, "[rsx] Vulkan init failed -- falling back to the null backend\n");
 #    endif
     }
@@ -319,12 +325,43 @@ extern "C" unsigned ppu_boot_frames_presented(void)
     return (unsigned)g_frames_presented;
 }
 
+#ifdef __APPLE__
+/* RACACIT_LOAD_STATS=1 (macOS): "[load-stats]" lines with ms since the process
+ * started -- the renderer's init, the first event pump, every frame-clock pass
+ * that went 100 ms or more without pumping window events (macOS shows the
+ * beach ball after ~2 s of that), the main menu and each level change. */
+#include <sys/sysctl.h>
+#include <sys/time.h>
+extern "C" int racacit_load_stats_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RACACIT_LOAD_STATS"); on = (e && *e == '1') ? 1 : 0; }
+    return on;
+}
+extern "C" double racacit_since_start_ms(void)
+{
+    static double start = -1.0;
+    struct timeval tv; gettimeofday(&tv, NULL);
+    if (start < 0.0) {
+        struct kinfo_proc kp; size_t len = sizeof kp; int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+        start = sysctl(mib, 4, &kp, &len, NULL, 0) == 0
+            ? kp.kp_proc.p_starttime.tv_sec * 1e3 + kp.kp_proc.p_starttime.tv_usec / 1e3
+            : tv.tv_sec * 1e3 + tv.tv_usec / 1e3;
+    }
+    return tv.tv_sec * 1e3 + tv.tv_usec / 1e3 - start;
+}
+#define LOAD_STAT(...) do { if (racacit_load_stats_on()) { fprintf(stderr, "[load-stats] %8.0f ms: ", racacit_since_start_ms()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+#else
+#define LOAD_STAT(...) do { } while (0)
+#endif
 static unsigned long long rt_now_us(void);
 static unsigned long long s_rt_present_us;
 extern "C" void ps3_tl_at(unsigned long long t, char ev, uint32_t a, uint32_t b);
 extern "C" void ps3_tl(char ev, uint32_t a, uint32_t b);
 extern "C" unsigned long long ps3_qpc_us(void);
 extern "C" void racit_record_present(void);   /* frame_times.cpp */
+extern "C" int racit_benchmark_done(void);      /* benchmark.cpp */
+extern "C" void racit_benchmark_setup(void);    /* benchmark.cpp */
 static void present_guest_frame(void)
 {
     unsigned long long _t = rt_now_us();
@@ -625,14 +662,23 @@ static DWORD WINAPI frame_clock(LPVOID)
      * then, and a new thread starts with its creator's ("SDLThread"), which stuck when the
      * attach came before the log pump's rename (Thor, v113-android.2: top said SDLThread). */
     prctl(PR_SET_NAME, "rsx frame clock", 0, 0, 0);
-    g_racacit_walker_tid = (long)gettid();   /* racacit_lend_top_begin */
 #endif
     { char _hb[160]; snprintf(_hb, sizeof _hb, "[hosttid] %lu rsx frame clock / FIFO walker%c", (unsigned long)GetCurrentThreadId(), 10); fputs(_hb, stderr); }
+    LOAD_STAT("renderer init starts");
 #ifdef _WIN32
     /* A physical core of its own on SMT CPUs with 6+ cores (sys_timer.c quiet cores). */
     racacit_cpu_role(0);
 #endif
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
+#if defined(__linux__) && !defined(__ANDROID__) && defined(RACACIT_HAVE_VULKAN)
+    if (!rsx_ok) {
+        fputs("RACiT could not start Vulkan. See the [RSX vulkan] messages above.\n"
+              "Check the Vulkan driver and display session with vulkaninfo --summary.\n", stderr);
+        fflush(stderr);
+        _exit(3);
+    }
+#endif
+    LOAD_STAT("renderer init done");
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
 #ifdef __ANDROID__
@@ -820,9 +866,22 @@ static DWORD WINAPI frame_clock(LPVOID)
             const unsigned long long pnow = rt_now_us();
             const int pump = pnow - s_pump_us >= 4000;
             if (pump) s_pump_us = pnow;
-            if (pump && rsx_backend_pump() != 0) {
-                /* Window closed: quit. Guest threads are still running and
-                 * an orderly exit() would wait on them, so leave at once. */
+#ifdef __APPLE__
+            if (racacit_load_stats_on()) {
+                static unsigned long long s_pass_us, s_pres0, s_drain0; static double s_worst;
+                if (!s_pass_us) LOAD_STAT("first event pump");
+                else if (pnow - s_pass_us >= 100000) {
+                    const double ms = (pnow - s_pass_us) / 1e3;
+                    if (ms > s_worst) s_worst = ms;
+                    LOAD_STAT("main thread %.0f ms without pumping events (present %.0f, FIFO drain %.0f; longest so far %.0f)",
+                              ms, (g_rt_present_total_us - s_pres0) / 1e3, (g_rt_drain_total_us - s_drain0) / 1e3, s_worst);
+                }
+                s_pass_us = pnow; s_pres0 = g_rt_present_total_us; s_drain0 = g_rt_drain_total_us;
+            }
+#endif
+            if (pump && (rsx_backend_pump() != 0 || racit_benchmark_done())) {
+                /* Window closed (or the benchmark is over): quit. Guest threads are
+                 * still running and an orderly exit() would wait on them, so leave at once. */
                 fprintf(stderr, "[rsx] window closed -- exiting\n");
                 fflush(stdout); fflush(stderr);
 #ifdef _WIN32
@@ -847,11 +906,18 @@ static DWORD WINAPI frame_clock(LPVOID)
                 present_guest_frame();
                 last_flip = fc;
             } else if (rsx_host_ui_modal()) {
-                /* The save screen is up and the game may have stopped
-                 * flipping (its save thread waits on the player): keep the
-                 * last frame and the screen on the window at ~30 Hz. */
-                static ULONGLONG s_last_modal = 0;
-                if (now - s_last_modal >= 33) { s_last_modal = now; rsx_backend_present(); }
+                /* The save screen or a message dialog waits on the player,
+                 * and the game may have stopped flipping meanwhile (its save
+                 * thread waits too): keep the last frame and the screen on the
+                 * window at ~30 Hz. Only once no flip has come for 100 ms: a
+                 * game that goes on flipping already shows the screen, and a
+                 * present between its flips repeats a frame -- the title screen
+                 * stuttered behind a dialog, its FPS counter at 64-72 with a
+                 * jagged frame time. */
+                static ULONGLONG s_last_modal = 0, s_flip_ms = 0;
+                static unsigned s_flip_seen = 0;
+                if (last_flip != s_flip_seen) { s_flip_seen = last_flip; s_flip_ms = now; }
+                if (now - s_flip_ms >= 100 && now - s_last_modal >= 33) { s_last_modal = now; rsx_backend_present(); }
             } else if (fc == 0) {
                 /* Pre-flip presents only keep a fresh window from staying
                  * blank. Every 4 ms is free on the null backend but a full
@@ -872,6 +938,8 @@ static DWORD WINAPI frame_clock(LPVOID)
  * <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>. $PS3_VFS_ROOT overrides. */
 static char s_vfs_root[1024];
 extern bool racit_menu_archive_init();
+extern void racit_menu_archive_restore_game_data(const char* vfs_root, const char* title_id);
+extern "C" const char* cellGame_get_title_id(void);
 
 static void derive_vfs_root(const char* eboot)
 {
@@ -1060,23 +1128,14 @@ static void android_log_direct(const char* line)
  * "[THREAD <n>] host thread started, ... hosttid=<tid>". */
 extern "C" void racacit_perf_thread(unsigned long tid, const char* name);   /* android_companion.cpp */
 static cpu_set_t s_cpus_others, s_cpus_fast, s_cpus_little;
-static int s_cpus_others_on, s_top_cpu, s_swap_ok;
-/* v113-android.49 (RACACIT_COLL_LITTLE=1): two small cores kept for the collision lanes (s_coll_cpu, the
- * two highest-numbered), and the small cores left for everything else placed there (s_cpus_spare: the
- * file streaming threads, helpers, the audio threads, the main thread's core-swap waits). Without it
- * s_cpus_spare is all the small cores. */
+static int s_cpus_others_on, s_top_cpu, s_swap_ok, s_spread;
+extern "C" { extern int g_racacit_main_core_own; }   /* stubs.cpp: the main thread has a core of its own */
+/* The small cores, for everything else placed there (s_cpus_spare: the file streaming threads, helpers,
+ * the audio threads, the main thread's core-swap waits). The SPU lanes stay on the mid cores (s_cpus_others):
+ * collision lanes on small cores of their own (v113-android.49, RACACIT_COLL_LITTLE: 30.4 -> 17.9 fps) and
+ * lanes spilling onto the small cores (v121-android.63b, RACACIT_SPU_SPILL: ~4% worse twice) measured as
+ * losses and were removed (0.2.0.53 cleanup). */
 static cpu_set_t s_cpus_spare;
-static int s_coll_little_on, s_coll_cpu[2] = { -1, -1 };
-/* v121-android.63b (RACACIT_SPU_SPILL=1, off by default): the SPU lanes' home set -- the mid cores,
- * or with the switch the mid cores and the small ones (s_cpus_spare). In the owner's 2026-11-17 Agorian
- * Arena fights the five lanes waited 1.2-2.1 s a second for one of the four mid cores (one ran ~50 ms
- * a second and waited ~500) while the three small cores held only the file threads; CollNarrow, the
- * frame's critical job, went from ~11 ms to 21-35 ms a frame and the game to 22-43 fps. A lane running
- * a collision job is held to the mid cores for it (racacit_coll_place): .49 measured that job on a
- * small core as a loss (30.4 -> 17.9 fps). The other jobs may run on a small core at ~0.4x instead of
- * waiting for a mid one. s_cpus_lane = s_cpus_others when off. */
-static cpu_set_t s_cpus_lane;
-static int s_spill_on;
 /* The threads "[sched]" reports (racacit_sched_thread): the main thread, the SPU lanes, the render
  * threads and the first SPURS kernel (sound). Filled as they are named, before it reads them. */
 static struct { volatile long tid; char name[16]; } s_sched_th[16];
@@ -1122,15 +1181,10 @@ static void android_name_thread(const char* line)
             __atomic_store_n(&s_sched_n, k + 1, __ATOMIC_RELEASE);
         }
     }
-    /* The first SPURS kernel is the sound synthesizer's. On the shared cores it saturates at loud
-     * moments and the sound stretches, with no dropouts; on the top core it keeps up, but where
-     * the main thread is the limit that costs far more (the moon: 37 fps shared, 33 and 27 with
-     * modes 1 and 3; Great Clock D gains 1-2). */
-    static int s_kernels;
-    const int sound = !strcmp(name, "spurs kernel") && s_kernels++ == 0;
-    /* RACACIT_SOUND_CPU: 0 the shared cores, 1 those and the top core, 2 the shared cores at a
-     * raised priority, 3 the top core alone. */
-    static const int s_sound_cpu = [] { const char* e = getenv("RACACIT_SOUND_CPU"); return e ? atoi(e) : 0; }();
+    /* The first SPURS kernel is the sound synthesizer's. It stays on the shared cores: on the top core it keeps up at
+     * loud moments, but where the main thread is the limit that costs far more (the moon: 37 fps shared, 33 and 27
+     * with it beside or on the top core), and on the small cores it was ~4% worse (0.2.0.39). RACACIT_SOUND_CPU,
+     * which chose among those, was removed in the 0.2.0.53 cleanup. */
     /* The game's file-streaming threads (FIOS: "fios mediathread" x7, "fios scheduler" x3) go to
      * the small cores, which no other game thread uses. They sleep in timed lwcond waits and wake
      * at every timeout: in the .35 [sched] they ran 33 ms a second between them and sat runnable
@@ -1141,14 +1195,9 @@ static void android_name_thread(const char* line)
     static const int s_fios_little = [] { const char* e = getenv("RACACIT_FIOS_LITTLE"); return !(e && *e == '0'); }();
     if (s_fios_little && s_cpus_others_on && CPU_COUNT(&s_cpus_spare) > 0 && !strncmp(name, "fios", 4)) {
         sched_setaffinity((pid_t)tid, sizeof s_cpus_spare, &s_cpus_spare);
-    } else if (s_cpus_others_on && sound && s_sound_cpu == 3 && s_top_cpu >= 0) {
-        cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
-        sched_setaffinity((pid_t)tid, sizeof top, &top);
-    } else if (s_cpus_others_on && (!sound || s_sound_cpu == 0 || s_sound_cpu == 2) && strncmp(name, "PPU main", 8)) {
-        const cpu_set_t* set = !strncmp(name, "spu w", 5) ? &s_cpus_lane : &s_cpus_others;
-        sched_setaffinity((pid_t)tid, sizeof *set, set);
+    } else if (s_cpus_others_on && strncmp(name, "PPU main", 8)) {
+        sched_setaffinity((pid_t)tid, sizeof s_cpus_others, &s_cpus_others);
     }
-    if (sound && s_sound_cpu == 2) setpriority(PRIO_PROCESS, (id_t)tid, -10);
     /* The timer slack each busy thread really has (android_setup sets 1 ns
      * before they start), so a log shows that it took. */
     static int s_slack_lines;
@@ -1291,11 +1340,12 @@ static void android_cpu_policy(void)
     s_cpus_fast = fast;
     s_cpus_others_on = mode == 2 && nothers >= 4;
     s_top_cpu = top_cpu;
-    { extern int g_racacit_main_core_own; g_racacit_main_core_own = s_cpus_others_on; }
+    g_racacit_main_core_own = s_cpus_others_on;
     /* The core swap (below) needs the top core kept for the main thread, and small cores that
      * no game thread uses for the main thread to wait on meanwhile. */
     s_swap_ok = s_cpus_others_on && nlittle > 0 && top_cpu >= 0;
     const int spread = nfast < 4 && nfast < n;
+    s_spread = spread;
     if (spread) {
         CPU_ZERO(&s_cpus_others);
         for (int c = 0; c < n; c++) CPU_SET(c, &s_cpus_others);
@@ -1306,43 +1356,8 @@ static void android_cpu_policy(void)
              spread ? "main thread on the fast ones, the rest anywhere"
                     : s_cpus_others_on ? "top core kept for the main thread" : "top core shared");
     android_log_direct(msg);
-    /* RACACIT_COLL_LITTLE=1 (v113-android.49, a test): the lanes running the two collision jobs move to
-     * two small cores of their own for the job (racacit_coll_place, from spu_drain.c). In a fight the
-     * four mid cores are full: the .48 A/B had the collision lanes running ~300 ms a second and waiting
-     * 273-412 more for a core, the main thread waiting on their records, while the three small cores
-     * idled. A small core is ~2.5x slower; nothing else runs there. Needs three small cores or more
-     * (one left for the rest) and the top core kept for the main thread. */
     s_cpus_spare = s_cpus_little;
-    { const char* cl = getenv("RACACIT_COLL_LITTLE");
-      if (cl && *cl == '1' && s_cpus_others_on && !spread && nlittle >= 3) {
-          int k = 0;
-          for (int c = n - 1; c >= 0 && k < 2; c--) if (CPU_ISSET(c, &s_cpus_little)) { s_coll_cpu[k++] = c; CPU_CLR(c, &s_cpus_spare); }
-          s_coll_little_on = k == 2;
-          snprintf(msg, sizeof msg, "[android] collision lanes: small cores %d and %d (RACACIT_COLL_LITTLE)", s_coll_cpu[0], s_coll_cpu[1]);
-          android_log_direct(msg);
-      } }
-    s_cpus_lane = s_cpus_others;
-    { const char* sp = getenv("RACACIT_SPU_SPILL");
-      if (sp && *sp == '1' && s_cpus_others_on && !spread && !s_coll_little_on && CPU_COUNT(&s_cpus_spare) > 0) {
-          CPU_OR(&s_cpus_lane, &s_cpus_others, &s_cpus_spare);
-          s_spill_on = 1;
-          android_log_direct("[android] SPU lanes: mid and small cores; collision jobs on the mid cores (RACACIT_SPU_SPILL)");
-      } }
 }
-
-/* The collision lane's own small core while it runs CollNarrow (43593402) or CollBroad (4248d602), the
- * mid cores again after (on = 0). Called by the lane itself. */
-extern "C" void racacit_coll_place(unsigned guid, int on)
-{
-    if (!s_coll_little_on) {
-        if (s_spill_on) { const cpu_set_t* set = on ? &s_cpus_others : &s_cpus_lane; sched_setaffinity(0, sizeof *set, set); }
-        return;
-    }
-    if (!on) { sched_setaffinity(0, sizeof s_cpus_others, &s_cpus_others); return; }
-    cpu_set_t one; CPU_ZERO(&one); CPU_SET(guid == 0x4248d602u ? s_coll_cpu[1] : s_coll_cpu[0], &one);
-    sched_setaffinity(0, sizeof one, &one);
-}
-extern "C" int racacit_coll_little(void) { return s_coll_little_on; }
 
 /* ---------------------------------------------------------------------------
  * Core swap (RACACIT_CORE_SWAP=1; RACACIT_AB=<s> alternates it off and on)
@@ -1370,29 +1385,83 @@ static void swap_aff(long tid, const cpu_set_t* set) { sched_setaffinity((pid_t)
  * got ~5% of the top core), .26 the title screen and menus 60 -> 43-45 fps. The collision fibers
  * (spu_drain.c, RACACIT_COLL_FIBER=1) are the form of that idea still being worked on. */
 extern "C" { extern volatile int g_racacit_fibers_live; extern volatile unsigned long g_racacit_fiber_n[4]; }   /* spu_drain.c */
-extern "C" { extern volatile unsigned long g_racacit_fiber_k[3][7]; }   /* spu_drain.c: the same by job (v113-android.44) */
+extern "C" { extern volatile unsigned long g_racacit_fiber_k[3][9]; }   /* spu_drain.c: the same by job (v113-android.44) */
+/* 0.2.0.13 "[collwait]": stubs.cpp's split of the main thread's waits; spu_drain.c's main-thread fiber
+ * runs by kind and the slices the lanes ran. */
+extern "C" { extern volatile unsigned long long g_racacit_wake[3][4][2]; }   /* spu_drain.c: how the main thread's fiber resumes were woken */
+extern "C" { extern volatile unsigned long long g_racacit_waker[2][7], g_racacit_waker_guid[8][2]; }   /* spu_drain.c: who broke their reservations */   /* spu_drain.c: how the main thread's fiber resumes were woken */
+extern "C" { extern volatile unsigned long long g_racacit_cw[2][9], g_racacit_cw_run[3], g_racacit_lanerun[3][7];
+             volatile int g_racacit_main_off_top; }   /* 1 while the core swap has the main thread on the small cores */
 extern "C" { void racacit_ib2_report(char* out, int cap); extern volatile unsigned long g_racacit_ib2[20]; }
+/* 0.2.0.46: what CollNarrow's 0x380 gather did (game/spu/job_B8A980/racacit_native_coll.h, RACACIT_COLL_* order);
+ * weak so the build still links if the hook script was not run. */
+extern "C" { extern __attribute__((weak)) unsigned long long g_racacit_coll_stat[9]; }
 
-/* The top core to the FIFO walker while the main thread waits for it (sys_timer.c, RACACIT_LEND_TOP):
- * the game ends each frame polling for the RSX to reach a marker, and the walker that gets there
- * runs on a middle core while the top one spins. One affinity call each way, about twice a frame. */
-extern "C" { volatile int g_racacit_top_lent; volatile long g_racacit_walker_tid; volatile unsigned long g_racacit_lend_n; }
-extern "C" void racacit_lend_top_begin(void)
+extern "C" { volatile int g_racacit_top_off; }   /* racacit_top_core_off, below */
+
+/* 0.2.1 (thermal_gov.cpp step 2b, RACACIT_TEMP_TOP_OFF, on unless 0): the fastest core left idle while the device
+ * is hot. On the Thor the X3 heats its own sensor (cpu-1-9) to 87-89 C running anything at all at 3.19 GHz (a busy
+ * loop alone, thermal/coremap_20261205.txt), and the kernel refuses a clock ceiling, so the only way to cool it is
+ * to run nothing there. off = 1: no core swap or lending starts (both check g_racacit_top_off), a lent core comes
+ * back, the main thread stops treating a core as its own (no WFE, no spin-to-deadline polls: stubs.cpp,
+ * sys_timer.c -- on a shared mid core they would take time from the SPU lanes), and every thread of the game that
+ * may run on the top core loses it (the main thread's home becomes the mid cores). off = 0 puts back each mask
+ * that nobody changed meanwhile, the main thread to the fast set, then lets the swap and lending run again.
+ * off = 2: only the main thread re-checked (each tick while off). Called by the thermal thread only. Returns the
+ * threads moved. */
+static struct { long tid; cpu_set_t mask; } s_topoff_saved[256];
+static int s_topoff_n;
+extern "C" int racacit_top_core_ok(void) { return s_cpus_others_on && !s_spread && s_top_cpu >= 0 && CPU_COUNT(&s_cpus_others) >= 2; }
+extern "C" int racacit_top_core_off(int off)
 {
-    const long w = g_racacit_walker_tid;
-    if (!s_swap_ok || !w || s_top_cpu < 0) return;
-    cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
-    if (sched_setaffinity((pid_t)w, sizeof top, &top) != 0) return;
-    g_racacit_top_lent = 1;
-    if (__atomic_fetch_add(&g_racacit_lend_n, 1ul, __ATOMIC_RELAXED) == 0)
-        fprintf(stderr, "[android] top core lent to the FIFO walker while the main thread waits for it (RACACIT_LEND_TOP)%c", 10);
-}
-extern "C" void racacit_lend_top_end(void)
-{
-    if (!g_racacit_top_lent) return;
-    const long w = g_racacit_walker_tid;
-    if (w) sched_setaffinity((pid_t)w, sizeof s_cpus_others, &s_cpus_others);
-    g_racacit_top_lent = 0;
+    if (!racacit_top_core_ok()) return 0;
+    int moved = 0;
+    const long main_tid = g_racacit_main_tid;
+    if (off == 2) {
+        /* each thermal tick while off: a core swap that was ending as the move ran may have put the main thread
+         * back on the top core (racacit_swap_end read g_racacit_top_off just before it was set) */
+        if (!main_tid || __atomic_load_n(&g_racacit_main_off_top, __ATOMIC_ACQUIRE)) return 0;
+        cpu_set_t m; CPU_ZERO(&m);
+        if (sched_getaffinity((pid_t)main_tid, sizeof m, &m) != 0 || !CPU_ISSET(s_top_cpu, &m)) return 0;
+        return sched_setaffinity((pid_t)main_tid, sizeof s_cpus_others, &s_cpus_others) == 0;
+    }
+    if (off) {
+        __atomic_store_n(&g_racacit_top_off, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_racacit_main_core_own, 0, __ATOMIC_RELAXED);
+        s_topoff_n = 0;
+        if (DIR* d = opendir("/proc/self/task")) {
+            while (struct dirent* e = readdir(d)) {
+                const long tid = atol(e->d_name);
+                if (tid <= 0) continue;
+                cpu_set_t m; CPU_ZERO(&m);
+                if (sched_getaffinity((pid_t)tid, sizeof m, &m) != 0 || !CPU_ISSET(s_top_cpu, &m)) continue;
+                if (tid != main_tid && s_topoff_n < (int)(sizeof s_topoff_saved / sizeof s_topoff_saved[0])) {
+                    s_topoff_saved[s_topoff_n].tid = tid; s_topoff_saved[s_topoff_n].mask = m; s_topoff_n++;
+                }
+                if (tid == main_tid) m = s_cpus_others;
+                else { CPU_CLR(s_top_cpu, &m); if (CPU_COUNT(&m) == 0) m = s_cpus_others; }   /* (a lane the swap had put there) */
+                if (sched_setaffinity((pid_t)tid, sizeof m, &m) == 0) moved++;
+            }
+            closedir(d);
+        }
+        /* the main thread in a core swap right now (on the small cores, so not seen above): racacit_swap_end
+         * sends it to the mid cores instead of the top one */
+    } else {
+        for (int i = 0; i < s_topoff_n; i++) {
+            const cpu_set_t& was = s_topoff_saved[i].mask;
+            if (CPU_COUNT(&was) <= 1) continue;   /* only the top core: a swap's, not a home */
+            cpu_set_t now_m, expect = was; CPU_ZERO(&now_m);
+            CPU_CLR(s_top_cpu, &expect);
+            if (sched_getaffinity((pid_t)s_topoff_saved[i].tid, sizeof now_m, &now_m) != 0 || !CPU_EQUAL(&now_m, &expect)) continue;
+            if (sched_setaffinity((pid_t)s_topoff_saved[i].tid, sizeof was, &was) == 0) moved++;
+        }
+        s_topoff_n = 0;
+        if (main_tid && !__atomic_load_n(&g_racacit_main_off_top, __ATOMIC_ACQUIRE) &&
+            sched_setaffinity((pid_t)main_tid, sizeof s_cpus_fast, &s_cpus_fast) == 0) moved++;
+        __atomic_store_n(&g_racacit_main_core_own, s_cpus_others_on, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_racacit_top_off, 0, __ATOMIC_SEQ_CST);
+    }
+    return moved;
 }
 
 /* v121-android.65 (RACACIT_SWAP_FIBERS, on unless 0): the swap also while collision fibers are live.
@@ -1411,6 +1480,7 @@ static int swap_with_fibers(void)
 extern "C" void racacit_swap_poll(unsigned long long waited_tb)
 {
     if (!g_racacit_core_swap || !s_swap_ok || waited_tb < s_swap_after_tb) return;
+    if (__atomic_load_n(&g_racacit_top_off, __ATOMIC_ACQUIRE)) return;   /* the top core is left idle while hot */
     const int fibers = __atomic_load_n(&g_racacit_fibers_live, __ATOMIC_ACQUIRE) > 0;
     if (fibers && !swap_with_fibers()) return;   /* the main thread runs the collision fibers */
     if (t_is_main < 0) t_is_main = g_racacit_main_tid && (long)gettid() == g_racacit_main_tid;
@@ -1423,8 +1493,7 @@ extern "C" void racacit_swap_poll(unsigned long long waited_tb)
      * spu_job_time_begin): the main thread submits a job and then waits on it. Else the awake
      * lane woken last. */
     int best = -1; unsigned long long bw = 0;
-    /* (RACACIT_COLL_LITTLE: the collision lanes keep their own small cores; never picked.) */
-    if (!s_coll_little_on && !fibers)
+    if (!fibers)
     for (int i = 0; i < n; i++) {
         const racacit_lane& L = g_racacit_lanes[i];
         if (L.tid && L.critical && !__atomic_load_n(&L.asleep, __ATOMIC_ACQUIRE)) { best = i; break; }
@@ -1433,24 +1502,25 @@ extern "C" void racacit_swap_poll(unsigned long long waited_tb)
         for (int i = 0; i < n; i++) {
             const racacit_lane& L = g_racacit_lanes[i];
             const unsigned long long j = L.job;
-            if ((s_coll_little_on || fibers) && L.critical) continue;
+            if (fibers && L.critical) continue;
             if (L.tid && j && (best < 0 || j > bw)) { best = i; bw = j; }
         }
     if (best < 0)
         for (int i = 0; i < n; i++) {
             const racacit_lane& L = g_racacit_lanes[i];
-            if ((s_coll_little_on || fibers) && L.critical) continue;
+            if (fibers && L.critical) continue;
             if (!L.tid || __atomic_load_n(&L.asleep, __ATOMIC_ACQUIRE)) continue;
             if (best < 0 || L.woke > bw) { best = i; bw = L.woke; }
         }
     if (best == t_swap_lane) return;
     if (t_swap_lane >= 0) {
-        swap_aff(g_racacit_lanes[t_swap_lane].tid, &s_cpus_lane);
+        swap_aff(g_racacit_lanes[t_swap_lane].tid, &s_cpus_others);
         SWAP_COUNT(2); t_swap_lane = -1;
     }
     if (best < 0) return;
     if (!t_swap_main) {
         swap_aff(0, &s_cpus_spare); t_swap_main = 1;   /* off the top core first */
+        __atomic_store_n(&g_racacit_main_off_top, 1, __ATOMIC_RELAXED);
         SWAP_COUNT(0);
     }
     cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
@@ -1467,17 +1537,41 @@ extern "C" void racacit_swap_end(void)
 {
     t_swap_picks = 0;
     if (t_swap_lane >= 0) {
-        swap_aff(g_racacit_lanes[t_swap_lane].tid, &s_cpus_lane);
+        swap_aff(g_racacit_lanes[t_swap_lane].tid, &s_cpus_others);
         t_swap_lane = -1;
     }
     if (t_swap_main) {
         /* Straight to the top core (a move into a wider set may land on any core of it), then
-         * the set the main thread had. (Its home stays the fast set: see racacit_pin_main.) */
-        cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
-        swap_aff(0, &top);
-        swap_aff(0, &s_cpus_fast);
+         * the set the main thread had. (Its home stays the fast set: see racacit_pin_main.)
+         * While the top core is left idle (racacit_top_core_off): the mid cores. */
+        if (__atomic_load_n(&g_racacit_top_off, __ATOMIC_ACQUIRE)) swap_aff(0, &s_cpus_others);
+        else {
+            cpu_set_t top; CPU_ZERO(&top); CPU_SET(s_top_cpu, &top);
+            swap_aff(0, &top);
+            swap_aff(0, &s_cpus_fast);
+        }
         t_swap_main = 0;
+        __atomic_store_n(&g_racacit_main_off_top, 0, __ATOMIC_RELAXED);
     }
+}
+
+/* 0.2.0.13 (RACACIT_FIBER_TOP, on unless 0): spu_drain.c calls this right before the main thread runs a
+ * collision fiber. With fibers live the swap (swap_with_fibers) moves the main thread to the small cores
+ * once a wait has had nothing to run for a while, and lends the top core to another lane until the wait
+ * ends -- so a fiber that became ready meanwhile (CollBroad's compute burst in the 2A7F1C wait) ran on a
+ * small core. Here the main thread goes back to the top core first, and makes no more swaps in this wait
+ * (racacit_wait_begin's racacit_swap_end resets the count). "[sched]" core swap: "back for a fiber". */
+extern "C" void racacit_fiber_top_hook(void)
+{
+    if (!__atomic_load_n(&g_racacit_main_off_top, __ATOMIC_RELAXED)) return;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RACACIT_FIBER_TOP"); on = !(e && *e == '0'); }
+    if (!on) return;
+    if (t_is_main < 0) t_is_main = g_racacit_main_tid && (long)gettid() == g_racacit_main_tid;
+    if (t_is_main <= 0 || !t_swap_main) return;
+    racacit_swap_end();
+    t_swap_picks = 4;   /* (racacit_swap_poll: at most 4 a wait) */
+    SWAP_COUNT(3);
 }
 
 /* For a helper thread whose timing does not matter (button_prompts.cpp's memory scans, the
@@ -1644,30 +1738,102 @@ static void* racacit_sched_thread(void*)
           for (int k = 0; k < 4; k++) fn0[k] = fn[k]; }
         /* ...and by job: which of the two the main thread really runs, how each parks, and what its
          * lane does meanwhile (v113-android.44). */
-        { static unsigned long fk0[3][7]; static const char* const k_job[3] = { "narrow", "broad", "other" };
+        { static unsigned long fk0[3][9]; static const char* const k_job[3] = { "narrow", "broad", "other" };
           for (int j = 0; j < 3; j++) {
-              unsigned long v[7]; int any = 0;
-              for (int i = 0; i < 7; i++) { v[i] = __atomic_load_n(&g_racacit_fiber_k[j][i], __ATOMIC_RELAXED); any |= v[i] != fk0[j][i]; }
-              if (any && secs > 0 && o < (int)sizeof msg - 200)
-                  o += snprintf(msg + o, sizeof msg - o, " | %s: %.0f jobs/s, main %.0f/s, lane %.0f/s, parks %.0f/s on a line + %.0f/s polling (%.0f/s lane-only), lane sleeps %.0f/s",
+              unsigned long v[9]; int any = 0;
+              for (int i = 0; i < 9; i++) { v[i] = __atomic_load_n(&g_racacit_fiber_k[j][i], __ATOMIC_RELAXED); any |= v[i] != fk0[j][i]; }
+              if (any && secs > 0 && o < (int)sizeof msg - 260)
+                  o += snprintf(msg + o, sizeof msg - o, " | %s: %.0f jobs/s, main %.0f/s, lane %.0f/s, parks %.0f/s on a line + %.0f/s polling (%.0f/s lane-only), lane sleeps %.0f/s, restarts in the fiber %.0f/s, left it %.0f/s",
                                 k_job[j], (v[0] - fk0[j][0]) / secs, (v[1] - fk0[j][1]) / secs, (v[2] - fk0[j][2]) / secs, (v[3] - fk0[j][3]) / secs,
-                                (v[4] - fk0[j][4]) / secs, (v[5] - fk0[j][5]) / secs, (v[6] - fk0[j][6]) / secs);
-              for (int i = 0; i < 7; i++) fk0[j][i] = v[i];
+                                (v[4] - fk0[j][4]) / secs, (v[5] - fk0[j][5]) / secs, (v[6] - fk0[j][6]) / secs,
+                                (v[7] - fk0[j][7]) / secs, (v[8] - fk0[j][8]) / secs);
+              for (int i = 0; i < 9; i++) fk0[j][i] = v[i];
           } }
         /* v121-android.65: the core swap -- waits that moved the main thread off the top core, lanes given it. */
-        { static unsigned long sw0[3]; unsigned long sw[3];
-          for (int k = 0; k < 3; k++) sw[k] = __atomic_load_n(&s_swap_n[k], __ATOMIC_RELAXED);
-          if (secs > 0 && o < (int)sizeof msg - 80)
-              o += snprintf(msg + o, sizeof msg - o, " | core swap: %.0f waits/s, %.0f lanes/s to the top core",
-                            (sw[0] - sw0[0]) / secs, (sw[1] - sw0[1]) / secs);
-          for (int k = 0; k < 3; k++) sw0[k] = sw[k]; }
+        { static unsigned long sw0[4]; unsigned long sw[4];
+          for (int k = 0; k < 4; k++) sw[k] = __atomic_load_n(&s_swap_n[k], __ATOMIC_RELAXED);
+          if (secs > 0 && o < (int)sizeof msg - 110)
+              o += snprintf(msg + o, sizeof msg - o, " | core swap: %.0f waits/s, %.0f lanes/s to the top core, %.0f/s back for a fiber",
+                            (sw[0] - sw0[0]) / secs, (sw[1] - sw0[1]) / secs, (sw[3] - sw0[3]) / secs);
+          for (int k = 0; k < 4; k++) sw0[k] = sw[k]; }
         if (shown && s_sched_lines) android_log_direct(msg);
+        /* 0.2.0.13, "[collwait]": the main thread's waits split (stubs.cpp racacit_wait_poll) and the
+         * slices the collision lanes ran (spu_drain.c g_racacit_lanerun), ms a second. */
+        { static unsigned long long cw0[2][9], fr0[3], lr0[3][7], wk0[3][4][2];
+          unsigned long long cw[2][9], fr[3], lr[3][7], wk[3][4][2];
+          for (int k = 0; k < 3; k++) for (int r = 0; r < 4; r++) for (int i = 0; i < 2; i++) wk[k][r][i] = __atomic_load_n(&g_racacit_wake[k][r][i], __ATOMIC_RELAXED);
+          for (int w = 0; w < 2; w++) for (int c = 0; c < 9; c++) cw[w][c] = __atomic_load_n(&g_racacit_cw[w][c], __ATOMIC_RELAXED);
+          for (int k = 0; k < 3; k++) fr[k] = __atomic_load_n(&g_racacit_cw_run[k], __ATOMIC_RELAXED);
+          for (int k = 0; k < 3; k++) for (int i = 0; i < 7; i++) lr[k][i] = __atomic_load_n(&g_racacit_lanerun[k][i], __ATOMIC_RELAXED);
+          if (shown && s_sched_lines && secs > 0) {
+              const double t = 19200.0 * secs;   /* lane-clock ticks per ms, times the seconds */
+              char cl[2400]; int q = snprintf(cl, sizeof cl, "[collwait] main thread, ms a second:");
+              static const char* const wn[2] = { "2A7F1C wait", "other waits" };
+              for (int w = 0; w < 2; w++)
+                  q += snprintf(cl + q, sizeof cl - q, " %s: ran narrow %.1f broad %.1f other %.1f (%.1f of it on the small cores), spun with broad on a lane %.1f, narrow/other on a lane %.1f, parked %.1f, idle %.1f, no fiber %.1f;",
+                                wn[w], (cw[w][0] - cw0[w][0]) / t, (cw[w][1] - cw0[w][1]) / t, (cw[w][2] - cw0[w][2]) / t, (cw[w][7] - cw0[w][7]) / t,
+                                (cw[w][3] - cw0[w][3]) / t, (cw[w][4] - cw0[w][4]) / t, (cw[w][5] - cw0[w][5]) / t, (cw[w][8] - cw0[w][8]) / t,
+                                (cw[w][6] - cw0[w][6]) / t);
+              q += snprintf(cl + q, sizeof cl - q, " all main-thread fiber runs: narrow %.1f broad %.1f other %.1f;",
+                            (fr[0] - fr0[0]) / t, (fr[1] - fr0[1]) / t, (fr[2] - fr0[2]) / t);
+              static const char* const kn[3] = { "narrow", "broad", "other" };
+              for (int k = 0; k < 3 && q < (int)sizeof cl - 200; k++)
+                  if (lr[k][1] != lr0[k][1] || lr[k][4] != lr0[k][4])
+                      q += snprintf(cl + q, sizeof cl - q, " %s lane slices: first %.0f/s %.1f ms/s (longest %.2f ms), later %.0f/s %.1f ms/s (longest %.2f ms, %.0f/s taken with the main thread away);",
+                                    kn[k], (lr[k][1] - lr0[k][1]) / secs, (lr[k][0] - lr0[k][0]) / t, lr[k][2] / 19200.0,
+                                    (lr[k][4] - lr0[k][4]) / secs, (lr[k][3] - lr0[k][3]) / t, lr[k][5] / 19200.0, (lr[k][6] - lr0[k][6]) / secs);
+              for (int k = 0; k < 2 && q < (int)sizeof cl - 200; k++) {
+                  static const char* const rn[4] = { "polling", "event", "line changed", "bound" };
+                  q += snprintf(cl + q, sizeof cl - q, " %s resumes by the main thread, woken by:", kn[k]);
+                  for (int r = 0; r < 4; r++) {
+                      const double n = (double)(wk[k][r][0] - wk0[k][r][0]);
+                      q += snprintf(cl + q, sizeof cl - q, " %s %.0f/s (%.1f us parked)%s", rn[r], n / secs,
+                                    n > 0 ? (double)(wk[k][r][1] - wk0[k][r][1]) / 19.2 / n : 0.0, r < 3 ? "," : ";");
+                  }
+              }
+              { static unsigned long long wr0[2][7], wg0[8];
+                static const char* const wn2[7] = { "main game code", "main in narrow", "main in broad", "lane in narrow", "lane in broad", "other lane jobs", "other threads" };
+                for (int k = 0; k < 2 && q < (int)sizeof cl - 300; k++) {
+                    q += snprintf(cl + q, sizeof cl - q, " %s's line broken by:", kn[k]);
+                    for (int i = 0; i < 7; i++) {
+                        const unsigned long long v = __atomic_load_n(&g_racacit_waker[k][i], __ATOMIC_RELAXED);
+                        q += snprintf(cl + q, sizeof cl - q, " %s %.0f/s%s", wn2[i], (v - wr0[k][i]) / secs, i < 6 ? "," : ";");
+                        wr0[k][i] = v;
+                    }
+                }
+                q += snprintf(cl + q, sizeof cl - q, " other lane jobs:");
+                for (int i = 0; i < 8 && q < (int)sizeof cl - 40; i++) {
+                    const unsigned long long g = g_racacit_waker_guid[i][0], v = __atomic_load_n(&g_racacit_waker_guid[i][1], __ATOMIC_RELAXED);
+                    if (!g) break;
+                    if (v != wg0[i]) q += snprintf(cl + q, sizeof cl - q, " %08llx %.0f/s", g, (v - wg0[i]) / secs);
+                    wg0[i] = v;
+                } }
+              android_log_direct(cl);
+          }
+          memcpy(cw0, cw, sizeof cw); memcpy(fr0, fr, sizeof fr); memcpy(lr0, lr, sizeof lr); memcpy(wk0, wk, sizeof wk);
+          for (int k = 0; k < 3; k++) { g_racacit_lanerun[k][2] = 0; g_racacit_lanerun[k][5] = 0; } }
+        /* 0.2.0.46, "[native]": CollNarrow's 0x380 gather (racacit_native_coll.h), calls a second: the plain loop
+         * unchecked (+ after the exact vertex pass), checked to the end, given up (the lifted loop reran), and why the
+         * rest stayed lifted. */
+        { static unsigned long long ns0[9];
+          if (&g_racacit_coll_stat[0] != nullptr && shown && s_sched_lines && secs > 0) {
+              unsigned long long ns[9];
+              for (int k = 0; k < 9; k++) ns[k] = __atomic_load_n(&g_racacit_coll_stat[k], __ATOMIC_RELAXED);
+              char nl[420];
+              snprintf(nl, sizeof nl, "[native] collision gather 0x380, calls a second: plain %.0f + %.0f after the vertex pass, checked %.0f, gave up %.0f; lifted: off %.0f, event pending %.0f, group count %.0f, range wraps %.0f; vertex passes %.0f",
+                       (ns[0] - ns0[0]) / secs, (ns[1] - ns0[1]) / secs, (ns[2] - ns0[2]) / secs, (ns[3] - ns0[3]) / secs,
+                       (ns[4] - ns0[4]) / secs, (ns[5] - ns0[5]) / secs, (ns[6] - ns0[6]) / secs, (ns[7] - ns0[7]) / secs,
+                       (ns[8] - ns0[8]) / secs);
+              android_log_direct(nl);
+              memcpy(ns0, ns, sizeof ns);
+          } }
         /* The sound module's computed branches (spu_channels.c "[ib2]"): fast memo or slow walk, and why. */
         { if (g_racacit_ib2[0]) { char ib[900]; racacit_ib2_report(ib, (int)sizeof ib); android_log_direct(ib); } }
     }
     return NULL;
 }
 
+extern "C" void racacit_thermal_start(void);   /* thermal_gov.cpp */
 static void android_swap_setup(void)
 {
     /* "[sched]" off unless asked for (RACACIT_SCHED_STATS=1 or RACACIT_PROFILE=1: racacit_diag.h);
@@ -1696,6 +1862,9 @@ static void android_swap_setup(void)
         snprintf(msg, sizeof msg, "[android] core swap: %s", g_racacit_core_swap ? "on" : "off");
     }
     android_log_direct(msg);
+    /* 0.2.0.43: the temperature limit (thermal_gov.cpp, RACACIT_TEMP_LIMIT, default 80 C): after the core swap's
+     * setting, which it turns off while the device is warm. */
+    racacit_thermal_start();
 }
 
 static void android_setup(int* argc, char*** argv)
@@ -1849,9 +2018,31 @@ static void android_setup(int* argc, char*** argv)
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "RACiT game path", "The selected game program path is too long.", nullptr);
         exit(EXIT_FAILURE);
     }
+    /* Photo mode's pictures (rsx_photo.c): beside the game folder the player picked, where a file manager sees
+     * them (app storage under Android/data is hidden on Android 13). */
+    {
+        char photos[1024];
+        snprintf(photos, sizeof photos, "%s/photos", root);
+        setenv("RACACIT_PHOTO_DIR", photos, 0);
+    }
     static char* s_argv[3] = { (char*)"racacit", s_android_eboot, NULL };
     *argc = 2; *argv = s_argv;
     printf("[android] files dir: %s\n[android] EBOOT: %s\n", base, s_android_eboot);
+    {   /* For player reports: which build, and how much memory the device has and has free at the start
+         * (a Thor comes with 8, 12 or 16 GB; a log that just stops early can be the system's low-memory
+         * killer, which leaves no line of its own). */
+        unsigned long long total_kb = 0, avail_kb = 0;
+        if (FILE* f = fopen("/proc/meminfo", "r")) {
+            char l[128];
+            while (fgets(l, sizeof l, f)) {
+                sscanf(l, "MemTotal: %llu kB", &total_kb);
+                sscanf(l, "MemAvailable: %llu kB", &avail_kb);
+            }
+            fclose(f);
+        }
+        printf("[android] native build %s %s; memory %llu MB total, %llu MB free at start\n",
+               __DATE__, __TIME__, total_kb / 1024, avail_kb / 1024);
+    }
 
     if (access(s_android_eboot, R_OK) != 0) {
         char msg[1400];
@@ -1974,19 +2165,41 @@ static LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* The exe's manifest makes the process code page UTF-8, and the launcher writes settings.txt
+ * as UTF-8. A settings.txt saved by hand in the system's old code page (Windows-1252 and
+ * the like) still works: a value that isn't valid UTF-8 is converted from that code page. */
+static void settings_value_to_utf8(char* v, size_t size)
+{
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, v, -1, nullptr, 0) > 0) return;
+    UINT cp = 0;
+    if (!GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                         (LPWSTR)&cp, sizeof cp / sizeof(WCHAR)) || !cp) return;
+    wchar_t w[2048];
+    if (!MultiByteToWideChar(cp, 0, v, -1, w, 2048)) return;
+    char u[2048 * 3];
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, nullptr, nullptr)) snprintf(v, size, "%s", u);
+}
+
 static void windows_setup(int* argc, char*** argv)
 {
-    char dir[MAX_PATH * 2];
+    /* UTF-8 takes up to 3 bytes for each of a path's MAX_PATH characters. */
+    char dir[MAX_PATH * 3];
     GetModuleFileNameA(NULL, dir, sizeof dir);
     char* slash = strrchr(dir, '\\');
     if (slash) *slash = 0;
 
-    char path[MAX_PATH * 3];
-    char game[MAX_PATH * 2] = "";
+    char path[MAX_PATH * 4];
+    char game[MAX_PATH * 3] = "";
     /* RACACIT_SETTINGS_FILE (set by the Windows launcher: its data\settings.txt)
      * names the settings file; else settings.txt beside the exe. */
     if (const char* sf = getenv("RACACIT_SETTINGS_FILE"); sf && *sf) snprintf(path, sizeof path, "%s", sf);
     else snprintf(path, sizeof path, "%s\\settings.txt", dir);
+    /* From the launcher, what it set (its paths, mod overrides) wins and the file only
+     * fills in the rest -- except a PS3_HDD0_ROOT set by hand, which keeps pointing at
+     * the player's saves as in 1.0.1. Playing update 1.20 (PS3_HDD0_HOME_ROOT set) the
+     * launcher's own dev_hdd0 holds the update, so only the saves (home) move there. */
+    const char* launched = getenv("RACACIT_LAUNCHER");
+    const bool from_launcher = launched && strcmp(launched, "1") == 0;
     if (FILE* f = fopen(path, "r")) {
         char line[2048];
         while (fgets(line, sizeof line, f)) {
@@ -2000,8 +2213,16 @@ static void windows_setup(int* argc, char*** argv)
             while (*val == ' ' || *val == '"') val++;
             char v[2048]; snprintf(v, sizeof v, "%s", val);
             size_t n = strlen(v); while (n && v[n - 1] == '"') v[--n] = 0;
+            settings_value_to_utf8(v, sizeof v);
             if (!_stricmp(line, "GAME")) snprintf(game, sizeof game, "%s", v);
-            else _putenv_s(line, v);
+            else if (from_launcher && !_stricmp(line, "PS3_HDD0_ROOT") && v[0]) {
+                const char* home = getenv("PS3_HDD0_HOME_ROOT");
+                if (home && *home) {
+                    char h[2100]; snprintf(h, sizeof h, "%s\\home", v);
+                    _putenv_s("PS3_HDD0_HOME_ROOT", h);
+                } else _putenv_s(line, v);
+            }
+            else if (!from_launcher || !getenv(line)) _putenv_s(line, v);
         }
         fclose(f);
     }
@@ -2202,16 +2423,66 @@ extern "C" int racacit_entry(void)
 #endif
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+static void linux_load_settings()
+{
+    namespace fs = std::filesystem;
+    fs::path path;
+    if (const char* file = getenv("RACACIT_SETTINGS_FILE")) {
+        if (!*file) return;
+        path = file;
+    } else {
+        const char* config = getenv("XDG_CONFIG_HOME");
+        fs::path dir = config ? fs::path(config) : fs::path();
+        if (!dir.is_absolute()) {
+            const char* home = getenv("HOME");
+            if (!home || !*home) return;
+            dir = fs::path(home) / ".config";
+        }
+        dir /= "racit";
+        std::error_code error;
+        fs::create_directories(dir, error);
+        if (error) return;
+        path = dir / "settings.txt";
+        setenv("RACACIT_SETTINGS_FILE", path.c_str(), 0);
+    }
+
+    std::ifstream file(path);
+    for (std::string line; std::getline(file, line); ) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 8, "RACACIT_") != 0) continue;
+        const size_t separator = line.find('=');
+        if (separator == std::string::npos) continue;
+        line[separator] = '\0';
+        setenv(line.c_str(), line.c_str() + separator + 1, 0);
+    }
+}
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    linux_load_settings();
+#endif
+#ifdef __APPLE__
+    LOAD_STAT("main() entered");
+#endif
 #if defined(__APPLE__) && defined(RACACIT_HAVE_VULKAN)
     /* Preserve IEEE shader guards before SDL or the Vulkan loader starts.
      * Pending asynchronous pipelines currently skip draws in this backend. */
     setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
     setenv("RACACIT_ASYNC_PIPELINES", "0", 0);
+#endif
+#if defined(RACACIT_HAVE_VULKAN) && (defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__)))
+    /* Desktop defaults for a direct launch. Explicit settings and headless runs can override them. */
     setenv("RACACIT_HLE_SPURS", "1", 0);
     setenv("RACACIT_KBM", "1", 0);
     setenv("PS3RECOMP_VK_WINDOW", "1", 0);
+    /* As on Windows: the guest's own shader programs, and the title the
+     * renderer's per-game paths key on. Without them it takes the vtable path and
+     * never uploads a texture, so the window stays black (#72). */
+    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 0);
+    setenv("PS3_TITLE", "Ratchet & Clank: A Crack in Time", 0);
 #endif
 #ifdef __ANDROID__
     android_setup(&argc, &argv);
@@ -2245,6 +2516,7 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== ps3recomp game runner ===\n");
+    racit_benchmark_setup();   /* RACACIT_BENCHMARK=1: after every platform read its settings */
 #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
     /* Which exe and which processor: a player's log said neither, and the
      * older-CPU build's slow paths were found only by matching its stall
@@ -2294,6 +2566,11 @@ int main(int argc, char** argv)
         /* The lifted code is built with PPU_INL_NO_HOLE (game/CMakeLists.txt):
          * ppu_run ends its inline memory window below that page instead. */
         ppu_inl_clip_hole = 1;
+        /* The title reserves its 256 MB heap with sys_mmapper_allocate_address
+         * (256 MB aligned) and has always been given 0x20000000; the GCM IO
+         * comment above, the write-watch ranges and the prompt scans expect it
+         * there. ps3recomp v0.19 starts mapper regions at 0x40000000. */
+        sys_mapper_base = 0x20000000u;
     }
 
 #if defined(__ANDROID__) && defined(RACACIT_HAVE_VULKAN)
@@ -2329,10 +2606,17 @@ int main(int argc, char** argv)
     /* Real title id (BCUS98124) from PARAM.SFO; without this cellGame,
      * save data and trophies all fall back to the BLES00000 placeholder. */
     {
-        char sfo[1100];
-        snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
-        cellGame_init_from_paramsfo(sfo);
+        const char* update_sfo = getenv("PS3_UPDATE_PARAM_SFO");
+        if (update_sfo && *update_sfo) {
+            cellGame_init_from_paramsfo(update_sfo);
+        } else {
+            char sfo[1100];
+            snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
+            cellGame_init_from_paramsfo(sfo);
+        }
     }
+    /* Before the game checks its game data (menu_archive.cpp: GitHub #169). */
+    racit_menu_archive_restore_game_data(ppu_vfs_root, cellGame_get_title_id());
 
     ppu_recomp_register();   /* lifted function table -> address map */
     /* SPU job ELFs the WWS job manager stages at LS 0x4000 (SCREAM synth,

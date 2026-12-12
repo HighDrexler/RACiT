@@ -142,7 +142,7 @@ extern "C" void ps3_load_prx_modules(void)
  */
 
 /* ---------------------------------------------------------------------------
- * Guest setjmp/longjmp (Lua error handling) -- see scripts/patch_lift.py.
+ * Guest setjmp/longjmp (Lua error handling) -- see patch-lift (rust/racit-lift).
  * A per-thread stack of host jmp_bufs keyed by the 16-byte-aligned guest
  * jmp_buf address (the guest routines align it the same way).
  * -----------------------------------------------------------------------*/
@@ -184,7 +184,7 @@ extern "C" void racacit_longjmp(uint32_t guest_buf)
  * no file, no licence. (There are no .rap licences in a disc dump, so an
  * .edat that does exist cannot be decrypted either; report it as unlicensed.)
  * -----------------------------------------------------------------------*/
-#include "../tools/ps3recomp/runtime/ppu/ppu_context.h"
+#include "ppu_context.h"
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
 extern "C" uint8_t* vm_base;
 static void racacit_npdrm_is_available(ppu_context* ctx)
@@ -207,7 +207,7 @@ __attribute__((constructor)) static void racacit_register_npdrm(void)
  * language (cellSysutilGetSystemParamInt, CELL_SYSUTIL_SYSTEMPARAM_ID_LANG)
  * and loads that translation from the disc. The USA disc has the text and
  * speech of all six; its list of allowed languages stops at en, fr, es, and
- * scripts/patch_lift.py #15 opens it. The runtime's answer is always 1,
+ * patch-lift (rust/racit-lift) #15 opens it. The runtime's answer is always 1,
  * English (US). This handler gives the chosen one instead and answers
  * every other id exactly as the runtime's table does (v91: LANG and
  * ENTER_BUTTON_ASSIGN 1 = Cross, 0x141 and 0x152 1, the rest of its known
@@ -385,7 +385,7 @@ static void racacit_lua_alltrace_init(void)   /* first script execute(): setting
 }
 
 /* racacit: RACACIT_LUA_CTRACE=1 (diagnostic) -- the entry of the script
- * functions patch_lift.py lists (scenes, speech, cameras, control), with up to
+ * functions patch-lift lists (scenes, speech, cameras, control), with up to
  * four arguments. Lua 5.1 with 8-byte TValues (value, then type; numbers are
  * floats): L->top at +8, L->base at +12. Repeats of one name are thinned. */
 extern "C" void vm_write32(uint64_t a, uint32_t v);
@@ -397,7 +397,7 @@ extern "C" void ds_player_stop_lines(int all);
 extern "C" void ds_player_stream_pause(uint32_t stream, int on);
 extern "C" unsigned long long ps3_qpc_us(void);
 /* func_0099B4E0, SCREAM's stream pause callback (r3 the stream, r4 paused), patched in by
- * patch_lift.py. It fires for every stream at every start too, paused then resumed: only a
+ * patch-lift. It fires for every stream at every start too, paused then resumed: only a
  * stream that stays paused means anything (ds_player.c). RACACIT_DS_DEBUG=1 logs them. */
 extern "C" void racacit_stream_pause_hook(ppu_context* ctx)
 {
@@ -487,7 +487,7 @@ extern "C" void racacit_luac_trace(ppu_context* ctx, const char* name)
  * than a radius from the sphere's centre in today's camera space, the box is
  * rebuilt around that point, and from then on follows the sphere every frame
  * for as long as the game leaves it untouched. A box the game keeps current
- * is left exactly as computed. patch_lift.py calls this before the box is read.
+ * is left exactly as computed. patch-lift calls this before the box is read.
  * RACACIT_KEEP_STALE_BOXES=1 turns it off.
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write32(uint64_t a, uint32_t v);
@@ -542,7 +542,7 @@ extern "C" void racacit_caster_box(uint32_t moby)
  * Insomniac's movie layer keeps a table of 32-byte slots: slot+0 is the BINK*,
  * slot+8 "stopped", slot+9 "loop". func_006511BC is the per-frame update for a
  * slot and returns 1 while the movie is still playing, 0 once it has ended --
- * its caller then stops and closes it. scripts/patch_lift.py routes that
+ * its caller then stops and closes it. patch-lift (rust/racit-lift) routes that
  * return value and every BinkOpen (func_009A8798, called from func_0065282C)
  * through the two hooks below. A START press during a one-shot movie makes
  * the update report "ended", so the game's own end-of-movie path runs exactly
@@ -656,17 +656,95 @@ extern "C" uint32_t racacit_movie_update_hook(uint32_t slot, uint32_t playing)
  * logos shown, PRESS START stays: the menu would have to be opened after the
  * CardController's last card, which no hook here sees.
  * -----------------------------------------------------------------------*/
+#ifdef __APPLE__
+extern "C" int racacit_load_stats_on(void);      /* game/main.cpp, RACACIT_LOAD_STATS */
+extern "C" double racacit_since_start_ms(void);
+#endif
 void func_004C64C8(ppu_context* ctx);
 void func_0094EF08(ppu_context* ctx);
 extern "C" void ps3_indirect_call(ppu_context* ctx);
 extern "C" void vm_write8(uint64_t a, uint8_t v);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 
+/* Continue at start (RACACIT_AUTO_CONTINUE=1, off by default): boot past the
+ * logos, PRESS START and the main menu into the latest save. It skips the
+ * first two as the settings above do, then once the main menu is up presses
+ * Cross on LOAD (the menu's first focus when there are saves) through the pad
+ * (runtime cellPad.c racit_pad_host_press), and the load list that follows
+ * takes the newest save without showing (cellSaveData.c
+ * racit_save_autopick_once). With no save of this game it stays on the main
+ * menu, where Cross would start a new game. A player who touches any control
+ * first stops it there. */
+#include <chrono>
+#include <thread>
+extern "C" void racit_pad_host_press(unsigned mask, int reports);
+extern "C" void racit_pad_host_cancel(void);
+extern "C" void racit_pad_host_clear(void);
+extern "C" int racit_pad_player_active(void);
+extern "C" void racit_save_autopick_once(void);
+extern "C" void racit_save_autopick_cancel(void);
+extern "C" int racit_save_autopick_pending(void);
+extern "C" int racit_save_autopick_taken(void);
+extern "C" int racit_save_any(const char* prefix);
+static int front_end_auto_continue(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("RACACIT_AUTO_CONTINUE");
+        const char* b = getenv("RACACIT_BENCHMARK");   /* the benchmark presses LOAD itself */
+        on = (e && *e == '1' && !(b && *b == '1')) ? 1 : 0;
+    }
+    return on;
+}
+static void front_end_continue_run(void)
+{
+    using namespace std::chrono;
+    const auto t0 = steady_clock::now();
+    const auto ms = [&] { return (long long)duration_cast<milliseconds>(steady_clock::now() - t0).count(); };
+    /* CreateOptions runs ten frames after Init; give the menu time to take input. */
+    std::this_thread::sleep_for(milliseconds(1500));
+    /* Armed once: a retry only presses Cross again while that same request is
+     * still waiting, never after the Load list has taken it. */
+    const int taken = racit_save_autopick_taken();
+    racit_save_autopick_once();
+    for (int tries = 0; tries < 8; tries++) {
+        if (racit_pad_player_active()) {
+            racit_save_autopick_cancel();
+            fprintf(stderr, "[front-end] continue at start: a control was used, staying on the menu%c", 10);
+            return;
+        }
+        if (racit_save_autopick_taken() != taken || !racit_save_autopick_pending()) {
+            racit_pad_host_clear();
+            fprintf(stderr, "[front-end] continue at start: the Load list took the press (%lld ms after the menu)%c", ms(), 10);
+            return;
+        }
+        racit_pad_host_press(0x4000u, 6);   /* Cross */
+        if (racit_pad_player_active()) {   /* Settings or a control in between: undo it */
+            racit_pad_host_cancel();
+            racit_save_autopick_cancel();
+            fprintf(stderr, "[front-end] continue at start: a control was used, staying on the menu%c", 10);
+            return;
+        }
+        fprintf(stderr, "[front-end] continue at start: Cross on LOAD at %lld ms%c", ms(), 10);
+        for (int i = 0; i < 20; i++) {
+            std::this_thread::sleep_for(milliseconds(100));
+            if (!racit_save_autopick_pending()) {
+                racit_pad_host_clear();
+                fprintf(stderr, "[front-end] continue at start: the Load list took the press (%lld ms after the menu)%c", ms(), 10);
+                return;
+            }
+        }
+    }
+    racit_pad_host_clear();   /* the press and the pick expire together */
+    racit_save_autopick_cancel();
+    fprintf(stderr, "[front-end] continue at start: the load list never came, staying on the menu%c", 10);
+}
+
 static int front_end_skip_intro(void)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("RACACIT_SKIP_INTRO"); on = (e && *e == '1') ? 1 : 0; }   /* off unless chosen: the seizure warning shows */
-    return on;
+    return on || front_end_auto_continue();
 }
 static uint32_t s_front_end_menu;   /* movie handle whose PRESS START is skipped after Init */
 
@@ -764,9 +842,10 @@ extern "C" void racacit_front_end_cards(ppu_context* ctx)
             mode, nm, ok ? "" : " -- SetVariable said no");
     static int skip_start = -1;
     if (skip_start < 0) { const char* e = getenv("RACACIT_SKIP_PRESS_START"); skip_start = (e && *e == '1') ? 1 : 0; }
-    s_front_end_menu = (ok && skip_start) ? (uint32_t)c.gpr[27] : 0u;
+    s_front_end_menu = (ok && (skip_start || front_end_auto_continue())) ? (uint32_t)c.gpr[27] : 0u;
 }
 
+extern "C" void racit_benchmark_menu_open(void);   /* benchmark.cpp */
 extern "C" void racacit_front_end_menu(ppu_context* ctx)
 {
     const uint32_t handle = s_front_end_menu;
@@ -785,6 +864,19 @@ extern "C" void racacit_front_end_menu(ppu_context* ctx)
     front_end_leave(ctx, c);
     fprintf(stderr, "[front-end] PRESS START skipped: main menu opens (RACACIT_SKIP_PRESS_START)%s\n",
             ok ? "" : " -- SetVariable said no");
+    racit_benchmark_menu_open();
+    if (ok && front_end_auto_continue()) {
+#ifdef RACACIT_BCES00511
+        static const char kTitle[] = "BCES00511";
+#else
+        static const char kTitle[] = "BCUS98124";
+#endif
+        if (racit_save_any(kTitle)) std::thread(front_end_continue_run).detach();
+        else fprintf(stderr, "[front-end] continue at start: no save yet, staying on the menu%c", 10);
+    }
+#ifdef __APPLE__
+    { if (racacit_load_stats_on()) fprintf(stderr, "[load-stats] %8.0f ms: main menu (CreateOptions in 10 frames)%c", racacit_since_start_ms(), 10); }
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -797,7 +889,7 @@ extern "C" void racacit_front_end_menu(ppu_context* ctx)
  * options reach the three queue functions (func_0004E7B8 movie, 0004E598
  * cinematic, 0004E6F0 scene) as r5, with the abort flag at +0x61 -- the
  * option defaults to false, which is why some cutscenes could never be
- * skipped. patch_lift.py calls this at each queue function's entry.
+ * skipped. patch-lift calls this at each queue function's entry.
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write8(uint64_t a, uint8_t v);
 extern "C" void racacit_force_abort(uint32_t opts, int kind)
@@ -835,7 +927,7 @@ extern "C" void racacit_force_abort(uint32_t opts, int kind)
  * resync, the game's "GPU sit and spin" watchdog, and a level that never
  * appeared while its audio played.
  *
- * patch_lift.py calls this after each of the two put writes: wait = 0 wakes
+ * patch-lift calls this after each of the two put writes: wait = 0 wakes
  * the walker (the title waits for idle itself), wait = 1 blocks until the
  * walker has caught up, which is what the hardware guarantees here.
  * -----------------------------------------------------------------------*/
@@ -857,7 +949,7 @@ extern "C" void racacit_gcm_put_moved(int wait)
  * the given id, so LOAD on any save goes straight to that level -- e.g. 2 =
  * zolar_forest, the first Ratchet level. Ids come from the name table at
  * 0xDE1820 (1 great_clock_a, 2 zolar_forest, 3 space_sector_1, ...).
- * patch_lift.py calls this at the function's entry.
+ * patch-lift calls this at the function's entry.
  * -----------------------------------------------------------------------*/
 /* "Clank levels: Skip" in the Settings menu (RACACIT_SKIP_CLANK=1): a load into
  * one of Clank's Great Clock levels goes to the level that Great Clock level
@@ -878,7 +970,7 @@ extern "C" void racacit_gcm_put_moved(int wait)
  * and the game's other cameras keep their own. Its field of view (+0x90, in
  * degrees: 75.9 on Zolar) eases toward a
  * target (+0x1D4) every frame (func_0003E874): racacit_follow_fov scales the
- * target there (patch_lift.py #18), so a change glides in like the game's own
+ * target there (patch-lift #18), so a change glides in like the game's own
  * zooms, and the camera manager carries the angle on into the struct at
  * 0x00F511A0 (+0x90) that the picture is drawn from. The scripts'
  * get_follow_cam_fov (func_0022CDC0) gets the angle back unscaled.
@@ -933,7 +1025,7 @@ extern "C" double racacit_follow_dist_unscale(double d)
     return k == 100 ? d : d * (100.0 / k);
 }
 
-/* The game's owner bonuses (patch_lift.py #19; RACACIT_BONUSES=0 leaves the
+/* The game's owner bonuses (patch-lift #19; RACACIT_BONUSES=0 leaves the
  * game's own answers). On a PS3 the "NP DRM" thread (func_0029AFCC) looks for
  * the pre-order licences (/dev_hdd0/game/<ACiT id>/USRDIR/preorder_*.edat) and
  * for the other two games installed (/dev_hdd0/game/<id>/PARAM.SFO) and keeps
@@ -1029,7 +1121,7 @@ extern "C" void racacit_bonus_grant(uint32_t player, uint32_t pool)
 }
 
 /* Armor looks, picked in the game's own Extras > Skins menu (settings.txt
- * RACACIT_ARMOR_LOOK; scripts/patch_lift.py #16 and #17): Ratchet wears the
+ * RACACIT_ARMOR_LOOK; patch-lift (rust/racit-lift) #16 and #17): Ratchet wears the
  * chosen armor's look -- 1 Holoflux, 2 Ectoflux, 3 Thermaflux, 4 Hyperflux --
  * whichever armor he has. Only his part mask (func_001709B4) asks: the damage he
  * takes is the worn armor's, set with it (hero +0x17F8), and the save, the
@@ -1149,17 +1241,41 @@ extern "C" uint32_t racacit_equip_skin(uint32_t skin)
     return skin;
 }
 
+/* The level change itself (func_0029A4F4, right after this hook) turns a trip to
+ * space sector 2, 3 or 4 (6, 10, 15) into Great Clock B, C or D (5, 9, 14) while
+ * that Clank level's record lacks bit 0x2, the bit finishing it sets (USA code at
+ * 332984 marks the level being left; 21FF48 marks all five at once). A skip never
+ * plays the level, so the bit stayed clear and the game sent the player straight
+ * back in: only Great Clock A could be skipped. Player log 2026-11-13: "Clank level
+ * 5 skipped -> 6", then great_clock_b loaded anyway ("can't get past the Vela
+ * Sector"). So the skip marks the level done before the level change reads it.
+ * The level records are in the player record at 0x00E248E0 (kChPlayer below; the
+ * level change reaches it through r30-0x7FD8): one per level id, 0x6C8 bytes
+ * apart, flags at +0xCB8. The European disc has the same layout and retarget.py
+ * moves the address. The mark goes into the save, as finishing the level would. */
+static void clank_level_mark_done(uint32_t clank_level, uint32_t next)
+{
+    const uint32_t ea = 0x00E248E0u + 0xCB8u + clank_level * 0x6C8u;
+    const uint32_t f = vm_read32(ea);
+    if (f & 2u) return;
+    vm_write32(ea, f | 2u);
+    fprintf(stderr, "[racacit] Clank level %u marked done, so level %u loads (Settings: Clank levels = Skip)\n", clank_level, next);
+}
+
 static uint32_t skip_clank_level(uint32_t level)
 {
     rsx_host_options o; rsx_host_ui_options(&o);
     if (!o.skip_clank) return level;
     /* great_clock_a..d and the level each one exits to. */
     static const uint32_t from[] = { 1, 5, 9, 14 }, to[] = { 2, 6, 10, 15 };
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++) {
         if (level == from[i]) {
             fprintf(stderr, "[racacit] Clank level %u skipped -> %u (Settings: Clank levels = Skip)\n", level, to[i]);
+            if (i) clank_level_mark_done(from[i], to[i]);      /* A has no such turn-back */
             return to[i];
         }
+        if (i && level == to[i]) clank_level_mark_done(from[i], to[i]);   /* the trip there */
+    }
     return level;
 }
 
@@ -1168,6 +1284,9 @@ extern "C" { volatile unsigned g_racacit_level_changes = 0; }
 extern "C" uint32_t racacit_level_change(uint32_t level)
 {
     g_racacit_level_changes = g_racacit_level_changes + 1;
+#ifdef __APPLE__
+    { if (racacit_load_stats_on()) fprintf(stderr, "[load-stats] %8.0f ms: level change to %u%c", racacit_since_start_ms(), level, 10); }
+#endif
     ds_player_stop_lines(1);   /* the game's voices end with the level: a line on the controller did not */
     static int done = 0;
     static long want = -1;
@@ -1210,6 +1329,24 @@ extern "C" uint32_t racacit_level_change(uint32_t level)
  * stale done-mark dropped"; RACACIT_COLLREC_KEEP=1 logs it but lets the write
  * through (the old behaviour). A narrow-phase fetch of a record already marked
  * done is logged as well, with which phase marked it and in which command.
+ *
+ * Backstop for the records that are not protected (2026-12-07, a player's
+ * two freezes on an i9-13900F, Space Sectors 1 and 3): the narrow phase
+ * fetched ring record 0x206D4F60 / 0x206D7760 with type 0x8000 (done bit
+ * set; nobody watched it, so the guard above could not drop the late write),
+ * and the lane never came back -- it was found looping in CollNarrow 0xED28
+ * while every other lane idled and the main thread waited. CollNarrow at
+ * 0xFA98 reads the type from its copy (LS 0x14F78) and calls the pre-handler
+ * at LS[0x10BD0 + 4*type] without masking bit 15: 0x8000 reads LS 0x30BD0,
+ * which is data. When that word is 0 nothing is called, and the later table
+ * lookups wrap back to the plain type, so the bit does no harm (Krell Canyon,
+ * 2026-12-07: 16 injected fetches, word 0 every time, no stall); when the data
+ * there is non-zero the lane calls into it. So the lane's COPY goes in with
+ * bit 15 cleared -- the same path as a zero word, without the call -- and the
+ * record is protected from then on. Logged as "... cleared in the lane's
+ * copy", with the word it would have called. RACACIT_COLLREC_CLEAR=0 turns
+ * this off (the old behaviour); RACACIT_COLLREC_INJECT=<n> sets the bit in
+ * the copy of every n-th narrow-phase fetch (a test of this path).
  * ------------------------------------------------------------------------- */
 extern "C" void spu_lockline_lock(void);
 extern "C" void spu_lockline_unlock(void);
@@ -1224,7 +1361,7 @@ extern "C" int  spu_coh_is_reserved(uint32_t addr);
 extern "C" void spu_coh_unreserve_line(uint32_t ea);
 struct CollRec  { uint32_t ea, gen, done_gen, inc; int done_by, owned, marked; unsigned long long last_prod; };
 struct CollSnap { const void* spu; uint32_t ea, gen, inc; };
-struct CollLog  { int kind, k, done_by; uint32_t ea, type, gen_was, gen_now, done_gen; };
+struct CollLog  { int kind, k, done_by; uint32_t ea, type, gen_was, gen_now, done_gen, injected, slot, word; };
 /* Besides a few fixed records (0x00F3CE00, the one in both owner freezes, is
  * rewritten every frame) the game cycles through rings of them (0x205DF780,
  * +0xA0, ...): ~4100 distinct ones in Great Clock D, each reused about every
@@ -1265,6 +1402,9 @@ static CollSnap* collrec_snap(const void* spu, int k, bool add)
 }
 static thread_local CollLog t_clog;     /* filled under the lock, printed after it */
 static int collrec_keep(void) { static int v = -1; if (v < 0) { const char* e = getenv("RACACIT_COLLREC_KEEP"); v = (e && *e == '1') ? 1 : 0; } return v; }
+static int collrec_clear(void) { static int v = -1; if (v < 0) { const char* e = getenv("RACACIT_COLLREC_CLEAR"); v = (e && *e == '0') ? 0 : 1; } return v; }
+static long collrec_inject_at(void) { static long v = -2; if (v == -2) { const char* e = getenv("RACACIT_COLLREC_INJECT"); v = (e && *e) ? atol(e) : -1; } return v; }
+static long s_crec_narrow_gets;         /* narrow-phase fetches, for RACACIT_COLLREC_INJECT */
 static inline uint32_t collrec_be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static int collrec_find(uint32_t ea, bool add)
 {
@@ -1315,9 +1455,11 @@ static void racacit_collrec_print(void)
     } else if (l.kind == 2) {
         if (s_crec_fetched_done <= 16 || (s_crec_fetched_done & 255) == 0)
             fprintf(stderr, "[collrec] narrow-phase lane fetched record 0x%08X already marked done (type 0x%04X, #%ld); "
-                            "last done-mark: %s, %s\n", l.ea, l.type, s_crec_fetched_done,
+                            "last done-mark: %s, %s; pre-handler LS[0x%05X] = 0x%08X%s%s\n", l.ea, l.type, s_crec_fetched_done,
                     l.done_by >= 0 ? kCollWho[l.done_by] : "none seen",
-                    l.done_by < 0 ? "-" : l.done_gen == l.gen_now ? "this command" : "an EARLIER command");
+                    l.done_by < 0 ? "-" : l.done_gen == l.gen_now ? "this command" : "an EARLIER command",
+                    l.slot, l.word, l.injected ? " (INJECTED test)" : "",
+                    collrec_clear() ? "; cleared in the lane's copy" : "; NOT cleared (RACACIT_COLLREC_CLEAR=0)");
     }
 }
 
@@ -1333,7 +1475,7 @@ static int racacit_collrec_get(void* spu, const uint8_t* ls, uint32_t lsa, uint3
     spu_lockline_lock();
     int i = collrec_find(ea, false);
     if (i < 0) {
-        if (s_crec_n >= kCollMax) { collrec_reset(); t_clog = CollLog{ 4, k, -1, ea, 0u, 0u, 0u, 0u }; }
+        if (s_crec_n >= kCollMax) { collrec_reset(); t_clog = CollLog{ 4, k, -1, ea, 0u, 0u, 0u, 0u, 0u, 0u, 0u }; }
         i = collrec_find(ea, true);
         if (i < 0) { spu_lockline_unlock(); return 0; }
     }
@@ -1343,25 +1485,28 @@ static int racacit_collrec_get(void* spu, const uint8_t* ls, uint32_t lsa, uint3
         if (!r.marked && r.last_prod && now - r.last_prod < 500000ull) {
             collrec_mark(r);
             static int s_told;
-            if (s_told++ < 8) t_clog = CollLog{ 3, k, -1, ea, 0u, 0u, (uint32_t)(now - r.last_prod), 0u };
+            if (s_told++ < 8) t_clog = CollLog{ 3, k, -1, ea, 0u, 0u, (uint32_t)(now - r.last_prod), 0u, 0u, 0u, 0u };
         }
         r.last_prod = now;
     }
-    if (!r.marked) {                                /* reused too rarely to race: the plain copy */
+    const bool inject = k == 0 && collrec_inject_at() > 0 && ++s_crec_narrow_gets % collrec_inject_at() == 0;
+    const bool done = k == 0 && ((src[0x18] & 0x80u) || inject);
+    if (done && collrec_clear() && !r.marked) collrec_mark(r);   /* it raced once: check its write-backs from now on */
+    if (!r.marked && !done) {                       /* reused too rarely to race: the plain copy */
         if (CollSnap* cs = collrec_snap(spu, k, false)) cs->spu = nullptr;
         spu_lockline_unlock();
-        if (k == 0 && (src[0x18] & 0x80u)) {
-            s_crec_fetched_done++;
-            t_clog = CollLog{ 2, k, r.done_by, ea, (uint32_t)src[0x18] << 8 | src[0x19], 0u, r.gen, r.done_gen };
-            racacit_collrec_print();
-        }
         return 0;
     }
     memcpy(dst, src, size);
-    *collrec_snap(spu, k, true) = CollSnap{ spu, ea, r.gen, r.inc };
-    if (k == 0 && (dst[0x18] & 0x80u)) {
+    if (r.marked) *collrec_snap(spu, k, true) = CollSnap{ spu, ea, r.gen, r.inc };
+    else if (CollSnap* cs = collrec_snap(spu, k, false)) cs->spu = nullptr;
+    if (done) {                                     /* the lane would call LS[0x10BD0 + 4*type]: see above */
+        if (inject) dst[0x18] |= 0x80u;
         s_crec_fetched_done++;
-        t_clog = CollLog{ 2, k, s_crec[i].done_by, ea, (uint32_t)dst[0x18] << 8 | dst[0x19], 0u, s_crec[i].gen, s_crec[i].done_gen };
+        const uint32_t type = (uint32_t)dst[0x18] << 8 | dst[0x19];
+        const uint32_t slot = (0x10BD0u + 4u * type) & 0x3FFFCu;   /* the pre-handler word it would call (0 = none) */
+        t_clog = CollLog{ 2, k, r.done_by, ea, type, 0u, r.gen, r.done_gen, inject ? 1u : 0u, slot, collrec_be32(ls + slot) };
+        if (collrec_clear()) dst[0x18] &= 0x7Fu;
     }
     spu_lockline_unlock();
     if (t_clog.kind) racacit_collrec_print();
@@ -1387,7 +1532,7 @@ static int racacit_collrec_put(void* spu, const uint8_t* ls, uint32_t lsa, uint3
         if (r.gen == s.gen) return 0;
     }
     s_crec_drops++;
-    t_clog = CollLog{ 1, k, -1, s.ea, (uint32_t)q[8] << 8 | q[9], s.gen, r.gen, 0u };
+    t_clog = CollLog{ 1, k, -1, s.ea, (uint32_t)q[8] << 8 | q[9], s.gen, r.gen, 0u, 0u, 0u, 0u };
     return collrec_keep() ? 0 : 1;
 }
 
@@ -1416,7 +1561,7 @@ __attribute__((constructor)) static void racacit_collrec_install(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Frame-wait hooks (scripts/patch_lift.py step 10): the entry and the exit
+ * Frame-wait hooks (patch-lift (rust/racit-lift) step 10): the entry and the exit
  * of the game's SPU waits -- job_wait func_00696614 and batch_wait
  * func_00660924. render_build_views (func_004DFDF0) makes ~9 submit/wait
  * round trips per view per frame. With SPU_KICK_ON_WAIT=1 the entry also
@@ -1457,6 +1602,63 @@ static thread_local uint32_t t_wait_lr;
 static thread_local int t_wait_depth;
 extern "C" volatile uint32_t g_racacit_watch_ea;
 extern "C" volatile int g_racacit_watch_img;
+#if defined(__ANDROID__)
+/* 0.2.0.18, RACACIT_WAITJOBS=1 (diagnostic, needs the wait statistics: RACACIT_PROFILE=1): every main-thread
+ * wait of the func_00555EAC kind (an object whose halfword +0x18 gets bit 15) watches that word; the SPU
+ * write that sets it names the job (spu_channels.c racacit_watch_hit). Per wait site, every 10 s,
+ * "[waitjobs]": waits a second, ms a second, the job that answered most, and the wait split into before
+ * that job started (it was queued), the job running, and its write to the main thread's noticing; plus
+ * the waits no SPU write answered (another kind of wait, or a PPU write). */
+extern "C" volatile uint32_t g_racacit_watch_guid;
+extern "C" volatile int g_racacit_watch_lane;
+extern "C" volatile unsigned long long g_racacit_watch_clk, g_racacit_watch_jobclk;
+static int s_wj_on = -1;
+static unsigned long long t_wj_t0;   /* lane clock at the wait's start (main thread only) */
+struct wj_site { uint32_t lr; unsigned long long n, us, nojob, late_n, late_tk, run_tk, note_tk; uint32_t guid[4]; unsigned long long gn[4]; };
+static wj_site s_wj[48];
+static unsigned long long s_wj_win;
+static inline unsigned long long wj_clock(void) { unsigned long long v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static void wj_end(uint32_t lr, unsigned long long us)
+{
+    const unsigned long long t1 = wj_clock();
+    int k = 0;
+    for (; k < 48; k++) if (s_wj[k].lr == lr || !s_wj[k].lr) break;
+    if (k < 48) {
+        wj_site& s = s_wj[k];
+        s.lr = lr; s.n++; s.us += us;
+        const unsigned long long w = g_racacit_watch_clk, j = g_racacit_watch_jobclk;
+        if (g_racacit_watch_img < 0 || w < t_wj_t0 || w > t1) s.nojob++;
+        else {
+            if (j > t_wj_t0 && j < w) { s.late_n++; s.late_tk += j - t_wj_t0; s.run_tk += w - j; }
+            else s.run_tk += w - t_wj_t0;
+            s.note_tk += t1 - w;
+            const uint32_t g = g_racacit_watch_guid;
+            int i = 0;
+            for (; i < 4; i++) if (s.guid[i] == g || !s.guid[i]) break;
+            if (i < 4) { s.guid[i] = g; s.gn[i]++; }
+        }
+    }
+    if (!s_wj_win) s_wj_win = t1;
+    else if (t1 - s_wj_win >= 10ull * 19200000ull) {
+        const double secs = (double)(t1 - s_wj_win) / 19200000.0;
+        char m[3000]; int o = snprintf(m, sizeof m, "[waitjobs] %.0f s, per main-thread wait site (by time):", secs);
+        int ord[48], no = 0;
+        for (int i = 0; i < 48 && s_wj[i].lr; i++) ord[no++] = i;
+        for (int i = 1; i < no; i++) for (int j = i; j > 0 && s_wj[ord[j]].us > s_wj[ord[j - 1]].us; j--) { const int t = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = t; }
+        for (int q = 0; q < no && q < 10 && o < (int)sizeof m - 260; q++) {
+            const wj_site& s = s_wj[ord[q]];
+            const unsigned long long hit = s.n - s.nojob;
+            int b = 0; for (int g = 1; g < 4; g++) if (s.gn[g] > s.gn[b]) b = g;
+            o += snprintf(m + o, sizeof m - o, " %06X %.0f/s %.1f ms/s job %08X (%llu of %llu) queued %.0f%% %.0f us, running %.0f us, noticed %.1f us, no write %llu;",
+                          s.lr, s.n / secs, s.us / 1000.0 / secs, s.guid[b], s.gn[b], hit,
+                          hit ? 100.0 * s.late_n / hit : 0.0, s.late_n ? s.late_tk / 19.2 / s.late_n : 0.0,
+                          hit ? s.run_tk / 19.2 / hit : 0.0, hit ? s.note_tk / 19.2 / hit : 0.0, s.nojob);
+        }
+        fprintf(stderr, "%s%c", m, 10);
+        memset(s_wj, 0, sizeof s_wj); s_wj_win = t1;
+    }
+}
+#endif
 extern "C" volatile unsigned long long g_racacit_watch_t;
 static thread_local uint32_t t_watch_obj;
 /* The wait the main thread is in (its key), 0 = none: PS3_SAMPLE_INWAIT. */
@@ -1501,11 +1703,12 @@ static const char* racacit_lua_file_path(void)
     return path;
 }
 static int racacit_cheats_on(void);
+extern "C" int rsx_photo_enabled(void);   /* photo mode (game/photo_mode.cpp) runs the level's Lua too */
 static void racacit_lua_note_state(uint32_t L)
 {
 #if !defined(__ANDROID__)   /* on Android the companion's equip needs it too */
-    /* only the test hook and the cheat menu need it: no guest reads per script call otherwise */
-    if (!racacit_lua_file_path() && !racacit_cheats_on()) return;
+    /* only the test hook, the cheat menu and photo mode need it: no guest reads per script call otherwise */
+    if (!racacit_lua_file_path() && !racacit_cheats_on() && !rsx_photo_enabled()) return;
 #endif
     if (!L || L >= 0x40000000u) return;
     const uint32_t G = vm_read32(L + 16u);
@@ -1597,7 +1800,7 @@ static int racacit_lua_run(ppu_context* ctx, uint32_t L, const char* code, int q
  * in a save a cheat was used in -- the mark is byte +0xE0C3 of the player
  * record, which is GAME.SAV itself (padding before the save counter at
  * +0xE0C4; no game code reads or writes it). A copy of the save from before
- * keeps no mark. Skill points: func_0021EF30 (patch_lift.py #20); trophies:
+ * keeps no mark. Skill points: func_0021EF30 (patch-lift #20); trophies:
  * the runtime's unlock gate (sceNpTrophySetUnlockGate). The Insomniac Museum
  * is not a destination (owner: it stays behind the 40 Zoni and Vorselon).
  * ======================================================================== */
@@ -1875,7 +2078,8 @@ extern "C" { extern long g_racacit_main_tid; }
 #if defined(__ANDROID__)
 /* spu_drain.c: the collision jobs as fibers (v113-android.27). Published ones the main thread runs
  * from its waits: the answer it spins for is what they compute. */
-extern "C" { extern volatile int g_racacit_fibers_live; int racacit_fibers_service(void); }
+extern "C" { extern volatile int g_racacit_fibers_live; int racacit_fibers_service(void);
+             int racacit_fibers_service_owned(void); void racacit_fibers_main_away(void); }   /* 0.2.0.49 */
 #endif
 extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
 {
@@ -1888,7 +2092,50 @@ extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
 #endif
 }
 #if defined(__ANDROID__)
-extern "C" { extern volatile int g_racacit_top_lent; void racacit_lend_top_end(void); }   /* main.cpp */
+/* 0.2.0.13, "[collwait]" (main.cpp): the main thread's waits split, in lane-clock ticks (19.2 MHz):
+ * g_racacit_cw[w][c], w 0 = the 2A7F1C wait (CollBroad's frame record), 1 = every other wait; c 0-2
+ * ran the narrow phase / the broad phase / another job in the fibers service (spu_drain.c
+ * g_racacit_cw_run), 3 spun with the broad phase running on another thread (its lane), 4 with the
+ * narrow phase or another job on another thread, 5 with a fiber parked and not ready, 6 with no fiber
+ * slot in use; 7 (also counted in 0-2) ran while the core swap had the main thread on the small cores;
+ * 8 (0.2.0.49, RACACIT_FIBER_IDLE=1) idled -- WFE or slept -- while the lanes ran the parked fibers.
+ * Spin = the time from one poll's end to the next poll, put down to what the next poll finds. Main
+ * thread only. */
+extern "C" { volatile unsigned long long g_racacit_cw[2][9];
+             extern volatile unsigned long long g_racacit_cw_run[3]; int racacit_fibers_spin_cause(void);
+             extern volatile int g_racacit_main_off_top; }   /* main.cpp: the core swap moved it to the small cores */
+static inline unsigned long long racacit_cw_clock(void)
+{
+    unsigned long long v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v;
+}
+/* 0.2.0.49, RACACIT_FIBER_IDLE=1 (off until the Thor A/B): in a wait other than the 2A7F1C one, the main thread
+ * spun ~160 ms a second with a fiber parked and not ready (0.2.0.47/.48 [collwait] "other waits: parked"), every
+ * poll returning at once because only it ran fibers there. Now, once such a wait has spun RACACIT_WAIT_SPIN_US
+ * with nothing to run, it tells the lanes it is away (spu_drain.c racacit_fibers_main_away: each lane takes its
+ * fiber as soon as it is ready) and idles like the waits without fibers; later polls of that wait run only the
+ * fibers parked in its own interrupt handler, which no lane may run. The 2A7F1C wait (the collision pipeline)
+ * keeps polling. */
+static int racacit_fiber_idle_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("RACACIT_FIBER_IDLE"); on = e && *e == '1'; }
+    return on;
+}
+/* The idle step of a wait: WFE on the waited-for word where the main thread has a core of its own (the
+ * kernel's event stream ends it within ~100 us), else a short sleep. */
+static inline void racacit_wait_idle(uint32_t ea, long sleep_ns)
+{
+    /* (0.2.1: g_racacit_main_core_own also live -- 0 while the thermal limit leaves the top core idle and the main
+     * thread shares the mid cores with the SPU lanes: main.cpp racacit_top_core_off) */
+    if (ea >= 0x10000u && racacit_wfe_ok() && __atomic_load_n(&g_racacit_main_core_own, __ATOMIC_RELAXED)) {
+        uint32_t v;
+        const volatile uint32_t* const p = (const volatile uint32_t*)(vm_base + (ea & ~3u));
+        __asm__ volatile("ldaxr %w0, [%1]\n\twfe" : "=&r"(v) : "r"(p) : "memory");
+        return;
+    }
+    const struct timespec ts = { 0, sleep_ns };
+    nanosleep(&ts, NULL);
+}
 #endif
 extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
 {
@@ -1901,7 +2148,6 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
         s_spin = (e ? atol(e) : 20) * 80;   /* 79.8 ticks of the timebase a microsecond */
     }
     if (!s_sleep_ns) return;
-    { if (__builtin_expect(g_racacit_top_lent, 0) && g_racacit_main_tid && (long)syscall(SYS_gettid) == g_racacit_main_tid) racacit_lend_top_end(); }
     const uint64_t now = ppu_timebase_now();
     /* Each poll adds the time since the one before it in the same wait (a gap over 1 ms is
      * not a poll loop). The two waits are the main thread's; only it writes the sum. */
@@ -1909,27 +2155,70 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
     if (*since && now - t_last < 79800u)
         __atomic_store_n(&g_racacit_main_wait_ticks, g_racacit_main_wait_ticks + (now - t_last), __ATOMIC_RELAXED);
     t_last = now;
+    /* [collwait]: the spin since this wait's last poll, by what this poll finds (main thread only). */
+    static thread_local int t_cw_main = -1;
+    static thread_local unsigned long long t_cw_end, t_cw_runsnap[3];
+    static thread_local int t_cw_idled;   /* 0.2.0.49: the last poll idled, so the gap since is idle time (cause 8) */
+    if (__builtin_expect(t_cw_main < 0, 0) && g_racacit_main_tid)
+        t_cw_main = (long)syscall(SYS_gettid) == g_racacit_main_tid;
+    const int cw_w = t_wait_lr == 0x002A7F1Cu ? 0 : 1;
+    unsigned long long cw_run0[3] = { 0, 0, 0 };
+    if (t_cw_main > 0) {
+        const unsigned long long c = racacit_cw_clock();
+        if (*since && c - t_cw_end < 19200u) {   /* the same wait, under 1 ms since its last poll */
+            /* 0.2.0.17: fibers the spin hint ran since that poll are runs, not spin (0.2.0.13-16 counted them as
+             * "parked": half the 2A7F1C wait's fiber time). */
+            unsigned long long between = 0;
+            for (int k = 0; k < 3; k++) {
+                const unsigned long long r = g_racacit_cw_run[k] - t_cw_runsnap[k];
+                if (r) { __atomic_store_n(&g_racacit_cw[cw_w][k], g_racacit_cw[cw_w][k] + r, __ATOMIC_RELAXED); between += r; }
+            }
+            const unsigned long long gap = c - t_cw_end;
+            const int cause = t_cw_idled ? 8 : __atomic_load_n(&g_racacit_fibers_live, __ATOMIC_RELAXED) ? racacit_fibers_spin_cause() : 6;
+            if (gap > between)
+                __atomic_store_n(&g_racacit_cw[cw_w][cause], g_racacit_cw[cw_w][cause] + (gap - between), __ATOMIC_RELAXED);
+        }
+        t_cw_idled = 0;
+        for (int k = 0; k < 3; k++) cw_run0[k] = g_racacit_cw_run[k];
+    }
     /* Collision jobs as fibers (spu_drain.c): run the ones that have their answer, here. While any
      * live, no WFE either -- a fiber's event can come from another core's write, and only this
      * thread runs them. */
     if (__atomic_load_n(&g_racacit_fibers_live, __ATOMIC_RELAXED)) {
         if (!*since) *since = now;
+        /* 0.2.0.49 (RACACIT_FIBER_IDLE, above racacit_fiber_idle_on): this wait already idles -- the lanes run the
+         * parked fibers, this thread only its own interrupt handler's. */
+        static thread_local uint64_t t_idle_wait;   /* *since of the wait that idles */
+        const int idling = t_cw_main > 0 && cw_w == 1 && t_idle_wait == *since;
         /* v121-android.65: a wait in which no fiber had its answer, once long, gives the top core to the
          * lane running the job (main.cpp racacit_swap_poll, RACACIT_SWAP_FIBERS); racacit_wait_end undoes it. */
-        if (!racacit_fibers_service() && now - *since >= (uint64_t)s_spin) racacit_swap_poll(now - *since);
+        const int ran = idling ? racacit_fibers_service_owned() : racacit_fibers_service();
+        if (t_cw_main > 0) {
+            const int off = __atomic_load_n(&g_racacit_main_off_top, __ATOMIC_RELAXED);
+            for (int k = 0; k < 3; k++)
+                if (g_racacit_cw_run[k] != cw_run0[k]) {
+                    const unsigned long long d = g_racacit_cw_run[k] - cw_run0[k];
+                    __atomic_store_n(&g_racacit_cw[cw_w][k], g_racacit_cw[cw_w][k] + d, __ATOMIC_RELAXED);
+                    if (off) __atomic_store_n(&g_racacit_cw[cw_w][7], g_racacit_cw[cw_w][7] + d, __ATOMIC_RELAXED);
+                }
+            t_cw_end = racacit_cw_clock();
+            for (int k = 0; k < 3; k++) t_cw_runsnap[k] = g_racacit_cw_run[k];
+        }
+        if (!ran && now - *since >= (uint64_t)s_spin) {
+            racacit_swap_poll(now - *since);
+            if (t_cw_main > 0 && cw_w == 1 && racacit_fiber_idle_on()) {   /* 0.2.0.49 */
+                if (!idling) { t_idle_wait = *since; racacit_fibers_main_away(); }
+                t_cw_idled = 1;
+                racacit_wait_idle(ea, s_sleep_ns);
+            }
+        }
         return;
     }
+    if (t_cw_main > 0) { t_cw_end = racacit_cw_clock(); for (int k = 0; k < 3; k++) t_cw_runsnap[k] = g_racacit_cw_run[k]; }
     if (!*since) { *since = now; return; }
     if (now - *since < (uint64_t)s_spin) return;
     racacit_swap_poll(now - *since);   /* main.cpp: the top core to the lane running the job, once long */
-    if (ea >= 0x10000u && racacit_wfe_ok()) {
-        uint32_t v;
-        const volatile uint32_t* const p = (const volatile uint32_t*)(vm_base + (ea & ~3u));
-        __asm__ volatile("ldaxr %w0, [%1]\n\twfe" : "=&r"(v) : "r"(p) : "memory");
-        return;
-    }
-    const struct timespec ts = { 0, s_sleep_ns };
-    nanosleep(&ts, NULL);
+    racacit_wait_idle(ea, s_sleep_ns);
 #else
     (void)since; (void)ea;
 #endif
@@ -2008,6 +2297,10 @@ static void racacit_level_fix(ppu_context* ctx, uint32_t L, int at_wait)
     }
 }
 
+/* Photo mode (game/photo_mode.cpp): its tick, and the level's Lua for it. */
+void racacit_photo_tick(ppu_context* ctx, uint32_t L);
+int racacit_photo_lua(ppu_context* ctx, const char* code) { return racacit_lua_run(ctx, s_lua_main, code, 1); }
+
 extern "C" void racacit_wait_begin(ppu_context* ctx)
 {
     t_racacit_in_wait++;
@@ -2017,7 +2310,8 @@ extern "C" void racacit_wait_begin(ppu_context* ctx)
     racacit_spu_kick();
     /* The main game thread's context, for the stall watch (main.cpp): it is
      * the one that waits on MobyPreRender every frame. */
-    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1); }
+    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1);
+                                            racacit_photo_tick(ctx, s_lua_main); }
     if (!rac_wait_stats()) return;
     if (t_wait_depth++ == 0) {
         t_wait_t0 = rac_us(); t_wait_lr = (uint32_t)ctx->lr;
@@ -2028,6 +2322,14 @@ extern "C" void racacit_wait_begin(ppu_context* ctx)
         /* ...and func_004E7D60 is a one-line wrapper of it: its caller. */
         if (t_wait_lr == 0x004E7D70u) t_wait_lr = vm_read32((uint32_t)ctx->gpr[1] + 0x80u + 0x94u);
         g_racacit_main_wait_lr = t_wait_lr;   /* PS3_SAMPLE_INWAIT */
+#if defined(__ANDROID__)
+        if (s_wj_on < 0) { const char* e = getenv("RACACIT_WAITJOBS"); s_wj_on = e && *e == '1'; }
+        if (s_wj_on && g_racacit_main_tid && (long)syscall(SYS_gettid) == g_racacit_main_tid) {
+            g_racacit_watch_img = -1; g_racacit_watch_clk = 0;
+            t_wj_t0 = wj_clock();
+            g_racacit_watch_ea = (uint32_t)ctx->gpr[3] + 0x18u;
+        }
+#endif
         /* RACACIT_SPIN_WATCH=1: for the 6 ms-a-frame wait in func_002A7E88,
          * who sets the object's ready bit (halfword +0x18). */
         static int sw = -1; if (sw < 0) sw = getenv("RACACIT_SPIN_WATCH") ? 1 : 0;
@@ -2047,6 +2349,13 @@ extern "C" void racacit_wait_end(void)
 #endif
     if (!rac_wait_stats() || t_wait_depth <= 0 || --t_wait_depth != 0) return;
     const unsigned long long now = rac_us(), d = now - t_wait_t0;
+#if defined(__ANDROID__)
+    if (s_wj_on > 0 && t_wj_t0 && g_racacit_main_tid && (long)syscall(SYS_gettid) == g_racacit_main_tid) {
+        g_racacit_watch_ea = 0;
+        wj_end(t_wait_lr, d);
+        t_wj_t0 = 0;
+    }
+#endif
     g_racacit_main_wait_lr = 0;
     /* PS3_TIMELINE: the wait as a 'Q' span (lr, us) -- tlan2.py pairs it
      * with the jobs and lane waits around it. */
@@ -2087,7 +2396,7 @@ extern "C" void racacit_wait_end(void)
     }
 }
 
-/* racacit: sound starts (scripts/patch_lift.py #12): tag 0 = func_00577ED8
+/* racacit: sound starts (patch-lift (rust/racit-lift) #12): tag 0 = func_00577ED8
  * (play a sound spec), 1 = func_0057AEC0 (the backend virtual it ends in,
  * also called directly by the sound-instance layer). RACACIT_SND_TRACE=1
  * logs each new (tag, r4, caller chain) the first time it plays, with the
@@ -2261,7 +2570,7 @@ extern "C" void racacit_snd_start_end(void)
     t_ds_cat = 0; t_ds_hcat = 0; t_ds_in = 0; t_ds_inst = 0;
 }
 
-/* A sound instance stopped (scripts/patch_lift.py #12: func_006DE478 sets the
+/* A sound instance stopped (patch-lift (rust/racit-lift) #12: func_006DE478 sets the
  * instance's stopping flag and stops its SCREAM sound, func_006DDC58 stops it
  * at once; r3 = the instance): the controller's copy ends with it. */
 static void racacit_hb_remove(uint32_t inst);
@@ -2526,6 +2835,7 @@ extern "C" void racacit_snd_play_hook(ppu_context* ctx, int tag)
     __sync_lock_release(&mu);
 }
 
+// Disc-only 1.20 fixes begin. (prepare-game-host in rust/racit-lift drops them from the update 1.20 build: 1.20 has them natively.)
 /* ---------------------------------------------------------------------------
  * Update 1.20's hero part masks in the disc build
  *
@@ -2543,7 +2853,7 @@ extern "C" void racacit_snd_play_hook(ppu_context* ctx, int tag)
  *    last two);
  *  - groups 0 and 2: row 2's columns 1 and 2 swap, and an unset row (3) adds
  *    no part (the disc read the byte after the row's three).
- * patch_lift.py calls this where func_004C46FC's mask paths meet
+ * patch-lift calls this where func_004C46FC's mask paths meet
  * (loc_004C4C68) and it writes both masks as 1.20 would; the rows' bound (4
  * in 1.20, 3 on the disc) and func_004C3C44's default are patched in place.
  * Everything here is a disc 1.00 address: only that lift calls it.
@@ -2686,6 +2996,7 @@ extern "C" void racacit_u120_space_bits(ppu_context* ctx)
     memcpy(ctx->gpr, gpr, sizeof gpr); memcpy(ctx->fpr, fpr, sizeof fpr); memcpy(ctx->vr, vr, sizeof vr);
     ctx->cr = cr; ctx->lr = lr; ctx->ctr = ctr; ctx->xer = xer; ctx->fpscr = fpscr; ctx->vscr = vscr;
 }
+// Disc-only 1.20 fixes end.
 
 /* ---------------------------------------------------------------------------
  * Frame-rate unlock, step 1: the game clock (patch_lift step 27).
@@ -2794,12 +3105,200 @@ extern "C" void racacit_clock_tick(ppu_context* ctx)
 extern "C" uint64_t ppu_timebase_now(void);
 static uint64_t racacit_rd64(uint32_t ea) { return ((uint64_t)vm_read32(ea) << 32) | vm_read32(ea + 4u); }
 static void racacit_wr64(uint32_t ea, uint64_t v) { vm_write32(ea, (uint32_t)(v >> 32)); vm_write32(ea + 4u, (uint32_t)v); }
+/* 0.2.0.36, Android: an even 40 fps below 60 on a 120 Hz screen (RACACIT_CADENCE=40, the default; 0 = off,
+ * frames go when ready as before). Measured 2026-12-03 at the owner's SAVE_2 view (~40 fps, SurfaceFlinger's
+ * display times, out/thor_ab_20261108/judder_capture.sh): the game presents every ~24.5 ms and steps its clock
+ * by real time, but each frame lands on 2, 3 or 4 refreshes of a 120 Hz screen (71% 3s, frame to frame the time
+ * on screen changes for 24% of frames; at 60 Hz 1,2,1,2 -- 69%), so the motion a frame carries is shown for
+ * 17, 25 or 33 ms: the stutter the owner sees below 60 that the PS3 does not show (its flips and clock both sit
+ * on the TV's vblanks). When the frames average slower than 18 ms (under ~55 fps) this hook holds each frame to
+ * 25 ms from the last -- 3 refreshes exactly; the game's Clock_Tick then steps 25 ms too -- and rsx_be_proxy.c
+ * paces the presents to the same 25 ms. Back to the game's own 60 once 45 frames in a row took under 14.5 ms.
+ * Frames slower than 25 ms are never held (the deadline restarts from now). Only while the screen runs at
+ * 110-130 Hz (g_racacit_display_hz, from RecompActivity): at 60 Hz 25 ms frames would alternate 1 and 2. */
+#if defined(__ANDROID__)
+extern "C" volatile float g_racacit_display_hz;   /* android_companion.cpp */
+extern "C" { volatile int g_racacit_cadence40 = 0; }   /* 1 while holding: rsx_be_proxy.c px_pace_present */
+static int racacit_cadence40(ppu_context* ctx)
+{
+    static int mode = -1;
+    if (mode < 0) { const char* e = getenv("RACACIT_CADENCE"); mode = e && *e ? atoi(e) : 40; }
+    if (mode != 40) return 0;
+    const uint64_t tb_hz = 79800000ull;
+    const uint64_t now = ppu_timebase_now();
+    static uint64_t s_entry, s_exit, s_log_tb; static double s_ema_ms; static int s_on, s_calm; static unsigned s_quiet;
+    const double frame_ms = s_entry ? (double)(now - s_entry) * 1000.0 / (double)tb_hz : 0.0;   /* entry to entry, waits included */
+    const double work_ms = s_exit ? (double)(now - s_exit) * 1000.0 / (double)tb_hz : 0.0;     /* since this hook's own hold */
+    s_entry = now;
+    auto say = [&](const char* what) {   /* a line a switch, at most one every 2 s (the rest counted) */
+        if (now - s_log_tb >= 2ull * tb_hz) {
+            fprintf(stderr, "[cadence] even 40 fps %s (frames averaging %.1f ms, screen %.0f Hz)%s%c", what, s_ema_ms,
+                    (double)g_racacit_display_hz, s_quiet ? " (+ switches not logged)" : "", 10);
+            s_log_tb = now; s_quiet = 0;
+        } else s_quiet++;
+    };
+    const float hz = g_racacit_display_hz;
+    if (!(hz > 110.0f && hz < 130.0f)) {
+        if (s_on) { s_on = 0; g_racacit_cadence40 = 0; say("off: the screen is not at 120 Hz"); }
+        s_exit = 0; return 0;
+    }
+    /* What the game runs at: in 60 mode the game's limiter waits to 1/60 at most, so entry to entry is
+     * max(work, 16.7); held at 40 the frame's own work. A load's long frame (> 200 ms) is left out. */
+    const double sample = s_on ? work_ms : frame_ms;
+    if (sample > 0.0 && sample < 200.0) s_ema_ms = s_ema_ms > 0.0 ? s_ema_ms + (sample - s_ema_ms) / 16.0 : sample;
+    if (!s_on) {
+        if (s_ema_ms > 18.0) { s_on = 1; s_calm = 0; s_exit = 0; say("on"); }
+    } else if (work_ms > 0.0 && work_ms < 14.5) {
+        if (++s_calm >= 45) { s_on = 0; s_ema_ms = work_ms; say("off: 60 is held again"); }
+    } else s_calm = 0;
+    g_racacit_cadence40 = s_on;
+    if (!s_on) { s_exit = 0; return 0; }
+    /* 25 ms from the last (the game's own f1 refresh periods when longer: its half-rate states), the game's
+     * deadline at display+0x2D8 and slack at +0x2E0 as the original keeps them. */
+    const uint32_t disp = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x5120u) - 0x7FF8u);
+    double secs = ctx->fpr[1] / 59.94;
+    if (secs < 1.0 / 40.0) secs = 1.0 / 40.0;
+    const uint64_t period = (uint64_t)(secs * (double)tb_hz);
+    uint64_t t = now, dl = racacit_rd64(disp + 0x2D8u);
+    if (dl > t && dl - t <= period) {
+        racacit_wr64(disp + 0x2E0u, dl - t);
+        while (t < dl) {
+            const uint64_t left_us = (dl - t) * 1000000ull / tb_hz;
+            if (left_us > 200) std::this_thread::sleep_for(std::chrono::microseconds(left_us - 100));
+            t = ppu_timebase_now();
+        }
+        dl += period;
+    } else {   /* late (or a deadline from another cadence): start a new schedule from now */
+        racacit_wr64(disp + 0x2E0u, 0);
+        dl = t + period;
+    }
+    racacit_wr64(disp + 0x2D8u, dl);
+    s_exit = ppu_timebase_now();
+    return 1;
+}
+#endif
+
+#if defined(__ANDROID__)
+/* 0.2.0.39: each frame's WORK for Android's performance hints (android_companion.cpp hint_tick): the main thread's
+ * time from one frame-limiter entry to the next, less the wait that limiter did (its deadline at display+0x2D8 minus
+ * the time it was entered: the game's own wait at 60, the even-40 hold at 40). hint_tick reported the flip-to-flip
+ * time instead -- the waits counted as work -- against a fixed 16.7 ms target, so wherever the game had time to spare
+ * Android was told every frame that it was late and kept the 10 hinted threads' clocks up: heat for nothing. The
+ * target follows the cadence (g_racacit_frame_target_us: 16667 at 60, 25000 while the even 40 holds). */
+extern "C" { volatile unsigned g_racacit_frame_work_us = 0; volatile unsigned g_racacit_frame_target_us = 16667; }
+static void racacit_frame_work(ppu_context* ctx)
+{
+    static uint64_t s_last_entry, s_last_wait;
+    const uint64_t tb_hz = 79800000ull, now = ppu_timebase_now();
+    const uint32_t disp = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x5120u) - 0x7FF8u);
+    const uint64_t dl = racacit_rd64(disp + 0x2D8u);
+    const uint64_t wait = dl > now && dl - now < tb_hz / 10u ? dl - now : 0;
+    if (s_last_entry && now > s_last_entry && now - s_last_entry < tb_hz) {
+        const uint64_t frame = now - s_last_entry, work = frame > s_last_wait ? frame - s_last_wait : 0;
+        g_racacit_frame_work_us = (unsigned)(work * 1000000ull / tb_hz);
+    }
+    s_last_entry = now; s_last_wait = wait;
+}
+#endif
+
+#if defined(__ANDROID__)
+/* 0.2.0.43: the temperature limit's cadence (game/thermal_gov.cpp, RACACIT_TEMP_LIMIT): when the device nears its
+ * limit after the clock ceiling, the game is held to an even lower frame rate -- 40, 30, 24 or 20 fps on a 120 Hz
+ * screen (3-6 refreshes a frame), 30 or 20 at 60 Hz -- the same way as the even 40: each frame from the last by the
+ * period, the game's deadline at display+0x2D8 and slack at +0x2E0 kept as the original keeps them, a host sleep
+ * for the wait (the thread sleeping is the heat saved). Its game clock steps the real time (max_dt 0.08 s, so 20 fps
+ * plays at full speed). rsx_be_proxy.c paces the presents to the same period (g_racacit_thermal_period_us). */
+extern "C" { extern volatile int g_racacit_thermal_fps; }
+static int racacit_thermal_hold(ppu_context* ctx, int fps)
+{
+    const uint64_t tb_hz = 79800000ull;
+    const uint32_t disp = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x5120u) - 0x7FF8u);
+    double secs = ctx->fpr[1] / 59.94;
+    if (secs < 1.0 / (double)fps) secs = 1.0 / (double)fps;
+    const uint64_t period = (uint64_t)(secs * (double)tb_hz);
+    uint64_t t = ppu_timebase_now(), dl = racacit_rd64(disp + 0x2D8u);
+    if (dl > t && dl - t <= period) {
+        racacit_wr64(disp + 0x2E0u, dl - t);
+        while (t < dl) {
+            const uint64_t left_us = (dl - t) * 1000000ull / tb_hz;
+            if (left_us > 200) std::this_thread::sleep_for(std::chrono::microseconds(left_us - 100));
+            t = ppu_timebase_now();
+        }
+        dl += period;
+    } else {   /* late, or a deadline from another cadence: a new schedule from now */
+        racacit_wr64(disp + 0x2E0u, 0);
+        dl = t + period;
+    }
+    racacit_wr64(disp + 0x2D8u, dl);
+    return 1;
+}
+#endif
+
+/* Loading screens: the level loader's screen frame (disc func_0032DCC0, 1.20
+ * func_0032DD84, matched by code) draws the loading screen and ends with the
+ * frame limiter. Profiling a Zolar Forest load on 1.20 put about 83% of the
+ * main thread in that limiter's sleep, so the load moved one loader step per
+ * 1/60 s however fast the disk is. The hooks bracket that frame's one call of
+ * the frame end (racacit_loading_frame(1) before it, (0) after), and a
+ * limiter call inside it keeps loading frames at least 2 ms apart instead of
+ * waiting out the 1/60 s. If the frame end skips the limiter, the mark is
+ * cleared anyway. Gameplay, menus and cutscenes never run this frame, so they
+ * stay paced as before. RACACIT_FAST_LOAD=0 turns it off. On both the disc
+ * and update 1.20. */
+static thread_local int s_loading_frame;
+static thread_local uint64_t s_loading_last;   /* timebase of the last loading frame's end */
+extern "C" void racacit_loading_frame(int in_frame_end)
+{
+    static const int on = [] { const char* e = getenv("RACACIT_FAST_LOAD"); return !(e && e[0] == '0'); }();
+    s_loading_frame = on && in_frame_end;
+}
 extern "C" int racacit_frame_limit(ppu_context* ctx)
 {
     const int cap = racacit_fps_cap();
-    if (cap <= 0 || cap == 60) return 0;
+    const int loading = s_loading_frame;
+    s_loading_frame = 0;
+#if defined(__ANDROID__)
+    racacit_frame_work(ctx);
+    if (loading) {
+        /* A loading frame (fast loading screens, below) is not held by either cadence: the even 40's present
+         * pacing stands aside until the next normal frame decides again (racacit_cadence40). */
+        g_racacit_cadence40 = 0;
+        g_racacit_frame_target_us = 16667u;
+    } else {
+        /* The temperature limit's cadence, unless the player's own cap is already as slow (the steady-30
+         * option). The even 40 stands aside meanwhile (its flag off, so the present pacing follows the thermal
+         * period instead). */
+        const int tfps = __atomic_load_n(&g_racacit_thermal_fps, __ATOMIC_ACQUIRE);
+        if (tfps > 0 && (cap <= 0 || cap == 60 || cap > tfps)) {
+            g_racacit_cadence40 = 0;
+            g_racacit_frame_target_us = 1000000u / (unsigned)tfps;
+            return racacit_thermal_hold(ctx, tfps);
+        }
+        g_racacit_frame_target_us = g_racacit_cadence40 ? 25000u : 16667u;
+        if ((cap <= 0 || cap == 60) && racacit_cadence40(ctx)) return 1;
+    }
+#endif
     const uint32_t disp = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x5120u) - 0x7FF8u);
     const uint64_t tb_hz = 79800000ull;
+    if (loading) {
+        /* At most 500 loading frames a second, so it doesn't spin the GPU. The
+         * deadline then reads as late, so the next normal frame restarts its
+         * period from its own start, as the original limiter does after a
+         * late frame. */
+        const uint64_t step = tb_hz / 500u;
+        uint64_t now = ppu_timebase_now();
+        const uint64_t want = s_loading_last + step;
+        if (now < want && want - now <= step) {
+            const uint64_t left_us = (want - now) * 1000000ull / tb_hz;
+            if (left_us > 200) std::this_thread::sleep_for(std::chrono::microseconds(left_us - 100));
+            while ((now = ppu_timebase_now()) < want) {}
+        }
+        s_loading_last = now;
+        racacit_wr64(disp + 0x2E0u, 0);
+        racacit_wr64(disp + 0x2D8u, now);
+        return 1;
+    }
+    if (cap <= 0 || cap == 60) return 0;
     /* Above 60: f1 refresh periods of 1/cap. Under 60 (the steady-30 option for
      * PCs that cannot hold 60: an even 2 refreshes a frame on a 60 Hz screen
      * instead of 20-25 ms frames that judder between 1 and 2): at least 1/cap,

@@ -703,6 +703,26 @@ def patch_file(path):
                              'extern "C" unsigned long long SDL_GetPerformanceCounter(void);\n'
                              'extern "C" unsigned long long SDL_GetPerformanceFrequency(void);\n') + src[i:]
             changed = True
+    # A lift patched before PR #66 has the mouse replace the stick's yaw step and pitch
+    # target; the check above sees racit_camera_take and skips it. Make both additive.
+    sp = func_span(src, 'func_000459D4')
+    if sp and 'racit_camera_take' in src[sp[0]:sp[2]]:
+        a_, body_, end_ = sp
+        fn = src[a_:end_]
+        upgrades = (
+            ('        if (mouse_direct) ctx->fpr[1] = -mouse_angles[0];   /* racacit */\n',
+             '        if (mouse_direct) ctx->fpr[1] -= mouse_angles[0];   /* racacit: added to the stick turn (PR #66) */\n'),
+            ('            const double target = mouse_angles[1] - ctx->fpr[1];\n',
+             '            const double target = ctx->fpr[31] + mouse_angles[1] - ctx->fpr[1];\n'),
+        )
+        counts = [fn.count(old) for old, new in upgrades]
+        if counts == [1, 1]:
+            for old, new in upgrades:
+                fn = fn.replace(old, new, 1)
+            src = src[:a_] + fn + src[end_:]
+            changed = True
+        elif any(counts):
+            print('patch_lift #22: func_000459D4: pre-#66 mouse patch found only in part %s' % counts)
 
     # 23. Keyboard keycaps in the menus (game/menu_keycaps.h, game/menu_archive.cpp; public
     #     PR #46, petralithic): the menu movies have two frame paths in BCUS98124 disc 1.00,

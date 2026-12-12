@@ -68,6 +68,10 @@ final class NativeBridge {
      * handled, total, failed, without programs}. */
     static native int[] prepareProgress();
 
+    /** 0.2.0.36: the game screen's refresh rate as it runs now (RecompActivity's display listener):
+     *  the frame limiter's even 40 fps below 60 is used only at 120 Hz. */
+    static native void setRefreshRate(float hz);
+
     static boolean ready() {
         try { stats(); return true; } catch (UnsatisfiedLinkError e) { return false; }
     }

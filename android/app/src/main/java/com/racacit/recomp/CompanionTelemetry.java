@@ -2,7 +2,12 @@ package com.racacit.recomp;
 
 import android.content.Context;
 import android.os.SystemClock;
+import android.util.Log;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 /** A view reads immutable snapshots; all native polling, proc/sys IO and logging stays on one worker. */
@@ -13,13 +18,16 @@ final class CompanionTelemetry {
         final long weapon, sampledAtMs, perfSampledAtMs, sampleWindowMs;
         final String clocks;
         final int gpuBusy, gpuMhz, thermal;
+        final float cpuMaxC, cpuAvgC;   /* CpuTemp: the hottest CPU sensor and the average, NaN when not readable */
         final int flags, levelId, inputPhase, inputStatus, wheelPage, wheelSlot;
         final long generation, snapshotAgeUs, transactionFrames;
         final int[] quickSlots = new int[NativeBridge.QUICK_SLOT_COUNT];   /* weapon ids, -1 empty or unknown */
         final List<PerfProbe.Busy> top;
         private final FrameTelemetry.Snapshot frames;
-        Snapshot(FrameTelemetry.Snapshot frames, PerfProbe.Snapshot facts, long now, boolean requested, long[] nativeState) {
+        Snapshot(FrameTelemetry.Snapshot frames, PerfProbe.Snapshot facts, long now, boolean requested, long[] nativeState,
+                 float cpuMaxC, float cpuAvgC) {
             this.frames = frames; bridge = frames.bridge; hasFrameSample = frames.hasFrameSample;
+            this.cpuMaxC = cpuMaxC; this.cpuAvgC = cpuAvgC;
             fps = frames.fps; frameMs = frames.frameMs; presentedFps = frames.presentedFps; weapon = frames.weapon;
             sampleWindowMs = frames.sampleWindowMs; sampleLowFps10s = frames.sampleLowFps10s; sampledAtMs = now;
             hasPerfSample = requested && facts.sampledAtMs > 0; perfSampledAtMs = facts.sampledAtMs;
@@ -40,7 +48,51 @@ final class CompanionTelemetry {
         long historyAgeMs(int index) { return frames.historyAgeMs(index); }
         String thermalName() { return thermal >= 0 && thermal < PerfProbe.THERMAL.length ? PerfProbe.THERMAL[thermal] : "unavailable"; }
     }
-    private static final Snapshot EMPTY = new Snapshot(new FrameTelemetry().snapshot(), PerfProbe.EMPTY, 0, false, null);
+    private static final Snapshot EMPTY = new Snapshot(new FrameTelemetry().snapshot(), PerfProbe.EMPTY, 0, false, null, Float.NaN, Float.NaN);
+
+    /** 0.2.0.32: the CPU's temperature, from the kernel's thermal zones whose type names a CPU sensor (cpu-*, cpuss-*
+     * on the AYN Thor: the cores and the CPU subsystem), in degrees: the hottest and the average. The companion's
+     * strip used to show the battery's temperature (BatteryManager), which sits far below the CPU's under load --
+     * 27 C against the system's 80 C. A zone that cannot be read is left out; NaN when none can be (the strip then
+     * shows the battery's, labelled so). Values above 1000 are millidegrees. The game log says which it got. */
+    static final class CpuTemp {
+        private File[] zones;
+        private boolean logged;
+        float max = Float.NaN, avg = Float.NaN;
+        void read() {
+            if (zones == null) {
+                List<File> found = new ArrayList<>();
+                File[] all = new File("/sys/class/thermal").listFiles((dir, name) -> name.startsWith("thermal_zone"));
+                if (all != null) for (File z : all) {
+                    String type = line(new File(z, "type"));
+                    if (type != null && type.trim().startsWith("cpu")) found.add(new File(z, "temp"));
+                }
+                zones = found.toArray(new File[0]);
+            }
+            float hottest = Float.NaN, sum = 0; int n = 0;
+            for (File f : zones) {
+                String s = line(f);
+                if (s == null) continue;
+                try {
+                    long v = Long.parseLong(s.trim());
+                    float c = (v > 1000 || v < -1000) ? v / 1000f : v;
+                    if (c < -40 || c > 200) continue;
+                    if (Float.isNaN(hottest) || c > hottest) hottest = c;
+                    sum += c; n++;
+                } catch (NumberFormatException ignored) { }
+            }
+            max = hottest; avg = n > 0 ? sum / n : Float.NaN;
+            if (!logged) {
+                logged = true;
+                Log.i("RACiT", n > 0 ? "companion: CPU temperature from " + n + " of " + zones.length + " CPU thermal sensors"
+                                     : "companion: CPU temperature not readable (" + zones.length + " CPU thermal sensors found); showing the battery's");
+            }
+        }
+        private static String line(File f) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) { return r.readLine(); }
+            catch (IOException | RuntimeException e) { return null; }
+        }
+    }
     private final BoundedSampler<Snapshot> sampler;
     private volatile boolean statusVisible;
 
@@ -54,6 +106,8 @@ final class CompanionTelemetry {
             PerfProbe.Snapshot facts = PerfProbe.EMPTY;
             long lastFactsAt;
             boolean collecting;
+            final CpuTemp cpu = new CpuTemp();
+            long lastTempAt = -10000;
             @Override public Snapshot sample() {
                 long now = SystemClock.elapsedRealtime();
                 long[] nativeState = null;
@@ -70,7 +124,8 @@ final class CompanionTelemetry {
                     facts = PerfProbe.EMPTY;
                 }
                 collecting = needed;
-                return new Snapshot(frame, facts, now, needed, nativeState);
+                if (now - lastTempAt >= 2000) { cpu.read(); lastTempAt = now; }   /* every 2 s, whatever tab is shown */
+                return new Snapshot(frame, facts, now, needed, nativeState, cpu.max, cpu.avg);
             }
             @Override public void close() { if (probe != null) probe.close(); }
         }, EMPTY, 500);

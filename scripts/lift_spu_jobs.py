@@ -149,6 +149,9 @@ def patch_igpm_clear(path):
     eol = chr(13) + chr(10) if chr(13) in text else chr(10)
     a, b = eol.join(old) + eol, eol.join(new) + eol
     if a not in text:
+        # Lifters since RACiT 1.3 keep the trampoline in the context (SPU_TRAMP_OF).
+        a = a.replace("g_spu_trampoline_fn =", "SPU_TRAMP_OF(ctx) =")
+    if a not in text:
         raise SystemExit("igpm_rt: the local store clear loop has changed: review patch_igpm_clear")
     with open(path, "w", newline="") as f:
         f.write(text.replace(a, b, 1))

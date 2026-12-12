@@ -25,7 +25,7 @@ RACiT requires a working Vulkan driver and the Vulkan features reported in the g
 
 On Windows, with Git Bash, Python 3.12, and one folder holding `android-ndk-r29`,
 `android-sdk`, `gradle-8.13` and `jdk-17.0.20.1+1`. Put your decrypted `input/EBOOT.ELF` and
-`input/libsre.prx` in place first (see `BUILDING.md`).
+`input/libsre.prx` in place first.
 
 ```bash
 bash scripts/setup_android.sh
@@ -34,15 +34,19 @@ tools/venv/Scripts/python -I scripts/android_spu_fast.py
 tools/venv/Scripts/python -I scripts/android_spu_fast2.py
 tools/venv/Scripts/python -I scripts/upgrade-vmx-permute.py
 tools/venv/Scripts/python -I scripts/ppu_nan_first.py
+tools/venv/Scripts/python -I scripts/android_native_cull.py
 powershell -File scripts/build-android.ps1 -ToolchainsRoot <toolchains folder> -PythonExecutable "$PWD/tools/venv/Scripts/python.exe"
 ```
 
 The two `RACACIT_SPU_*=0` switches lift the SPU code in the form the Android runtime is written for
 (the Windows lift's float blocks and store fusing are left out). `android_spu_fast.py`,
-`android_spu_fast2.py` and `ppu_nan_first.py` are the Android speed passes over the lifted code;
+`android_spu_fast2.py`, `ppu_nan_first.py` and `android_native_cull.py` are the Android speed passes over the lifted code;
 each leaves a module it has already done alone. The released APKs' lifted code also carries a few
 profile-picked SPU register caches (`android_spu_fast.py --regcache`) and `ctx __restrict` on the
-PPU functions, which this recipe does not add: a build from it runs the same game.
+PPU functions, which this recipe does not add: a build from it runs the same game. Two hooks are
+also in the released lift by hand and not in `scripts/patch_lift.py` yet: the fast loading screens
+(the frame-end call in `func_0032DCC0`) and photo mode's camera hooks; without them loading screens
+run at the game's own speed and photo mode's camera and lens settings have no effect.
 
 The APK lands in `artifacts/`. The first build makes its own signing key
 (`android/racit-independent.keystore`, never committed); an APK installs over another only when

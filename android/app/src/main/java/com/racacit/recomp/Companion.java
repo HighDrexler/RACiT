@@ -847,7 +847,9 @@ final class Companion implements DisplayManager.DisplayListener {
             }
             Acit.fitText(c, Float.isFinite(status.processPct) ? String.format(Locale.US, "Game %.0f%% of a core   ·   CPU %s", status.processPct, status.clocks)
                 : status.hasPerfSample ? "CPU activity unavailable" : "Measuring CPU activity...", fx, fy, facts.width() - 4 * u, smallL);
-            String heat = "Heat: " + status.thermalName() + (Float.isNaN(status.headroom) ? "" : String.format(Locale.US, " (headroom %.2f)", status.headroom));
+            String heat = "Heat: " + status.thermalName() + (Float.isNaN(status.headroom) ? "" : String.format(Locale.US, " (headroom %.2f)", status.headroom))
+                + (Float.isNaN(status.cpuMaxC) ? "" : String.format(Locale.US, ", CPU %.0f°C average, %.0f°C hottest core", status.cpuAvgC, status.cpuMaxC))
+                + (Float.isNaN(batteryC) ? "" : String.format(Locale.US, ", battery %.0f°C", batteryC));
             smallL.setColor(status.thermal >= 3 ? Acit.TEXT_BAD : status.thermal >= 2 ? Acit.ORANGE : Acit.TEXT_DIM);
             String ab = abLine();
             if (ab != null) { smallL.setColor(Acit.ORANGE); Acit.fitText(c, ab + "   ·   " + heat, fx, fy2, facts.width() - 4 * u, smallL); }
@@ -916,8 +918,18 @@ final class Companion implements DisplayManager.DisplayListener {
                 RectF lv = new RectF(b.left + u * 0.4f, b.top + u * 0.4f, b.left + u * 0.4f + (bw - u * 0.8f) * battery / 100f, b.bottom - u * 0.4f);
                 c.drawRect(lv, Acit.fill(battery <= 15 && !charging ? Acit.TEXT_BAD : charging ? Acit.TEXT_GOOD : Acit.TEXT_DIM));
                 x = b.right + 1.6f * u;
-                String bt = battery + "%" + (charging ? " charging" : "") + (Float.isNaN(batteryC) ? "" : String.format(Locale.US, "  %.0f°C", batteryC));
-                smallL.setColor(!Float.isNaN(batteryC) && batteryC >= 45 ? Acit.ORANGE : Acit.TEXT_DIM);
+                /* 0.2.0.32: the CPU's temperature (CompanionTelemetry.CpuTemp); the battery's, said so, only when the CPU's
+                 * cannot be read. It showed the battery's as if it were the device's: 27 C at 80 C.
+                 * 0.2.0.35 (owner: "Show the average"): the average of the CPU sensors, not the hottest one. In heavy scenes
+                 * the hottest core sits at the chip's own limit (~94 C on the Thor, whatever the fan or performance mode,
+                 * measured 2026-12-02) while the average reads ~86-88, nearer the system's figure. The Status tab shows both.
+                 * Orange from 88 (the chip at its limit), red from 95. */
+                final float cpuC = status != null ? status.cpuAvgC : Float.NaN;
+                String bt = battery + "%" + (charging ? " charging" : "") +
+                    (!Float.isNaN(cpuC) ? String.format(Locale.US, "  CPU %.0f°C", cpuC)
+                     : Float.isNaN(batteryC) ? "" : String.format(Locale.US, "  battery %.0f°C", batteryC));
+                smallL.setColor(!Float.isNaN(cpuC) ? (cpuC >= 95 ? Acit.TEXT_BAD : cpuC >= 88 ? Acit.ORANGE : Acit.TEXT_DIM)
+                                : !Float.isNaN(batteryC) && batteryC >= 45 ? Acit.ORANGE : Acit.TEXT_DIM);
                 c.drawText(bt, x, Acit.mid(smallL, cy), smallL);
             }
             Paint r = Acit.text(Acit.TEXT_DIM, smallL.getTextSize(), Acit.bodyFace()); r.setTextAlign(Paint.Align.RIGHT);
