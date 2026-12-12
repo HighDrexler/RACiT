@@ -21,7 +21,8 @@
 #     NEXUS_SPU_SUB=0 skips the sub-module lift.
 #   - A re-lift moves chunk boundaries and forces a full rebuild. After a lifter
 #     fix, lift into a scratch folder and use scripts/dev/splice_relift.py to
-#     replace only the functions that changed.
+#     replace only the functions that changed, then run scripts/dev/ppu_locals.py
+#     over the changed files (it converts only the spliced functions).
 #
 # Heavy: the PPU lift and the compile take a long time and a lot of RAM. The
 # owner asks before every build: run it low-priority, never while RaCACiT.exe or
@@ -75,6 +76,15 @@ PS3RECOMP_CHUNK_LINES=${PS3RECOMP_CHUNK_LINES:-100000} $PY "$PS3R/tools/ppu_lift
 # Nexus's own patches (scripts/patch_lift_nexus.py). RACiT's patch_lift.py is
 # keyed to ACiT addresses and is never run on this lift.
 $PY "$ROOT/scripts/patch_lift_nexus.py" "$RECOMP"
+
+# Registers in locals (2026-12-09): each lifted function
+# keeps r0-r31, f0-f31, CR, XER and CTR in C locals, written back to ctx around
+# calls, syscalls, hand patches and returns. Slow-setup frame -3.5%. Runs after
+# the patches (they match the plain lift's text); a second pass changes
+# nothing, so run it again after splice_relift.py. PPU_LOCALS=0: the plain lift.
+if [ "${PPU_LOCALS:-1}" != 0 ]; then
+  for f in "$RECOMP"/ppu_recomp_*.cpp; do $PY "$ROOT/scripts/dev/ppu_locals.py" "$f" "$f" > /dev/null; done
+fi
 
 echo "== 4/4 SPU images"
 $PY "$PS3R/tools/extract_spu_images.py" "$ELF" --output "$OUT/spu_images" \

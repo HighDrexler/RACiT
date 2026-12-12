@@ -16,7 +16,7 @@ will be: you need your own legally dumped copy of the USA disc (`BCUS99245`).
 ## Build
 
 Windows, Git Bash, git and Python 3.12. Put your decrypted `input/EBOOT.ELF` and
-`input/libsre.prx` in place first. The details are in `BUILDING.md`.
+`input/libsre.prx` in place first.
 
 ```bash
 bash scripts/setup_windows.sh

@@ -228,6 +228,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     ds_plus.cpp
     discord_rpc.cpp
     button_prompts.cpp
+    photo_mode.cpp
     ${LIBSRE_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}

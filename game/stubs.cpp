@@ -353,9 +353,11 @@ extern "C" void nexus_varstep(void)
 /* #7 clock-smooth: see the comment above. `base` is func_0074EFD8's clock
  * (r3); only the main game clock at 0xF940F8 is touched. Main thread. */
 static inline void nx_wrf(uint32_t a, float f) { uint32_t b; memcpy(&b, &f, 4); vm_write32(a, b); }
+extern "C" void nexus_photo_frame(void);   /* photo_mode.cpp */
 extern "C" void nexus_clock_smooth(uint32_t base)
 {
     if (base != 0xF940F8u) return;
+    nexus_photo_frame();
     static int on = -1, stats = 0;
     static double debt;
     static unsigned long long rep;

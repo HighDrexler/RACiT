@@ -120,6 +120,16 @@ to A Crack in Time's addresses and must never run on this lift.
    pass of the loop now re-reads get through nexus_gpu_idle_get (game/stubs.cpp),
    which logs each wait the old loop would not have survived.
    NEXUS_NO_GPU_IDLE_FIX=1 = the game's loop unchanged.
+
+12. photo (2026-12-08): photo mode (the launcher's Photo mode mod,
+   game/photo_mode.cpp). The camera manager's per-frame finish (func_00758134,
+   and the lifter's copy func_00758138; r31 = the manager) copies the active
+   camera's lens to mgr+0x2B80.. and builds the projection from it
+   (func_007577A0, lr 0x0075838C), then copies its rows (mgr+0x2B00/10/20) and
+   position (mgr+0x2B30) and builds the view (func_006786D8, lr 0x00758440).
+   nexus_photo_lens / nexus_photo_view run just before each build, so photo
+   mode's free camera replaces the game's for that frame and the game's own
+   cameras keep running underneath. Both do nothing while photo mode is off.
 """
 import re
 import glob
@@ -578,6 +588,49 @@ def gpu_idle_patch(files):
     return done
 
 
+# 12. photo: see the docstring. Each hook goes right before its build call.
+PH_MARK = "/* NEXUS-PATCH photo */"
+PH_DECL = ('extern "C" void nexus_photo_lens(ppu_context*); extern "C" void nexus_photo_view(ppu_context*); ' + PH_MARK)
+PH_FUNCS = ("func_00758134", "func_00758138")
+PH_AT = (("ctx->lr = 0x0075838C; func_007577A0(ctx); DRAIN_TRAMPOLINE(ctx);", "nexus_photo_lens"),
+         ("ctx->lr = 0x00758440; func_006786D8(ctx); DRAIN_TRAMPOLINE(ctx);", "nexus_photo_view"))
+
+
+def photo_patch(files):
+    done, todo = [], set(PH_FUNCS)
+    for path in files:
+        s = io.open(path, encoding="utf-8", errors="surrogateescape", newline="").read()
+        nl = "\r\n" if "\r\n" in s else "\n"
+        changed = False
+        for fn in PH_FUNCS:
+            head = "void %s(ppu_context* ctx) {" % fn
+            if head not in s:
+                continue
+            todo.discard(fn)
+            at = s.index(head)
+            end = s.index(nl + "}" + nl, at)
+            body = s[at:end]
+            if PH_MARK in body:
+                done.append(fn + " (photo, already patched)")
+                continue
+            for call, hook in PH_AT:
+                line = "        " + call + nl
+                if body.count(line) != 1:
+                    sys.exit("patch_lift_nexus photo: %s has %d of '%s'" % (fn, body.count(line), call))
+                body = body.replace(line, "        %s(ctx); %s%s%s" % (hook, PH_MARK, nl, line))
+            s = s[:at] + body + s[end:]
+            changed = True
+            done.append(fn + " (photo)")
+        if changed:
+            if PH_DECL not in s:
+                k = s.index(nl, s.index('#include "ppu_recomp.h"')) + len(nl)
+                s = s[:k] + PH_DECL + nl + s[k:]
+            io.open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(s)
+    if todo:
+        sys.exit("patch_lift_nexus photo: not in the lift: " + ", ".join(sorted(todo)))
+    return done
+
+
 def main():
     recomp = sys.argv[1]
     files = sorted(glob.glob(os.path.join(recomp, "ppu_recomp_*.cpp")))
@@ -613,6 +666,7 @@ def main():
     done += legal_fast_patch(files)
     done += install_diag_patch(files)
     done += gpu_idle_patch(files)
+    done += photo_patch(files)
     print("patch_lift_nexus: " + ", ".join(done))
 
 
