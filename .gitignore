@@ -1,0 +1,25 @@
+# Nothing from the game and nothing generated from it is ever committed.
+elf/
+out/
+recompiled/
+spu/
+spu_dumps*/
+*.bin
+*.elf
+*.ELF
+*.self
+*.SELF
+*.pkg
+*.rap
+*.iso
+
+# Build output
+build/
+.venv/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pdb
+*.obj
+*.log
