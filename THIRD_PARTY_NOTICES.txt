@@ -13,7 +13,8 @@ licence text in `LICENSE`, `LICENSE.txt` in a release), through HighDrexler's fo
 | stb_image, stb_image_write, stb_truetype by Sean Barrett (in `ps3recomp/libs`) | PNG/JPEG decoding and writing (photos), font rendering | Public domain / MIT (see each file) |
 | [SDL2](https://libsdl.org), (c) 1997-2025 Sam Lantinga (`SDL2.dll`) | Controllers | zlib licence |
 | [zlib](https://zlib.net), (c) 1995-2024 Jean-loup Gailly and Mark Adler (`libz.dll`) | Decompression | zlib licence |
-| Microsoft Visual C++ runtime, DirectX 12 / DXGI / D3DCompiler | Not distributed here: they come with Windows and with the Redistributable you install | Microsoft terms |
+| Microsoft Visual C++ runtime (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) | C++ runtime, shipped beside the program in a release | Microsoft redistributable terms |
+| DirectX 12 / DXGI / D3DCompiler | Not distributed here: they come with Windows | Microsoft terms |
 
 No game data is included: the program plays only from the player's own copy of the game.
 
@@ -21,7 +22,8 @@ No game data is included: the program plays only from the player's own copy of t
 
 The program contains the LGPL-licensed ATRAC3/ATRAC3+ decoder, statically linked, unmodified, in its own directory of the
 source (`ps3recomp/third_party/at3_standalone`). As the LGPL asks, the complete corresponding source code of the program
-is to be published with any public release of it, so that it can be rebuilt with a modified decoder. The licence text:
+is published, so that it can be rebuilt with a modified decoder:
+https://github.com/HighDrexler/RACiT/tree/main-qfb. The licence text:
 https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
 
 ## Licence texts
