@@ -1,8 +1,8 @@
 # Third-party notices
 
-Ratchet & Clank: Quest for Booty for the RACiT launcher (`qfb_<title id>.exe`) is made from the code of
-[Tools of Destruction Recompiled](https://github.com/Re-TeRo17/ratchet-tod-recomp) by TeRo17 and contributors (MIT,
-licence text in `LICENSE`, `LICENSE.txt` in a release), through HighDrexler's fork. It includes or links the following. Each keeps its own licence.
+Ratchet & Clank: Quest for Booty for the RACiT launcher (`qfb_<title id>.exe`) is RACiT's own original port, by HighDrexler.
+It uses code from [Tools of Destruction Recompiled](https://github.com/Re-TeRo17/ratchet-tod-recomp) by TeRo17 and
+contributors (MIT, licence text in `LICENSE`, `LICENSE.txt` in a release). It also includes or links the following. Each keeps its own licence.
 
 | Component | Used for | Licence |
 |---|---|---|

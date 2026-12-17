@@ -67,7 +67,8 @@ your own build makes its list as you play.
 
 ## Credits and licence
 
-Made from the code of [Tools of Destruction Recompiled](https://github.com/Re-TeRo17/ratchet-tod-recomp)
-by TeRo17 and contributors, on the [ps3recomp](https://github.com/sp00nznet/ps3recomp) runtime.
+RACiT's own original port, by HighDrexler. It uses code from
+[Tools of Destruction Recompiled](https://github.com/Re-TeRo17/ratchet-tod-recomp) by TeRo17 and
+contributors, and runs on the [ps3recomp](https://github.com/sp00nznet/ps3recomp) runtime.
 MIT licensed (`LICENSE`). The runtime's ATRAC3 decoder is LGPL-2.1-or-later; everything used is
 listed in `THIRD_PARTY_NOTICES.txt`.
