@@ -49,7 +49,7 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 #else
 const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank Future: A Crack in Time", "RATCHET & CLANK FUTURE", L"",
     { { "BCUS98124", "USA", L"RaCACiT.exe", L"RaCACiT_compat.exe", "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592" },
-      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.4" };
+      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.5" };
 const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank: Into the Nexus", "RATCHET & CLANK", L"nexus",
     { { "BCUS99245", "USA", L"RaCNexus.exe", nullptr, "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.3" };
 #endif
@@ -57,7 +57,16 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 // github.com/Re-TeRo17/ratchet-tod-recomp) by way of HighDrexler's fork, retargeted to the USA
 // disc in ../rac-tod. Windows only; no older-processor version, no releases of its own yet.
 const GameProfile kTodProfile = { "tod", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction", "RATCHET & CLANK FUTURE", L"tod",
-    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "0.1" };
+    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "0.2" };
+// Quest for Booty: RACiT's port (../rac-qfb, made from ../rac-tod's code). A static recompile is tied to one
+// EBOOT, so each release has a program of its own, named by its title id (rac-qfb src/qfb_release.h). The USA
+// release first, the main one as for the other games: in America the game came out on the PlayStation Store only
+// (NPUA80145 1.00, a folder with PARAM.SFO and USRDIR, no PS3_GAME: game_dir_of). Then the European disc
+// (BCES00301 1.01), still supported. Windows only.
+const GameProfile kQfbProfile = { "qfb", "Quest for Booty", "Ratchet & Clank Future: Quest for Booty", "RATCHET & CLANK FUTURE", L"qfb",
+    { { "NPUA80145", "USA", L"qfb_NPUA80145.exe", nullptr, "046f83ed462a6e9fb65cc5a40be10f57a596870b36ad63fab87c7b718fde7bde" },
+      { "BCES00301", "Europe", L"qfb_BCES00301.exe", nullptr, "4d35a01d5154d2ca301b813bf293965f96e44e0f964a67a0496b0256c1bf04f1" } },
+    false, { "NPUA80145", "BCES00301" }, "0.1" };
 const GameProfile* g_prof = &kRacitProfile;
 
 std::string GameProfile::disc_list() const
@@ -98,6 +107,12 @@ static const struct { const char* sha256; ElfLayout l; } kElfLayouts[] = {
     { "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c",
       { 0x00859418, 0x008AD4E0, 4, { { 0x00010000, 0x0082C648 }, { 0x00840000, 0x0006D4E8 }, { 0x10000000, 0x00056B80 },
                                      { 0x10060000, 0x0082C570 } } } },
+    // Quest for Booty, USA NPUA80145 1.00 (the PlayStation Store release; there was no USA disc)
+    { "046f83ed462a6e9fb65cc5a40be10f57a596870b36ad63fab87c7b718fde7bde",
+      { 0x00805AB8, 0x00857EFC, 2, { { 0x00010000, 0x007D05C8 }, { 0x007F0000, 0x007D3BD0 } } } },
+    // Quest for Booty, Europe BCES00301 1.01
+    { "4d35a01d5154d2ca301b813bf293965f96e44e0f964a67a0496b0256c1bf04f1",
+      { 0x00805AB8, 0x00857F04, 2, { { 0x00010000, 0x007D06C8 }, { 0x007F0000, 0x007D3BD0 } } } },
 };
 static const char* kElf120 = "dd304912f85cb9afc344f4a0d4e071d05a08b2af8de216d458b26060417549ad";   // update 1.20 (USA)
 
@@ -155,8 +170,11 @@ static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path
     for (auto& d : prof.discs) {
         const ElfLayout* l = layout_of(d);
         if (&d != own && (sum == d.elf_sha256 || (l && same_layout(have, *l))))
-            return "EBOOT.elf is the " + std::string(d.region) + " disc's (" + d.id + "), not " + title_id + "'s";
+            return "EBOOT.elf is the " + std::string(d.region) + (strncmp(d.id, "NP", 2) ? " disc's (" : " PlayStation Store release's (") +
+                   d.id + "), not " + title_id + "'s";
     }
+    // Quest for Booty: the USA release (1.00) was never a disc, and the European disc is 1.01.
+    if (has_store_release(prof)) return "EBOOT.elf is another version's, not the one this build plays (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
     return "EBOOT.elf is another version's, not the disc's version 1.00 (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
 }
 // The same, worked out once per file: the home screen asks each time it is drawn.
@@ -181,6 +199,11 @@ static std::string elf_mismatch(const GameProfile& prof, const fs::path& p, cons
 static const char* kElfFix = "Play needs the disc's own program. In RPCS3 (Utilities > Decrypt PS3 Binaries), unlock the "
                              "EBOOT.BIN in the game's PS3_GAME/USRDIR (Set up > Show EBOOT.BIN), not an update's from RPCS3's "
                              "dev_hdd0/game folder, then add the EBOOT.elf it makes in Set up, step 2.";
+// Quest for Booty: in America it came out on the PlayStation Store only, so its program is in RPCS3's dev_hdd0/game.
+static const char* kElfFixStore = "Play needs the game's own program. In RPCS3 (Utilities > Decrypt PS3 Binaries), unlock the "
+                                  "EBOOT.BIN in the game's USRDIR (Set up > Show EBOOT.BIN) -- USA: the PlayStation Store game's "
+                                  "folder (RPCS3: dev_hdd0/game/NPUA80145); Europe: the disc's PS3_GAME/USRDIR -- then add the "
+                                  "EBOOT.elf it makes in Set up, step 2.";
 static bool is_save_folder_of(const GameProfile& game, const std::string& n)
 {
     for (const char* id : game.save_ids) if (n.rfind(id, 0) == 0) return true;
@@ -367,6 +390,14 @@ Store::Store(fs::path r, const GameProfile* p) : root(std::move(r)), prof(p)
                               "# GAME = the folder that contains your disc dump's PS3_GAME folder (set by Import).\r\n"
                               "# A relative GAME path starts in the launcher folder.\r\n"
                               "# The game's own settings are in tod.ini, beside this file (F1 in the game edits it).\r\n");
+        // Quest for Booty reads this file itself (QFB_INI, Store::launch_qfb) and its Settings menu (F1) writes it.
+        else if (prof == &kQfbProfile)
+            write_text_atomic(settings.path, std::string("# ") + prof->full_name + " (PC recompilation) -- game settings\r\n"
+                              "# NAME=value lines. The launcher's Settings screen and the in-game menu (F1) both edit\r\n"
+                              "# this file; lines you add by hand are kept.\r\n"
+                              "#\r\n"
+                              "# GAME = the folder that contains your disc dump's PS3_GAME folder (set by Import).\r\n"
+                              "# A relative GAME path starts in the launcher folder.\r\n");
         else
             write_text_atomic(settings.path, std::string("# ") + prof->full_name + " (PC recompilation) -- game settings\r\n" + kSettingsTemplateRest);
         settings.load();
@@ -427,6 +458,28 @@ static std::map<std::string, std::string> parse_sfo(const std::string& d)
 }
 static std::map<std::string, std::string> read_sfo(const fs::path& p) { return parse_sfo(read_text(p, 1 << 20)); }
 
+fs::path game_dir_of(const fs::path& root)
+{
+    std::error_code ec;
+    if (!root.empty() && !fs::is_directory(root / L"PS3_GAME", ec) && fs::exists(root / L"PARAM.SFO", ec) && fs::is_directory(root / L"USRDIR", ec))
+        return root;
+    return root / L"PS3_GAME";
+}
+// A PlayStation Store game of this profile's (its folder: PARAM.SFO, USRDIR, no PS3_GAME). A disc's PS3_GAME looks the
+// same from inside, so a folder named PS3_GAME is not one.
+static bool is_store_game(const fs::path& d)
+{
+    std::error_code ec;
+    if (lower(u8(d.filename())) == "ps3_game" || fs::is_directory(d / L"PS3_GAME", ec)) return false;
+    if (!fs::exists(d / L"PARAM.SFO", ec) || !fs::is_directory(d / L"USRDIR", ec)) return false;
+    return supported_title(read_sfo(d / L"PARAM.SFO")["TITLE_ID"]);
+}
+bool has_store_release(const GameProfile& p)
+{
+    for (auto& d : p.discs) if (!strncmp(d.id, "NP", 2)) return true;
+    return false;
+}
+
 GameInfo Store::game() const
 {
     GameInfo g;
@@ -439,24 +492,25 @@ GameInfo Store::game() const
         // The launcher folder's candidate wins only if it holds this game; else nexus\<GAME> if that does.
         std::error_code e0;
         auto holds_this_game = [&](const fs::path& r) {
-            if (!fs::is_directory(r / L"PS3_GAME", e0)) return false;
-            const std::string id = read_sfo(r / L"PS3_GAME" / L"PARAM.SFO")["TITLE_ID"];
+            if (!fs::is_directory(game_dir_of(r), e0)) return false;
+            const std::string id = read_sfo(game_dir_of(r) / L"PARAM.SFO")["TITLE_ID"];
             return !id.empty() && supported_title(id);
         };
         if (!holds_this_game(g.root) && holds_this_game(root / upath(gs))) g.root = root / upath(gs);
     }
     std::error_code ec;
-    if (!fs::is_directory(g.root / L"PS3_GAME", ec)) {
+    g.dir = game_dir_of(g.root);
+    if (!fs::is_directory(g.dir, ec)) {
         g.status = gs.empty() ? "Not imported yet" : "PS3_GAME not found in " + gs;
         return g;
     }
-    auto sfo = read_sfo(g.root / L"PS3_GAME" / L"PARAM.SFO");
+    auto sfo = read_sfo(g.dir / L"PARAM.SFO");
     g.title = sfo["TITLE"]; g.title_id = sfo["TITLE_ID"]; g.app_ver = sfo["APP_VER"];
     if (!g.title_id.empty() && !supported_title(g.title_id)) {
         g.status = "This is " + g.title_id + " (" + g.title + "), not " + g_prof->name + " (" + g_prof->disc_list() + ")";
         return g;
     }
-    const fs::path eb = g.root / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
+    const fs::path eb = g.dir / L"USRDIR" / L"EBOOT.elf";
     const std::string head = read_text(eb, 4);
     // Update 1.20 with its own EBOOT.elf needs only the disc's data.
     if (head.compare(0, 4, "\x7F" "ELF") != 0 && !plays_update(g.title_id)) {
@@ -472,7 +526,7 @@ GameInfo Store::game() const
             g.need_decrypt = true;
             g.wrong_elf = true;
             g.status = why;
-            g.fix = kElfFix;
+            g.fix = has_store_release(*prof) ? kElfFixStore : kElfFix;
             return g;
         }
     }
@@ -487,16 +541,23 @@ fs::path Store::game_folder_from_pick(const fs::path& picked, std::string* why)
     auto has = [&](const fs::path& d) { return fs::is_directory(d / L"PS3_GAME", ec); };
     if (has(picked)) return picked;
     if (lower(u8(picked.filename())) == "ps3_game" && fs::is_directory(picked, ec)) return picked.parent_path();
-    // USRDIR itself (where EBOOT.BIN / EBOOT.elf are): PS3_GAME's parent.
-    if (lower(u8(picked.filename())) == "usrdir" && fs::exists(picked.parent_path() / L"PARAM.SFO", ec)) return picked.parent_path().parent_path();
+    // A PlayStation Store game (game_dir_of): its folder is the game's root.
+    if (is_store_game(picked)) return picked;
+    // USRDIR itself (where EBOOT.BIN / EBOOT.elf are): PS3_GAME's parent, or a Store game's folder.
+    if (lower(u8(picked.filename())) == "usrdir" && fs::exists(picked.parent_path() / L"PARAM.SFO", ec))
+        return is_store_game(picked.parent_path()) ? picked.parent_path() : picked.parent_path().parent_path();
     if (fs::exists(picked / L"PARAM.SFO", ec) && fs::is_directory(picked / L"USRDIR", ec)) return picked.parent_path();
-    // A dump often sits one or two folders further down ("Name (USA)\Name (USA)\PS3_GAME").
+    // A dump often sits one or two folders further down ("Name (USA)\Name (USA)\PS3_GAME"); a Store game in
+    // RPCS3's dev_hdd0/game (or dev_hdd0) one or two down too.
     for (auto& a : fs::directory_iterator(picked, ec)) {
         if (!a.is_directory(ec)) continue;
-        if (has(a.path())) return a.path();
-        for (auto& b : fs::directory_iterator(a.path(), ec)) if (b.is_directory(ec) && has(b.path())) return b.path();
+        if (has(a.path()) || is_store_game(a.path())) return a.path();
+        for (auto& b : fs::directory_iterator(a.path(), ec))
+            if (b.is_directory(ec) && (has(b.path()) || is_store_game(b.path()))) return b.path();
     }
-    if (why) *why = "No PS3_GAME folder in " + u8(picked) + " (pick the folder that contains PS3_GAME).";
+    if (why) *why = "No PS3_GAME folder in " + u8(picked) + (has_store_release(*g_prof)
+                    ? " (pick the folder that contains PS3_GAME, or a PlayStation Store game's folder with PARAM.SFO and USRDIR)."
+                    : " (pick the folder that contains PS3_GAME).");
     return {};
 }
 
@@ -605,6 +666,7 @@ std::string Store::check_elf(const fs::path& elf, bool* known, int* version)
         ElfLayout have;
         bool fits = !read_elf_layout(elf, &have);
         for (auto& d : g_prof->discs) { const ElfLayout* l = layout_of(d); if (!l || same_layout(have, *l)) fits = true; }
+        if (!fits && has_store_release(*g_prof)) return "This EBOOT.elf is another version's: this build plays " + g_prof->disc_list() + ". " + kElfFixStore;
         if (!fits) return "This EBOOT.elf is another version's: this build plays the disc's version 1.00 (" + g_prof->disc_list() +
                           "). " + kElfFix;
     }
@@ -629,8 +691,8 @@ std::string Store::add_elf(const fs::path& elf)
         return {};
     }
     const GameInfo g = game();
-    const bool have_game = fs::is_directory(g.root / L"PS3_GAME", ec);
-    const fs::path to = have_game ? g.root / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf" : pending_elf();
+    const bool have_game = !g.dir.empty() && fs::is_directory(g.dir, ec);
+    const fs::path to = have_game ? g.dir / L"USRDIR" / L"EBOOT.elf" : pending_elf();
     if (!(fs::exists(to, ec) && fs::equivalent(elf, to, ec))) {
         fs::create_directories(to.parent_path(), ec);
         if (!fs::copy_file(elf, to, fs::copy_options::overwrite_existing, ec)) return "Could not copy it to " + u8(to) + ": " + ec.message();
@@ -816,7 +878,7 @@ std::string Store::refresh_art()
     const GameInfo g = game();
     std::error_code ec;
     icon_logo_ = -1;
-    const fs::path pg = g.root / L"PS3_GAME";
+    const fs::path pg = g.dir.empty() ? g.root / L"PS3_GAME" : g.dir;
     if (!art_disc(g)) {   // another game's disc (or none): its art is not this game's
         for (const fs::path& p : { icon(), background(), logo(), game_logo(), assets() / L"art_source.txt" }) fs::remove(p, ec);
         art_stamp_cache_.clear();
@@ -1429,8 +1491,9 @@ std::string Store::download_release(const ReleaseInfo& rel, Progress* p)
 }
 
 // Which part of a release a zip entry is, under the folder it is packed in (or none): the
-// launcher exe, README.txt, mods\<id>\..., builds\vNN\... and (since 1.0.1) Into the Nexus's
-// nexus\builds\vNN\.... Everything else -- a data\, game\, backups\ or launcher.ini by mistake
+// launcher exe, README.txt, mods\<id>\..., builds\vNN\... and the other games' builds: Into the
+// Nexus's nexus\builds\vNN\... (since 1.0.1), Tools of Destruction's tod\builds (1.4) and Quest
+// for Booty's qfb\builds (after 1.4). Everything else -- a data\, game\, backups\ or launcher.ini by mistake
 // among it -- is never even unpacked. (1.0.0 took no nexus\ part: a 1.0.0 launcher updating to
 // 1.0.1 leaves Into the Nexus as it was, and 1.0.1 offers the release again to finish it --
 // app.cpp nexus_behind.)
@@ -1456,6 +1519,7 @@ static bool release_part(const std::string& rel_name)
     if (n.rfind("builds/", 0) == 0) return build_folder_part(n, 7);
     if (n.rfind("nexus/builds/", 0) == 0) return build_folder_part(n, 13);
     if (n.rfind("tod/builds/", 0) == 0) return build_folder_part(n, 11);   // Tools of Destruction, from 1.4
+    if (n.rfind("qfb/builds/", 0) == 0) return build_folder_part(n, 11);   // Quest for Booty, from the release after 1.4
     return false;
 }
 #ifdef __APPLE__
@@ -1464,6 +1528,8 @@ static const wchar_t* const kNexusProgram = L"RaCNexus";
 static const wchar_t* const kNexusProgram = L"RaCNexus.exe";
 #endif
 static const wchar_t* const kTodProgram = L"tod.exe";   // Windows only
+static const wchar_t* const kQfbProgram = L"qfb_NPUA80145.exe";   // Quest for Booty: the USA release's (main); also qfb_BCES00301.exe
+static const wchar_t* const kQfbProgramEU = L"qfb_BCES00301.exe";   // test builds 1-2 had only the European disc's
 
 /* Keep a game's newest build folder (top) and the one before it; delete older ones. */
 static void keep_two_builds(const fs::path& builds, int top, const wchar_t* program)
@@ -1493,8 +1559,10 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     std::error_code ec;
     const fs::path dir = root / L".update", zip = dir / L"release.zip", fresh = dir / L"new", aside = dir / L"old";
     auto stop = [&](const std::string& why) { delete_tree(dir); return why; };
-    const fs::path nexus_builds = root / L"nexus" / L"builds", tod_builds = root / kTodProfile.folder / L"builds";
-    auto game_running = [&] { return process_running_under(builds_dir()) || process_running_under(nexus_builds) || process_running_under(tod_builds); };
+    const fs::path nexus_builds = root / L"nexus" / L"builds", tod_builds = root / kTodProfile.folder / L"builds",
+                   qfb_builds = root / kQfbProfile.folder / L"builds";
+    auto game_running = [&] { return process_running_under(builds_dir()) || process_running_under(nexus_builds) ||
+                                     process_running_under(tod_builds) || process_running_under(qfb_builds); };
     if (game_running()) return stop("The game is running. Close it, then install the update.");
 
     // 1. Unpack beside everything.
@@ -1505,7 +1573,8 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     std::string base;   // the folder everything is packed in, if any
     auto is_main = [](const std::string& s) {
         const std::string n = lower(s);
-        if (n.rfind("builds/", 0) == 0 || n.rfind("nexus/builds/", 0) == 0 || n.rfind("tod/builds/", 0) == 0) return true;
+        if (n.rfind("builds/", 0) == 0 || n.rfind("nexus/builds/", 0) == 0 || n.rfind("tod/builds/", 0) == 0 ||
+            n.rfind("qfb/builds/", 0) == 0) return true;
 #ifdef __APPLE__
         if (n.rfind(lower(narrow(RACIT_LAUNCHER_FILE)) + "/", 0) == 0) return true;
 #endif
@@ -1563,12 +1632,21 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
         new_tod.push_back(d.path());
         top_tod = std::max(top_tod, v);
     }
+    std::vector<fs::path> new_qfb;   // Quest for Booty (Windows)
+    int top_qfb = 0;
+    for (auto& d : fs::directory_iterator(fresh / L"qfb" / L"builds", ec)) {
+        const int v = atoi(u8(d.path().filename()).c_str() + 1);
+        if (!d.is_directory(ec) || v <= 0) continue;
+        if (!looks_like_program(d.path() / kQfbProgram) && !looks_like_program(d.path() / kQfbProgramEU)) return stop("The release's Quest for Booty build " + u8(d.path().filename()) + " has no game program. Nothing was changed.");
+        new_qfb.push_back(d.path());
+        top_qfb = std::max(top_qfb, v);
+    }
     fs::path new_launcher;
 #ifdef __APPLE__
     // The launcher is the .app; its program is Contents/MacOS/RaCACiT Launcher.
     auto program_of = [](const fs::path& app) { return app / L"Contents" / L"MacOS" / L"RaCACiT Launcher"; };
     if (fs::is_directory(fresh / RACIT_LAUNCHER_FILE, ec)) new_launcher = fresh / RACIT_LAUNCHER_FILE;
-    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
+    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_qfb.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
     const fs::path self = app_bundle_path().parent_path() == root ? app_bundle_path() : root / RACIT_LAUNCHER_FILE;
     if (!new_launcher.empty()) {
         if (!looks_like_program(program_of(new_launcher))) return stop("The release's launcher is not a program. Nothing was changed.");
@@ -1576,7 +1654,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
 #else
     for (auto& f : fs::directory_iterator(fresh, ec))
         if (f.is_regular_file(ec) && lower(u8(f.path().extension())) == ".exe") new_launcher = f.path();
-    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
+    if (new_builds.empty() && new_nexus.empty() && new_tod.empty() && new_qfb.empty() && new_launcher.empty()) return stop("That release holds no game build and no launcher. Nothing was changed.");
     // The launcher in the zip must at least start on this PC before it replaces this one.
     const fs::path self = exe_path().parent_path() == root ? exe_path() : root / RACIT_LAUNCHER_FILE;
     if (!new_launcher.empty() && sha256_file(new_launcher) == sha256_file(self)) new_launcher.clear();   // the same one
@@ -1606,6 +1684,11 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
         Store td(root / kTodProfile.folder, &kTodProfile);
         r = td.backup_saves("before-update", nullptr);
         if (!r.empty()) return stop("Backing up your Tools of Destruction saves failed, so nothing was installed: " + r);
+    }
+    if (prof == &kRacitProfile && !new_qfb.empty() && fs::is_directory(root / kQfbProfile.folder, ec)) {
+        Store qb(root / kQfbProfile.folder, &kQfbProfile);
+        r = qb.backup_saves("before-update", nullptr);
+        if (!r.empty()) return stop("Backing up your Quest for Booty saves failed, so nothing was installed: " + r);
     }
 
     // 4. The swap: each piece renamed in, its old copy kept until all are in. Past here Cancel does nothing.
@@ -1640,6 +1723,7 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
     for (const auto& b : new_builds) ok = ok && put(b, builds_dir() / b.filename());
     for (const auto& b : new_nexus) ok = ok && put(b, nexus_builds / b.filename());
     for (const auto& b : new_tod) ok = ok && put(b, tod_builds / b.filename());
+    for (const auto& b : new_qfb) ok = ok && put(b, qfb_builds / b.filename());
     for (auto& m : fs::directory_iterator(fresh / L"mods", ec)) ok = ok && put(m.path(), mods_dir() / m.path().filename());
     if (fs::exists(fresh / L"README.txt", ec)) ok = ok && put(fresh / L"README.txt", root / L"README.txt");
     fs::path self_old = self; self_old += L".old";
@@ -1681,15 +1765,17 @@ std::string Store::install_release(const ReleaseInfo& rel, Progress* p, std::str
             if (!keep) delete_tree(b.dir);
         }
     }
-    // Into the Nexus and Tools of Destruction: Play starts the newest build; the one before stays.
+    // The other three games: Play starts the newest build; the one before stays.
     if (top_nexus) keep_two_builds(nexus_builds, top_nexus, kNexusProgram);
     if (top_tod) keep_two_builds(tod_builds, top_tod, kTodProgram);
+    if (top_qfb) keep_two_builds(qfb_builds, top_qfb, kQfbProgram);
     write_text_atomic(builds_dir() / L"release.txt", rel.tag + "\r\n");
     *restart = !new_launcher.empty();
     std::string s = rel.name + " is installed.";
     if (top_build) s += " Play starts build v" + std::to_string(top_build) + ".";
     if (top_nexus) s += " Into the Nexus starts build v" + std::to_string(top_nexus) + ".";
     if (top_tod) s += " Tools of Destruction starts build v" + std::to_string(top_tod) + ".";
+    if (top_qfb) s += " Quest for Booty starts build v" + std::to_string(top_qfb) + ".";
     s += " Your saves, settings, shader caches and game were left as they were";
     s += made.empty() ? "." : "; a save backup was made first (" + u8(made.filename()) + ").";
     if (summary) *summary = s;
@@ -2171,6 +2257,7 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
     const BuildInfo b = build_for(u120, g.title_id);
     if (!b.version) return "No build installed: reinstall the launcher.";
     if (prof == &kTodProfile) return launch_tod(g, b, process, prepare, benchmark);
+    if (prof == &kQfbProfile) return launch_qfb(g, b, process, prepare, benchmark);
     std::error_code ec;
     fs::create_directories(hdd(), ec); fs::create_directories(cache(), ec);
     if (u120) { const std::string r = prepare_update_hdd(); if (!r.empty()) return "Could not set up update 1.20: " + r; }
@@ -2409,6 +2496,110 @@ std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** proc
     // foreground process when its window came up and DXGI refused exclusive full screen (0x887A0022, owner's ToD run:
     // borderless at 165 Hz, 55 fps). The game may now bring its window to the front itself.
     AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    *process = pi.hProcess;
+    return {};
+#endif
+}
+
+// Quest for Booty (qfb_<title id>.exe, rac-qfb). It runs in data\ as Tools of Destruction does (the same runtime:
+// relative PS3 paths, crash reports in log\), with the same PS3 hard drive and save folders as the other games and
+// its pipeline cache in data\cache (RSX_PSO_CACHE_DIR). Its settings file is this game's data\settings.txt
+// (QFB_INI): the game loads it into its environment at start, and RACiT's Settings menu in the game (F1) writes it,
+// the same NAME=value lines the launcher's Settings screen edits. The mods give their "settings" as for the other
+// games (DualSense Plus RACACIT_DUALSENSE_PLUS, Photo Mode RACACIT_PHOTO_MODE). Output (stdout and stderr) is
+// data\log.txt.
+std::string Store::launch_qfb(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark)
+{
+#ifndef _WIN32
+    (void)g; (void)b; (void)process; (void)prepare; (void)benchmark;
+    return "Quest for Booty runs on Windows only.";
+#else
+    if (prepare) return "Quest for Booty builds its shaders as it plays, and keeps them (data\\cache).";
+    if (benchmark) return "Quest for Booty has no benchmark mode.";
+    std::error_code ec;
+    const fs::path exe = b.dir / game_program(g.title_id);
+    if (!fs::exists(exe, ec))
+        return "Build v" + std::to_string(b.version) + " has no " + narrow(game_program(g.title_id)) + " (the program for " + g.title_id + ").";
+    for (const fs::path& d : { hdd(), saves(), cache(), data() / L"log" }) fs::create_directories(d, ec);
+    if (ini.get("backup_on_play", "1") != "0") {   // as for the other games: never keeps the game from starting
+        const std::string r = backup_saves("play", nullptr);
+        if (!r.empty()) {
+            std::ofstream f(logs() / L"backup_failed.txt", std::ios::binary | std::ios::app);
+            if (f) f << stamp_now() << "  backup on Play failed: " << r << "\r\n";
+        }
+    }
+    rotate_log();
+    launched_dir = b.dir;
+
+    std::map<std::wstring, std::wstring> set;
+    // The disc: the folder holding PS3_GAME. The PlayStation Store release (USA, NPUA80145): its own folder, with
+    // PARAM.SFO and USRDIR at its top (game_dir_of); the game serves it as /dev_hdd0/game/NPUA80145 (rac-qfb qfb_main.cpp).
+    set[L"PS3_VFS_ROOT"] = g.root.wstring();
+    // Relative to data\ (the folder it runs in), as for Tools of Destruction: cellGame keeps host paths in
+    // 128-byte buffers, which a deep launcher folder would overflow.
+    set[L"PS3_HDD0_ROOT"] = L"dev_hdd0";                                  // = hdd()
+    set[L"PS3_SAVEDATA_ROOT"] = L"dev_hdd0/home/00000001/savedata";       // = saves()
+    set[L"QFB_INI"] = settings.path.wstring();
+    set[L"RACACIT_SETTINGS_FILE"] = settings.path.wstring();
+    set[L"RSX_PSO_CACHE_DIR"] = L"cache";
+    set[L"RACACIT_LAUNCHER"] = L"1";
+    set[L"RACACIT_DUALSENSE_PLUS"] = settings.get("RACACIT_DUALSENSE_PLUS") == "1" ? L"1" : L"0";
+    {
+        const auto all = mods(); const auto en = enabled_mods();
+        for (auto id = en.rbegin(); id != en.rend(); ++id)
+            for (auto& m : all)
+                if (m.id == *id && m.problem.empty() && m.code.empty() && !m.has_files)
+                    for (auto& kv : m.settings) {
+                        for (auto it = set.begin(); it != set.end(); )
+                            it = _wcsicmp(it->first.c_str(), widen(kv.first).c_str()) == 0 ? set.erase(it) : std::next(it);
+                        set[widen(kv.first)] = widen(kv.second);
+                    }
+    }
+    std::wstring env;
+    if (wchar_t* cur = GetEnvironmentStringsW()) {
+        for (wchar_t* e = cur; *e; e += wcslen(e) + 1) {
+            const wchar_t* eq = wcschr(e + 1, L'=');
+            const std::wstring k = eq ? std::wstring(e, (size_t)(eq - e)) : std::wstring(e);
+            bool ours = false;
+            for (auto& kv : set) if (_wcsicmp(kv.first.c_str(), k.c_str()) == 0) ours = true;
+            if (!ours) { env += e; env += L'\0'; }
+        }
+        FreeEnvironmentStringsW(cur);
+    }
+    for (auto& kv : set) { env += kv.first + L"=" + kv.second; env += L'\0'; }
+    env += L'\0';
+
+    const fs::path eboot = g.dir / L"USRDIR" / L"EBOOT.elf";
+    std::wstring cl = L"\"" + exe.wstring() + L"\" \"" + eboot.wstring() + L"\"";
+    // stdout + stderr into data\log.txt: that one handle, and nothing else of the launcher's, is inherited.
+    SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof sa; sa.bInheritHandle = TRUE;
+    HANDLE lh = CreateFileW(log().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOEXW si{}; si.StartupInfo.cb = sizeof si;
+    std::vector<unsigned char> attr;
+    BOOL inherit = FALSE;
+    if (lh != INVALID_HANDLE_VALUE) {
+        SIZE_T need = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &need);
+        attr.resize(need);
+        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attr.data();
+        if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &need) &&
+            UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &lh, sizeof lh, nullptr, nullptr)) {
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = nullptr; si.StartupInfo.hStdOutput = lh; si.StartupInfo.hStdError = lh;
+            inherit = TRUE;
+        } else si.lpAttributeList = nullptr;
+    }
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | (si.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    const BOOL ok = CreateProcessW(exe.c_str(), cl.data(), nullptr, nullptr, inherit, flags, env.data(), data().c_str(),
+                                   (STARTUPINFOW*)&si, &pi);
+    const DWORD err = ok ? 0 : GetLastError();
+    if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+    if (!ok) return "Could not start " + u8(exe) + " (error " + std::to_string(err) + ").";
+    AllowSetForegroundWindow(pi.dwProcessId);   // full screen needs the game in front (see launch_tod)
     CloseHandle(pi.hThread);
     *process = pi.hProcess;
     return {};

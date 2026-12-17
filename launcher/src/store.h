@@ -39,9 +39,13 @@ struct GameInfo {
     bool wrong_elf = false;             // ...or another version's in the disc's place (status says whose)
     std::string fix;                    // with wrong_elf: how to get the right one
     std::string status;                 // "Ready", or what is wrong
-    fs::path root;                      // the folder holding PS3_GAME
+    fs::path root;                      // the folder holding PS3_GAME (a PlayStation Store game: its own folder)
+    fs::path dir;                       // the folder with PARAM.SFO and USRDIR: root\PS3_GAME, or root (game_dir_of)
     std::string title, title_id, app_ver;
 };
+// The folder with a game's PARAM.SFO and USRDIR: a disc's PS3_GAME, or, for a PlayStation Store game (Quest for
+// Booty USA, NPUA80145; RPCS3 installs one to dev_hdd0/game/<id>), the game's folder itself.
+fs::path game_dir_of(const fs::path& root);
 
 // One game the launcher plays. RACiT (A Crack in Time) lives in the launcher folder itself,
 // as it always has; another game lives in a folder of its own beside it (nexus\, tod\) with the
@@ -49,6 +53,9 @@ struct GameInfo {
 // Tools of Destruction (tod\) is a different program: Tools of Destruction Recompiled by TeRo17
 // (HighDrexler's fork), retargeted to the USA disc in ../rac-tod. It has its own settings file
 // (data\tod.ini) and mods folder (data\mods), and Store::launch starts it its own way.
+// Quest for Booty (qfb\) is RACiT's port of it, made from ../rac-tod's code in ../rac-qfb: one program per
+// release (qfb_<title id>.exe), RACiT's Settings menu, its settings in data\settings.txt (QFB_INI), started by
+// Store::launch_qfb.
 struct GameDisc {
     const char* id;              // BCUS98124
     const char* region;          // "USA"
@@ -57,7 +64,7 @@ struct GameDisc {
     const char* elf_sha256;      // the 1.00 EBOOT.elf the build is made from
 };
 struct GameProfile {
-    const char* key;             // "racit", "nexus", "tod"
+    const char* key;             // "racit", "nexus", "tod", "qfb"
     const char* name;            // "A Crack in Time" (screen titles)
     const char* full_name;       // "Ratchet & Clank Future: A Crack in Time"
     const char* brand;           // the header's small line: "RATCHET & CLANK FUTURE"
@@ -68,8 +75,9 @@ struct GameProfile {
     const char* version;         // the game's version on screen: RACiT "1.0.2", Into the Nexus "0.1.1"
     std::string disc_list() const;   // "BCUS98124 or BCES00511"
 };
-extern const GameProfile kRacitProfile, kNexusProfile, kTodProfile;
+extern const GameProfile kRacitProfile, kNexusProfile, kTodProfile, kQfbProfile;
 extern const GameProfile* g_prof;   // the game on screen: what the Store helpers check against
+bool has_store_release(const GameProfile& p);   // a PlayStation Store release (NP...) among its discs: Quest for Booty USA
 
 extern const char* g_launcher_version;   // app.cpp
 // AVX2 + FMA + BMI2 with the OS saving YMM state: what RaCACiT.exe needs (game/main.cpp racacit_cpu_ok).
@@ -253,6 +261,7 @@ public:
 private:
     fs::path bench_result_;   // set by launch() for a benchmark run
     std::string launch_tod(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark);
+    std::string launch_qfb(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark);
     bool plays_update(const std::string& title_id) const;
     BuildInfo build_for(bool update120, const std::string& title_id) const;
     std::string prepare_update_hdd();   // update files and the disc's installed data into hdd_update()

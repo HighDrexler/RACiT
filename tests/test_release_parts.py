@@ -4,7 +4,7 @@
 
 Builds release_part and build_folder_part from store.cpp with -Wall -Werror and checks
 them on typical names: the launcher, README.txt, mods, A Crack in Time's builds\\vNN and
-builds\\vNN-u120, and Into the Nexus's nexus\\builds\\vNN. Skipped without a C++ compiler.
+builds\\vNN-u120, and the other games' nexus\\, tod\\ and qfb\\builds\\vNN. Skipped without a C++ compiler.
 """
 import shutil
 import subprocess
@@ -53,6 +53,13 @@ CASES = {
     'builds/v125': False,
     'nexus/builds/v97/RaCNexus.exe': True,
     'nexus/saves/slot1': False,
+    'tod/builds/v6/tod.exe': True,
+    'tod/builds/v6/shaders/water.spv': True,
+    'tod/data/tod.ini': False,
+    'qfb/builds/v1/qfb_NPUA80145.exe': True,
+    'qfb/builds/v1/shaders/water.spv': True,
+    'qfb/builds/qfb_NPUA80145.exe': False,
+    'qfb/data/settings.txt': False,
     'data/settings.txt': False,
 }
 

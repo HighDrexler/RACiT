@@ -31,7 +31,7 @@
 #include "gfx.h"
 #include "store.h"
 
-static const char* kLauncherVersion = "1.4";
+static const char* kLauncherVersion = "1.5";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs
@@ -77,12 +77,13 @@ static HWND g_hwnd;
 static Gfx g;
 static Store* S;                 // the game on screen
 static Store* R;                 // A Crack in Time's: the launcher's own (updates, launcher.ini)
-static Store* g_games[3];        // A Crack in Time, Into the Nexus, Tools of Destruction
-static const int kGames = 3;
+static Store* g_games[4];        // A Crack in Time, Into the Nexus, Tools of Destruction, Quest for Booty
+static const int kGames = 4;
 // The game bar's order, top to bottom (Tab and L1 / R1 follow it): Tools of Destruction first, then A Crack in Time and
 // Into the Nexus (owner, 2026-12-11). g_games keeps its indices (code reads g_games[1] as Into the Nexus), and a first
 // start, with no last_game in launcher.ini, still opens A Crack in Time.
-static const int kBarOrder[kGames] = { 2, 0, 1 };
+// Quest for Booty (2026-12-14) goes after Tools of Destruction, in the games' release order.
+static const int kBarOrder[kGames] = { 2, 3, 0, 1 };
 static Screen scr;
 static int focus = 0;
 static float scroll = 0, scroll_to = 0;
@@ -411,6 +412,15 @@ static void home();
 static void play();
 static void benchmark();
 static void switch_game(int k);   // the game bar
+// launcher.ini is one file, but every game's Store holds its own copy of it: write through this, or a
+// stale copy puts back what another one changed (check_updates, update_seen, what was offered already).
+static void ini_put(const std::string& key, const std::string& value)
+{
+    R->ini.load();
+    R->ini.put(key, value);
+    R->ini.save();
+    for (int k = 0; k < kGames; k++) if (g_games[k] != R) g_games[k]->ini.load();
+}
 static int game_slot() { for (int s = 0; s < kGames; s++) if (g_games[kBarOrder[s]] == S) return s; return 0; }   // its place in the game bar
 
 static Item button(const std::string& label, const std::string& sub, std::function<void()> act, bool enabled = true)
@@ -470,13 +480,19 @@ static void import_screen()
     const GameInfo gi = S->game();
     std::error_code ec;
     const bool wrong = gi.status.rfind("This is", 0) == 0 || gi.status.rfind("PS3_GAME not found", 0) == 0;
-    const bool have_game = fs::is_directory(gi.root / L"PS3_GAME", ec) && !wrong;
+    const bool have_game = !gi.dir.empty() && fs::is_directory(gi.dir, ec) && !wrong;
     const bool have_elf = gi.ok || fs::exists(S->pending_elf(), ec);
     const bool show_update120 = S->supports_update120() &&
         (gi.title_id.empty() || gi.title_id == "BCUS98124");
     const GameProfile& P = *S->prof;
     std::string discs;
-    for (size_t k = 0; k < P.discs.size(); k++) discs += (k ? ", or " : "") + std::string(P.discs[k].region) + " " + P.discs[k].id;
+    bool store_release = false;   // Quest for Booty USA: a PlayStation Store game (a folder, no disc image)
+    for (size_t k = 0; k < P.discs.size(); k++) {
+        const bool store = !strncmp(P.discs[k].id, "NP", 2);
+        store_release |= store;
+        discs += (k ? ", or " : "") + std::string(P.discs[k].region) + (store ? " PlayStation Store " : " ") + P.discs[k].id;
+    }
+    if (store_release) discs += "; the USA one is preferred";
     scr = Screen(); scr.title = gi.ok ? "Your game" : "Set up"; scr.subtitle = "";
     scr.back = [] { set_screen(home); };
     if (gi.ok) scr.info.push_back({ "Ready", u8(gi.root), col::TEXT_GOOD });
@@ -486,7 +502,10 @@ static void import_screen()
     scr.info.push_back({ "What you need", "Your own copy of " + std::string(P.name) + " (" + discs + "):\n"
                                           "1. The game: its disc image (.iso), or the dumped game's folder -- pick "
                                           "its USRDIR. A Redump .iso is encrypted: keep its .dkey file beside it, "
-                                          "with the same name, and the launcher unlocks it.\n"
+                                          "with the same name, and the launcher unlocks it.\n" + std::string(store_release ?
+                                          "   The USA release came out on the PlayStation Store only, never on disc: pick the game's "
+                                          "folder with PARAM.SFO and USRDIR (RPCS3 installs it to dev_hdd0/game/" + std::string(P.discs[0].id) +
+                                          "), or its USRDIR.\n" : "") +
                                           "2. EBOOT.elf, the game's main program unlocked with RPCS3. Already in "
                                           "USRDIR? Then it is found by itself." + (show_update120 ?
                                           "\n"
@@ -516,7 +535,8 @@ static void import_screen()
     // PS3_GAME or the folder holding it). A decrypted EBOOT.elf already in USRDIR finishes set up.
     scr.items.push_back(button(have_game ? "   or another game folder" : "   or pick the game's folder (USRDIR)",
                                "A dumped game, played where it is; its EBOOT.elf is found by itself", [] {
-        const fs::path p = pick_folder(g_hwnd, L"Pick your game's USRDIR folder (in PS3_GAME)");
+        const fs::path p = pick_folder(g_hwnd, has_store_release(*S->prof) ? L"Pick your game's USRDIR folder (in PS3_GAME, or in the Store game's folder)"
+                                                                        : L"Pick your game's USRDIR folder (in PS3_GAME)");
         if (p.empty()) return;
         const std::string r = S->use_game_in_place(p);
         ::g.forget_images();   // its art (refresh_art), not the picture cached from the last disc
@@ -538,7 +558,7 @@ static void import_screen()
     elf.accent = have_game && !gi.ok;
     scr.items.push_back(elf);
     if (have_game && !gi.ok) {
-        const fs::path usrdir = gi.root / L"PS3_GAME" / L"USRDIR";
+        const fs::path usrdir = gi.dir / L"USRDIR";
         scr.items.push_back(button("Show EBOOT.BIN", "Its folder, to decrypt it in RPCS3", [usrdir] { shell_open(usrdir); }));
     }
     if (show_update120) {
@@ -561,7 +581,7 @@ static void import_screen()
     if (S->update_ready()) {
         const bool on = S->ini.get("play_version", "1.20") != "1.00";
         scr.items.push_back(button(on ? "Play version: 1.20 (update)" : "Play version: 1.00 (disc)", "Switch",
-                                   [on] { S->ini.put("play_version", on ? "1.00" : "1.20"); S->ini.save(); set_screen(import_screen); }));
+                                   [on] { ini_put("play_version", on ? "1.00" : "1.20"); set_screen(import_screen); }));
     }
     }
     if (gi.ok) { Item pl = button("Play", "", [] { set_screen(home); play(); }); pl.accent = true; scr.items.push_back(pl); }
@@ -623,17 +643,47 @@ static bool compat_on_avx2()
 static int s_bind_tab = 0;   // Key bindings: 0 by button, 1 by key
 static void bindings_screen();
 static void pad_bindings_screen();
+/* Quest for Booty's options: the ones its in-game menu has (rac-qfb src/ui/racit/rsx_host_ui.c, the same RACACIT_*
+ * names in data\settings.txt, which the game reads at start), with its own defaults and the D3D12 engine's choices:
+ * VSync on, MSAA off, anisotropic 16x, the speaker at 30% and haptics at 100% as tuned for its weapons, and an internal
+ * resolution of 1280 x 720 at 1x. */
+static const std::vector<Opt>& qfb_opts()
+{
+    static const std::vector<Opt> o = {
+        { "Display", "RACACIT_DISPLAY_MODE", "Display mode", "windowed", { { "windowed", "Windowed" }, { "borderless", "Borderless fullscreen" }, { "fullscreen", "Exclusive fullscreen" } } },
+        { "Display", "RACACIT_WINDOW_SIZE", "Window size", "", { { "", "Default" }, { "1280x720", "1280 x 720" }, { "1600x900", "1600 x 900" }, { "1920x1080", "1920 x 1080" }, { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" } } },
+        { "Display", "RACACIT_PRESENT_MODE", "VSync", "fifo", { { "fifo", "On" }, { "immediate", "Off" } } },
+        { "Image", "RACACIT_RES_SCALE", "Internal resolution", "1", { { "0.5", "0.5x (640x360)" }, { "0.75", "0.75x (960x540)" }, { "1", "1x (1280x720, PS3)" }, { "1.5", "1.5x (1920x1080)" },
+                                                                    { "2", "2x (2560x1440)" }, { "3", "3x (3840x2160)" }, { "4", "4x (5120x2880)" } } },
+        { "Image", "RACACIT_MSAA", "Anti-aliasing", "off", { { "off", "Off" }, { "fxaa", "FXAA" }, { "2", "MSAA 2x" }, { "4", "MSAA 4x" }, { "8", "MSAA 8x" } } },
+        { "Image", "RACACIT_ANISO", "Anisotropic filtering", "16", { { "0", "Off" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { "16", "16x" } } },
+        { "Controller", "RACACIT_DS_SWAP", "Fire button", "1", { { "1", "R2 / RT (R1 and R2 swapped)" }, { "0", "R1 / RB (PS3 layout)" } } },
+        { "Controller", "RACACIT_DS_RUMBLE", "Rumble", "100", {} },
+        { "Controller", "RACACIT_DS_TRIGGERS", "Adaptive triggers", "1", { { "1", "On" }, { "0", "Off" } } },
+        { "Controller", "RACACIT_DS_TRIG_STR", "Trigger strength", "100", { { "10", "10%" }, { "20", "20%" }, { "30", "30%" }, { "40", "40%" }, { "50", "50%" },
+                                                                         { "60", "60%" }, { "70", "70%" }, { "80", "80%" }, { "90", "90%" }, { "100", "100%" } } },
+        { "DualSense controller", "RACACIT_DS_SPEAKER", "Controller speaker", "1", { { "1", "On (weapon sounds)" }, { "0", "Off" } } },
+        { "DualSense controller", "RACACIT_DS_SPK_VOL", "Speaker volume", "30", {} },
+        { "DualSense controller", "RACACIT_DS_HAPTICS", "Haptic feedback", "1", { { "1", "On" }, { "0", "Off (rumble motors)" } } },
+        { "DualSense controller", "RACACIT_DS_HAPTIC_VOL", "Haptic strength", "100", {} },
+        { "DualSense controller", "RACACIT_DS_LIGHT", "Light bar", "1", { { "1", "On" }, { "0", "Off" } } },
+        { "DualSense controller", "RACACIT_DS_MOTION", "Motion sensors", "1", { { "1", "On" }, { "0", "Off" } } },
+        { "Game", "RACACIT_FPS", "FPS counter", "0", { { "0", "Off" }, { "1", "On" } } },
+        { "Game", "RACACIT_DISCORD", "Discord status", "1", { { "1", "On" }, { "0", "Off" } } },
+    };
+    return o;
+}
 static void add_options(const std::vector<std::string>& sections)
 {
     std::string section;
     const bool plus = ds_plus_on();
-    for (const Opt& o : opts()) {
+    for (const Opt& o : g_prof == &kQfbProfile ? qfb_opts() : opts()) {
         if (!sections.empty() && std::find(sections.begin(), sections.end(), std::string(o.section)) == sections.end()) continue;
         if (!plus && ds_plus_only(o.key)) continue;
         if (!strncmp(o.key, "NEXUS_", 6) && g_prof != &kNexusProfile) continue;   /* Into the Nexus's own */
         if (!strcmp(o.key, "RACACIT_GAME_UPDATE") && g_prof != &kRacitProfile) continue;   /* A Crack in Time's own */
         if (!strcmp(o.key, "RACACIT_FPS_CAP") && g_prof != &kRacitProfile) continue;
-        if (!strcmp(o.key, "RACACIT_MSAA") && g_prof != &kRacitProfile) continue;   /* not in Into the Nexus yet */
+        if (!strcmp(o.key, "RACACIT_MSAA") && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* not in Into the Nexus yet */
         if ((!strcmp(o.key, "RACACIT_FOV") || !strcmp(o.key, "RACACIT_CAM_DIST")) && g_prof != &kRacitProfile) continue;   /* A Crack in Time's camera hooks */
         if (section != o.section) {
             section = o.section; scr.items.push_back(header(section));
@@ -1187,8 +1237,11 @@ static void settings_screen()
 {
     if (S->prof == &kTodProfile) { tod_settings_screen(); return; }
     scr = Screen(); scr.title = "Settings"; scr.subtitle = ""; scr.back = [] { set_screen(home); };
-    scr.info.push_back({ "Changing a setting", "Left / Right. It applies the next time the game starts; "
-                                               "in the game, F1 (or the DualSense touchpad, or Select held on other controllers) opens the same settings." });
+    scr.info.push_back({ "Changing a setting", S->prof == &kQfbProfile
+        ? "Left / Right. It applies the next time the game starts; in the game, F1 (or the DualSense touchpad, PS / Guide, "
+          "or L3 + R3) opens the same settings."
+        : "Left / Right. It applies the next time the game starts; "
+          "in the game, F1 (or the DualSense touchpad, or Select held on other controllers) opens the same settings." });
     add_options({});
     scr.items.push_back(button("Back", "", [] { set_screen(home); }));
 }
@@ -1238,14 +1291,16 @@ static void mod_detail(const std::string& id)
 
 static void mods_screen()
 {
-    if (S->prof == &kTodProfile) {
+    if (S->prof == &kTodProfile || S->prof == &kQfbProfile) {
         // Tools of Destruction: the launcher's mods give it their "settings" (DualSense Plus); the game itself reads
         // replaced files from one folder of its own (data\\mods, TOD_MODS_DIR) and runs no code mods.
+        // Quest for Booty: settings mods only (DualSense Plus, Photo Mode); no replaced files or code mods yet.
+        const bool tod = S->prof == &kTodProfile;
         const auto all = S->mods();
         const auto en = S->enabled_mods();
-        scr = Screen(); scr.title = "Mods"; scr.subtitle = "Tools of Destruction"; scr.back = [] { set_screen(home); };
+        scr = Screen(); scr.title = "Mods"; scr.subtitle = S->prof->name; scr.back = [] { set_screen(home); };
         scr.info.push_back({ "Mods", "Mods that change settings, like DualSense Plus. Left / Right turns one on or off." });
-        scr.info.push_back({ "Game files", "The game reads replaced files from its own folder, laid out like the game folder: "
+        if (tod) scr.info.push_back({ "Game files", "The game reads replaced files from its own folder, laid out like the game folder: "
                                            "a file at PS3_GAME\\USRDIR\\... there replaces the game's file of that name. The game also "
                                            "keeps its patched Options menu there. tod.ini TOD_MODS=0 turns them off." });
         scr.items.push_back(header(all.empty() ? "No mods" : "Installed"));
@@ -1254,7 +1309,8 @@ static void mods_screen()
             const bool fits = m.code.empty() && !m.has_files;
             Item it; it.kind = K_OPTION;
             it.label = m.name + (m.version.empty() ? "" : "  v" + m.version);
-            it.sub = !fits ? "Not for this game (files or code: use the folder below)" : !m.problem.empty() && !on ? "Problem" : on ? "On" : "Off";
+            it.sub = !fits ? (tod ? "Not for this game (files or code: use the folder below)" : "Not for this game (it takes settings mods only)")
+                           : !m.problem.empty() && !on ? "Problem" : on ? "On" : "Off";
             const std::string id = m.id;
             const bool ok = m.problem.empty() && fits;
             it.change = [id, on, ok](int) { if (ok || on) { S->set_mod_enabled(id, !on); refresh(); } };
@@ -1262,8 +1318,10 @@ static void mods_screen()
             scr.items.push_back(it);
         }
         scr.items.push_back(button("Open the mods folder", "", [] { shell_open(S->mods_dir()); }));
-        scr.items.push_back(header("Game files"));
-        scr.items.push_back(button("Open the game-files folder", u8(S->tod_mods()), [] { std::error_code ec; fs::create_directories(S->tod_mods(), ec); shell_open(S->tod_mods()); }));
+        if (tod) {
+            scr.items.push_back(header("Game files"));
+            scr.items.push_back(button("Open the game-files folder", u8(S->tod_mods()), [] { std::error_code ec; fs::create_directories(S->tod_mods(), ec); shell_open(S->tod_mods()); }));
+        }
         scr.items.push_back(button("Back", "", [] { set_screen(home); }));
         return;
     }
@@ -1440,8 +1498,8 @@ static bool nexus_missing()
 /* Tools of Destruction (tod\builds\vN, tod.exe): the build that ships with this launcher. Windows
  * releases carry it from 1.4 (Store::install_release takes tod\builds). A 1.3 launcher's installer does
  * not, so an install updated from 1.3 has the Tools of Destruction tab but no build: tod_missing()
- * offers the same release once more, as nexus_missing() does. */
-static const int kTodBuild = 6;
+ * offers the same release once more, as nexus_missing() does (games_missing below). */
+static const int kTodBuild = 7;
 #ifdef __APPLE__
 static const bool kReleaseHasTod = false;
 #else
@@ -1455,6 +1513,49 @@ static bool tod_behind()
 static bool tod_missing()
 {
     return kReleaseHasTod && newest_build_in(g_games[2]->builds_dir(), kTodProfile) == 0;
+}
+/* Quest for Booty (qfb\builds\vN, qfb_<title id>.exe): the build this launcher came with. GitHub's 1.4 does not have
+ * it and the 1.4 launcher's installer does not know it, so an install updated from 1.4 has the Quest for Booty tab but
+ * no build: the same release is offered once more, as for the other two. Only for releases after 1.4 (release_has_qfb):
+ * offering 1.4 again would never put it in. */
+static const int kQfbBuild = 2;
+static bool release_has_qfb(const std::string& tag)
+{
+#ifdef __APPLE__
+    (void)tag; return false;   // Windows only
+#else
+    return Store::compare_versions(tag, "1.4") > 0;
+#endif
+}
+static bool qfb_behind()
+{
+    const int top = newest_build_in(g_games[3]->builds_dir(), kQfbProfile);
+    return top > 0 && top < kQfbBuild;
+}
+static bool qfb_missing() { return newest_build_in(g_games[3]->builds_dir(), kQfbProfile) == 0; }
+/* The other games' builds that downloading this release once more would put in: not installed, and older than
+ * the one that ships with this launcher. */
+static std::vector<std::string> games_missing(const std::string& tag)
+{
+    std::vector<std::string> v;
+    if (nexus_missing()) v.push_back(kNexusProfile.name);
+    if (tod_missing()) v.push_back(kTodProfile.name);
+    if (release_has_qfb(tag) && qfb_missing()) v.push_back(kQfbProfile.name);
+    return v;
+}
+static std::vector<std::string> games_behind(const std::string& tag)
+{
+    std::vector<std::string> v;
+    if (nexus_behind()) v.push_back(kNexusProfile.name);
+    if (tod_behind()) v.push_back(kTodProfile.name);
+    if (release_has_qfb(tag) && qfb_behind()) v.push_back(kQfbProfile.name);
+    return v;
+}
+static std::string and_list(const std::vector<std::string>& v)   // "A", "A and B", "A, B and C"
+{
+    std::string s;
+    for (size_t i = 0; i < v.size(); i++) s += (!i ? "" : i + 1 == v.size() ? " and " : ", ") + v[i];
+    return s;
 }
 /* macOS releases ship A Crack in Time's update 1.20 build too (builds/vNN-u120, mac/package_macos.sh
  * --game120). A 1.0.1 launcher's installer drops that folder, so the same release is offered once more
@@ -1488,7 +1589,7 @@ static bool u120_behind()
 static bool release_newer(const std::string& tag)
 {
     const int c = Store::compare_versions(tag, R->installed_release(kLauncherVersion));
-    return c > 0 || (c == 0 && (nexus_behind() || nexus_missing() || tod_behind() || tod_missing() || u120_behind()));
+    return c > 0 || (c == 0 && (!games_behind(tag).empty() || !games_missing(tag).empty() || u120_behind()));
 }
 
 static void remember_release(const ReleaseInfo& rel)
@@ -1499,9 +1600,8 @@ static void remember_release(const ReleaseInfo& rel)
     g_update_status = g_update_ready ? rel.name + " is available." :
                       Store::compare_versions(rel.tag, "0") < 0 ? "The newest release (" + rel.tag + ") has no version number in its tag, so it cannot be compared." :
                       "You have the newest release.";
-    R->ini.put("update_last_check", std::to_string((long long)time(nullptr)));
-    R->ini.put("update_seen", rel.tag);
-    R->ini.save();
+    ini_put("update_last_check", std::to_string((long long)time(nullptr)));
+    ini_put("update_seen", rel.tag);
 }
 
 static void check_for_updates()
@@ -1539,7 +1639,7 @@ static void download_update(const ReleaseInfo rel)
     run_task("Downloading " + rel.tag, [rel](Progress* p) { return R->download_release(rel, p); }, [rel](const std::string& r) {
         if (r == "cancelled") { refresh(); return; }
         if (!r.empty()) { message("Could not finish", r); refresh(); return; }
-        confirm("Install " + rel.tag + "?", "The download is complete and checked. Installing backs up your saves, then puts in the new game build"
+        confirm("Install " + rel.tag + "?", "The download is complete and checked. Installing backs up your saves, then puts in the new game builds"
                 " and launcher. Your saves, settings, shader caches, mods you added and your game stay as they are.", "Install", [rel] { install_update(rel); });
     });
 }
@@ -1547,13 +1647,14 @@ static void download_update(const ReleaseInfo rel)
 static void updates_screen()
 {
     const int b = newest_build_in(R->builds_dir(), kRacitProfile), nb = newest_build_in(g_games[1]->builds_dir(), kNexusProfile),
-              tb = newest_build_in(g_games[2]->builds_dir(), kTodProfile);
+              tb = newest_build_in(g_games[2]->builds_dir(), kTodProfile), qb = newest_build_in(g_games[3]->builds_dir(), kQfbProfile);
     scr = Screen(); scr.title = "Updates"; scr.subtitle = "New releases on GitHub"; scr.back = [] { set_screen(home); };
     std::string inst = R->installed_release(kLauncherVersion);
     if (!inst.empty() && (inst[0] == 'v' || inst[0] == 'V')) inst.erase(0, 1);
     scr.info.push_back({ "Installed", "RACiT " + inst + (b ? ", game build v" + std::to_string(b) : std::string()) +
                          (nb ? ", Into the Nexus build v" + std::to_string(nb) : kReleaseHasNexus ? ", no Into the Nexus build" : "") +
-                         (tb ? ", Tools of Destruction build v" + std::to_string(tb) : kReleaseHasTod ? ", no Tools of Destruction build" : "") });
+                         (tb ? ", Tools of Destruction build v" + std::to_string(tb) : kReleaseHasTod ? ", no Tools of Destruction build" : "") +
+                         (qb ? ", Quest for Booty build v" + std::to_string(qb) : release_has_qfb(inst) ? ", no Quest for Booty build" : "") });
     if (!g_update_status.empty()) scr.info.push_back({ "Last check", g_update_status, g_update_bad ? col::TEXT_BAD : col::TEXT });
     const bool can = g_rel_known && g_update_ready;
     if (can) {
@@ -1572,7 +1673,7 @@ static void updates_screen()
     if (g_rel_known && !g_rel.page.empty()) scr.items.push_back(button("Open the release's page", "The full notes, on GitHub", [] { shell_open(upath(g_rel.page)); }));
     const bool on = R->ini.get("check_updates", "1") != "0";
     Item it; it.kind = K_OPTION; it.label = "Look when the launcher opens"; it.sub = on ? "On" : "Off";
-    auto flip = [on](int) { R->ini.put("check_updates", on ? "0" : "1"); R->ini.save(); refresh(); };
+    auto flip = [on](int) { ini_put("check_updates", on ? "0" : "1"); refresh(); };
     it.change = flip; it.act = [flip] { flip(+1); };
     scr.items.push_back(it);
     scr.items.push_back(button("Back", "", [] { set_screen(home); }));
@@ -1636,6 +1737,8 @@ static void help_screen()
     scr = Screen(); scr.title = "Help"; scr.subtitle = "Folders and controls"; scr.back = [] { set_screen(home); };
     scr.info.push_back({ "Launcher folder", u8(S->root) });
     scr.info.push_back({ "builds\\", S->prof == &kTodProfile ? "Installed builds (tod.exe per version, build " + std::to_string(kTodBuild) + " with this launcher); Play starts the newest."
+                         : S->prof == &kQfbProfile ? "Installed builds (a qfb_<title id>.exe per release in each version: USA NPUA80145, Europe BCES00301; build " + std::to_string(kQfbBuild) +
+                                                     " with this launcher); Play starts the newest that has your release's."
                                                              : "Installed builds (RaCACiT.exe per version, RaCACiT_compat.exe beside it for older processors); Play starts the newest." });
     scr.info.push_back({ "data\\", "settings.txt, dev_hdd0 (the PS3 hard drive with your saves), cache (shaders), log.txt and logs." });
     scr.info.push_back({ "game\\  mods\\  backups\\", "Your game (imported from the .iso); mods; save backups (one per Play, the newest kept)." });
@@ -1763,7 +1866,7 @@ static void maybe_offer_prepare()
     const auto it = state.find("driver");
     const std::string key = S->shader_build_tag() + "|" + (it == state.end() ? std::string() : it->second);
     if (S->ini.get("shaders_offered") == key) return;
-    S->ini.put("shaders_offered", key); S->ini.save();
+    ini_put("shaders_offered", key);
     const char* why = st == Store::SH_DRIVER ? "The graphics driver changed since the shaders were last prepared."
                     : st == Store::SH_BUILD ? "This is a new build of the game."
                     : "The shaders have not been prepared on this PC yet.";
@@ -1793,6 +1896,9 @@ static void credits_screen()
                          "Made for the USA disc (BCUS98127) for this launcher. MIT License, Copyright (c) 2026 the Tools of "
                          "Destruction Recompiled contributors. It builds on ps3recomp (sp00nznet; soyjxck's fork) and "
                          "includes Dear ImGui and an LGPL-2.1+ ATRAC3 decoder: see its THIRD_PARTY_NOTICES.md." });
+    scr.info.push_back({ "Quest for Booty", "RACiT's port of the USA PlayStation Store release (NPUA80145, the main one) and the European disc (BCES00301), made from the code of Tools of Destruction "
+                         "Recompiled above (MIT) and ps3recomp. Its license and third-party notices come in its build folder "
+                         "(qfb\\builds\\vN)." });
     scr.info.push_back({ "A Crack in Time and Into the Nexus", "RACiT: github.com/HighDrexler/RACiT (MIT)." });
     scr.info.push_back({ "The games", "Ratchet & Clank and all of the games' assets belong to Sony Interactive Entertainment and "
                          "Insomniac Games. None are included; the ports play only from a copy of the game you own." });
@@ -1810,11 +1916,18 @@ static void home()
     const auto slots = S->save_slots();
     const auto en = S->enabled_mods();
     scr = Screen(); scr.title = S->prof->name; scr.subtitle = "";
-    const bool no_nexus_build = (S == g_games[1] && nexus_missing()) || (S == g_games[2] && tod_missing());
+    // Quest for Booty: from the updater when the release it would download has it (after 1.4), else from the package.
+    const bool qfb_on_github = release_has_qfb(g_rel_known ? g_rel.tag : R->installed_release(kLauncherVersion));
+    const bool no_nexus_build = (S == g_games[1] && nexus_missing()) || (S == g_games[2] && tod_missing()) ||
+                                (S == g_games[3] && qfb_missing() && qfb_on_github);
+    const bool no_qfb_build = S == g_games[3] && qfb_missing() && !qfb_on_github;
     if (!gi.ok) scr.info.push_back({ "Status", "Set up the game to play", col::TEXT_BAD });
-    else if (!b.version) scr.info.push_back({ "Status", no_nexus_build ? std::string(S->prof->name) + " is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
+    else if (!b.version) scr.info.push_back({ "Status", no_nexus_build || no_qfb_build ? std::string(S->prof->name) + " is not installed yet" : "Game files missing: reinstall the launcher", col::TEXT_BAD });
     else scr.info.push_back({ "Status", S->plays_update() ? "Ready to play (version 1.20)" : "Ready to play", col::TEXT_GOOD });
     if (gi.wrong_elf) scr.info.push_back({ "EBOOT.elf", gi.status + ". " + gi.fix, col::TEXT_BAD });
+    if (no_qfb_build)
+        scr.info.push_back({ S->prof->name, "Its build comes in the RACiT package with Quest for Booty (qfb\\builds\\v" + std::to_string(kQfbBuild) +
+                             "): unzip that package over this launcher's folder.", col::TEXT_BAD });
     if (no_nexus_build)
         scr.info.push_back({ S->prof->name, "The launcher you updated from did not install it. " +
                              std::string(g_update_ready ? "Update available downloads this release again and puts it in."
@@ -1832,6 +1945,9 @@ static void home()
     if (S->prof == &kTodProfile)
         scr.info.push_back({ "Credits", "Tools of Destruction Recompiled by TeRo17 (github.com/Re-TeRo17/ratchet-tod-recomp), "
                                         "from HighDrexler's fork, made for the USA disc here. MIT License.", col::TEXT_DIM });
+    if (S->prof == &kQfbProfile)
+        scr.info.push_back({ "Credits", "RACiT's port, made from TeRo17's Tools of Destruction Recompiled "
+                                        "(github.com/Re-TeRo17/ratchet-tod-recomp, MIT License).", col::TEXT_DIM });
     const bool show_update = g_update_ready && !game_proc;
     if (game_proc) {
         scr.items.push_back(button("Playing", "Started " + format_duration((GetTickCount64() - game_start) / 1000) + " ago", [] {}, false));
@@ -1849,6 +1965,7 @@ static void home()
     scr.items.push_back(button("Saves", "Back up, export, restore", [] { set_screen(saves_screen); }));
     scr.items.push_back(button("More", "Your game, mods, logs", [] { set_screen(more_screen); }));
     if (S->prof == &kTodProfile) scr.items.push_back(button("Credits", "TeRo17's Tools of Destruction Recompiled, its license", [] { set_screen(credits_screen); }));
+    if (S->prof == &kQfbProfile) scr.items.push_back(button("Credits", "Made from TeRo17's Tools of Destruction Recompiled", [] { set_screen(credits_screen); }));
     scr.items.push_back(button("Quit", "", [] { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }));
 }
 
@@ -1859,7 +1976,7 @@ static void more_screen()
     scr.items.push_back(button("Your game", "Import it again, or use another copy", [] { set_screen(import_screen); }));
     scr.items.push_back(button("Mods", "", [] { set_screen(mods_screen); }));
     scr.items.push_back(button("Logs", "For bug reports", [] { set_screen(logs_screen); }));
-    if (S->prof != &kTodProfile)
+    if (S->prof != &kTodProfile && S->prof != &kQfbProfile)
     scr.items.push_back(button("Benchmark", game_proc ? "Not while the game is running" : "Two minutes from your latest save, then the frame rate. Your saves don't change",
                                [] { set_screen(home); benchmark(); }, b.version != 0 && S->game().ok && !game_proc));
     scr.items.push_back(button("Check for updates", g_update_ready ? "An update is available" : "", open_updates));
@@ -2516,8 +2633,8 @@ static void draw_sidebar()
             const float h = ir.h(), w = std::min(ir.w(), h * iw / ih), cx = (ir.l + ir.r) / 2, lh = w * ih / iw;
             drew = g.image(la, { cx - w / 2, ir.t + (h - lh) / 2, cx + w / 2, ir.t + (h + lh) / 2 }, on ? 1.0f : 0.55f, false);
         }
-        if (!drew) g.text(k == 0 ? "ACiT" : k == 1 ? "ItN" : "ToD", ir, F_BIG, on ? col::TEXT : col::TEXT_DIM, A_CENTER);
-        g.text(k == 0 ? "Crack in Time" : k == 1 ? "Into the Nexus" : "Tools of Destruction", { r.l + 2, r.t + 60, r.r - 2, r.b - 4 }, F_HINT,
+        if (!drew) g.text(k == 0 ? "ACiT" : k == 1 ? "ItN" : k == 2 ? "ToD" : "QfB", ir, F_BIG, on ? col::TEXT : col::TEXT_DIM, A_CENTER);
+        g.text(k == 0 ? "Crack in Time" : k == 1 ? "Into the Nexus" : k == 2 ? "Tools of Destruction" : "Quest for Booty", { r.l + 2, r.t + 60, r.r - 2, r.b - 4 }, F_HINT,
                on ? col::ORANGE : col::TEXT_DIM, A_CENTER, true, false);
     }
 }
@@ -2528,8 +2645,7 @@ static void switch_game(int k)
     if (game_proc || prog) { message("One at a time", game_proc ? "Stop the game first, or wait for it to end." : "Wait for the job on screen to finish."); return; }
     S = g_games[k];
     g_prof = S->prof;
-    S->reload();
-    R->ini.put("last_game", S->prof->key); R->ini.save();
+    ini_put("last_game", S->prof->key);
     S->reload();
     std::error_code ec;
     if (!S->art_current()) { S->refresh_art(); g.forget_images(); }   // the art of the disc it points at (a wrong pick used to stay)
@@ -2772,27 +2888,25 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         /* The 1.20 repair asks by itself once a release (a release without a 1.20 build would ask every
          * start); Updates keeps offering it. */
         const bool finish_now = g_update_ready && Store::compare_versions(g_rel.tag, R->installed_release(kLauncherVersion)) == 0;
-        /* No Into the Nexus build at all (updated from a 0.9 launcher, or never had it): asked once a
-         * release, like the 1.20 repair, so a player without the game is not asked every start; the
-         * Into the Nexus screen and Updates keep offering it. */
-        const bool tod_none = finish_now && !nexus_behind() && !nexus_missing() && !tod_behind() && tod_missing();
-        const bool nexus_none = finish_now && !nexus_behind() && nexus_missing();
-        const bool u120_only = finish_now && !nexus_behind() && !nexus_missing() && !tod_behind() && !tod_missing();
+        /* A game with no build at all (the launcher updated from did not know it, or it never had one): asked
+         * once a release, like the 1.20 repair, so a player without the game is not asked every start; that
+         * game's screen and Updates keep offering it. An older build is asked about every start. */
+        const std::vector<std::string> none = games_missing(g_rel.tag), older = games_behind(g_rel.tag);
+        const bool missing_only = finish_now && older.empty() && !none.empty();
+        const bool u120_only = finish_now && older.empty() && none.empty();
         if (g_update_ready && !g_update_asked && !prog && !game_proc && !g_rel.url.empty() &&
             !(u120_only && R->ini.get("u120_finish_offered", "") == g_rel.tag) &&
-            !(nexus_none && R->ini.get("nexus_finish_offered", "") == g_rel.tag) &&
-            !(tod_none && R->ini.get("tod_finish_offered", "") == g_rel.tag)) {
+            !(missing_only && R->ini.get("games_finish_offered", "") == g_rel.tag + "|" + and_list(none))) {
             g_update_asked = true;
             const ReleaseInfo r = g_rel;
             const bool finish = finish_now;
             const bool finish_u120 = u120_only;
-            if (finish_u120) { R->ini.put("u120_finish_offered", r.tag); R->ini.save(); }
-            if (nexus_none) { R->ini.put("nexus_finish_offered", r.tag); R->ini.save(); }
-            if (tod_none) { R->ini.put("tod_finish_offered", r.tag); R->ini.save(); }
+            if (finish_u120) ini_put("u120_finish_offered", r.tag);
+            if (missing_only) ini_put("games_finish_offered", r.tag + "|" + and_list(none));
             confirm(finish ? "Finish the update: " + r.name : "Update available: " + r.name,
-                    (finish ? std::string(nexus_none || tod_none ? "The launcher you updated from did not install " : "The launcher you updated from could not install ") +
-                              (finish_u120 ? "the update 1.20 build" : nexus_none ? "Into the Nexus" : tod_none ? "Tools of Destruction" :
-                               tod_behind() && !nexus_behind() ? "Tools of Destruction's new build" : "Into the Nexus's new build") + ". Download " + r.name +
+                    (finish ? std::string(missing_only ? "The launcher you updated from did not install " : "The launcher you updated from could not install ") +
+                              (finish_u120 ? "the update 1.20 build" : missing_only ? and_list(none) :
+                               "the new build of " + and_list(older)) + ". Download " + r.name +
                               " once more to put it in.\n\n" : std::string()) +
                     (r.notes.empty() ? std::string() : r.notes + "\n\n") + "Download it now" + (r.size ? " (" + format_size(r.size) + ")" : std::string()) +
                     "? You confirm again before anything is installed; your saves are backed up first.",
@@ -2899,14 +3013,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     Store store(exe_dir());
     Store nexus(exe_dir() / kNexusProfile.folder, &kNexusProfile);
     Store tod(exe_dir() / kTodProfile.folder, &kTodProfile);
+    Store qfb(exe_dir() / kQfbProfile.folder, &kQfbProfile);
     R = &store;
-    g_games[0] = &store; g_games[1] = &nexus; g_games[2] = &tod;
+    g_games[0] = &store; g_games[1] = &nexus; g_games[2] = &tod; g_games[3] = &qfb;
     S = &store;
     trace("game folders read");
     store.clean_update_leftovers();
     // The game last on screen.
     if (store.ini.get("last_game") == kNexusProfile.key) { S = &nexus; g_prof = &kNexusProfile; }
     else if (store.ini.get("last_game") == kTodProfile.key) { S = &tod; g_prof = &kTodProfile; }
+    else if (store.ini.get("last_game") == kQfbProfile.key) { S = &qfb; g_prof = &kQfbProfile; }
 
     WNDCLASSEXW wc{}; wc.cbSize = sizeof wc; wc.lpfnWndProc = wndproc; wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"RaCACiTLauncher";
