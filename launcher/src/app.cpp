@@ -1896,9 +1896,9 @@ static void credits_screen()
                          "Made for the USA disc (BCUS98127) for this launcher. MIT License, Copyright (c) 2026 the Tools of "
                          "Destruction Recompiled contributors. It builds on ps3recomp (sp00nznet; soyjxck's fork) and "
                          "includes Dear ImGui and an LGPL-2.1+ ATRAC3 decoder: see its THIRD_PARTY_NOTICES.md." });
-    scr.info.push_back({ "Quest for Booty", "RACiT's port of the USA PlayStation Store release (NPUA80145, the main one) and the European disc (BCES00301), made from the code of Tools of Destruction "
-                         "Recompiled above (MIT) and ps3recomp. Its license and third-party notices come in its build folder "
-                         "(qfb\\builds\\vN)." });
+    scr.info.push_back({ "Quest for Booty", "RACiT's own original port, by HighDrexler: the USA PlayStation Store release (NPUA80145) and the European "
+                         "disc (BCES00301). It uses code from TeRo17's Tools of Destruction Recompiled above (MIT) and runs on "
+                         "ps3recomp. Its license and third-party notices come in its build folder (qfb\\builds\\vN)." });
     scr.info.push_back({ "A Crack in Time and Into the Nexus", "RACiT: github.com/HighDrexler/RACiT (MIT)." });
     scr.info.push_back({ "The games", "Ratchet & Clank and all of the games' assets belong to Sony Interactive Entertainment and "
                          "Insomniac Games. None are included; the ports play only from a copy of the game you own." });
@@ -1946,8 +1946,8 @@ static void home()
         scr.info.push_back({ "Credits", "Tools of Destruction Recompiled by TeRo17 (github.com/Re-TeRo17/ratchet-tod-recomp), "
                                         "from HighDrexler's fork, made for the USA disc here. MIT License.", col::TEXT_DIM });
     if (S->prof == &kQfbProfile)
-        scr.info.push_back({ "Credits", "RACiT's port, made from TeRo17's Tools of Destruction Recompiled "
-                                        "(github.com/Re-TeRo17/ratchet-tod-recomp, MIT License).", col::TEXT_DIM });
+        scr.info.push_back({ "Credits", "RACiT's own original port, by HighDrexler. Uses code from TeRo17's Tools of Destruction "
+                                        "Recompiled (github.com/Re-TeRo17/ratchet-tod-recomp, MIT License).", col::TEXT_DIM });
     const bool show_update = g_update_ready && !game_proc;
     if (game_proc) {
         scr.items.push_back(button("Playing", "Started " + format_duration((GetTickCount64() - game_start) / 1000) + " ago", [] {}, false));
@@ -1965,7 +1965,7 @@ static void home()
     scr.items.push_back(button("Saves", "Back up, export, restore", [] { set_screen(saves_screen); }));
     scr.items.push_back(button("More", "Your game, mods, logs", [] { set_screen(more_screen); }));
     if (S->prof == &kTodProfile) scr.items.push_back(button("Credits", "TeRo17's Tools of Destruction Recompiled, its license", [] { set_screen(credits_screen); }));
-    if (S->prof == &kQfbProfile) scr.items.push_back(button("Credits", "Made from TeRo17's Tools of Destruction Recompiled", [] { set_screen(credits_screen); }));
+    if (S->prof == &kQfbProfile) scr.items.push_back(button("Credits", "RACiT's own port, and the code it uses", [] { set_screen(credits_screen); }));
     scr.items.push_back(button("Quit", "", [] { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }));
 }
 

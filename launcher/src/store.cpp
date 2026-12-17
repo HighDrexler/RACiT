@@ -58,7 +58,7 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 // disc in ../rac-tod. Windows only; no older-processor version, no releases of its own yet.
 const GameProfile kTodProfile = { "tod", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction", "RATCHET & CLANK FUTURE", L"tod",
     { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "0.2" };
-// Quest for Booty: RACiT's port (../rac-qfb, made from ../rac-tod's code). A static recompile is tied to one
+// Quest for Booty: RACiT's own port (../rac-qfb; it uses code from ../rac-tod). A static recompile is tied to one
 // EBOOT, so each release has a program of its own, named by its title id (rac-qfb src/qfb_release.h). The USA
 // release first, the main one as for the other games: in America the game came out on the PlayStation Store only
 // (NPUA80145 1.00, a folder with PARAM.SFO and USRDIR, no PS3_GAME: game_dir_of). Then the European disc
