@@ -7973,7 +7973,7 @@ index 500a1355..7d5f8145 100644
  static unsigned calls;
  static u64 last_result, last_user;
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..15ae72c9 100644
+index f073f327..0cd0c02b 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -34,6 +34,7 @@ static u32 s_gcm_context_ea = 0;
@@ -8377,7 +8377,7 @@ index f073f327..15ae72c9 100644
  }
  
  /* Present gate for the ticker: a flip is ready once the drain has consumed
-@@ -1699,12 +1965,156 @@ static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consu
+@@ -1699,12 +1965,136 @@ static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consu
   * a title spinning on ctrl->ref waits forever with no indication why. Tokyo
   * Jungle did exactly this -- get left the 1 MB ring for IO 0x00F00000, which it
   * never mapped, while put sat at 0x604. Stop at the bad word and say so. */
@@ -8437,89 +8437,69 @@ index f073f327..15ae72c9 100644
 +    return 0xFFFFFFFFu;
 +}
 +
-+/* A stale word at the put edge (Into the Nexus' fix of 2026-11-23, ported
-+ * 2026-12-03). With the walker idle (get == put), the title moves put on, and
-+ * the word at the old put is how the walker gets there. In a player's Krell
-+ * Canyon freeze (i9-13900F, v129, 2026-12-02) the walker had caught up at the
-+ * end of A Crack in Time's small side block (IO 0x0003C7E8), put moved to
-+ * 0x0161AF24, and the word there was still 0x20044900: bookkeeping, a main-
-+ * memory pointer that reads as JUMP 0x00044900. The walker ran vertex data,
-+ * resynced, and the game waited on a label until it froze. Either the title's
-+ * link JUMP came after its put, or the title re-points `get` there (the get
-+ * adoption at the top of the drain) and its get store came after its put
-+ * store. The walker's own get publish at the end of that pass would then have
-+ * overwritten it, which fits the log: no "title wrote get" line at all.
-+ * Both are waited for here. The first word after catching up is suspect when
-+ * it is a JUMP that is
-+ *  - unchanged since the walker caught up there,
-+ *  - not landing on put or a little before it, in the block put stops in (the
-+ *    title's link into its side block, 0x01B1AF24 -> 0x0003C780 with put
-+ *    0x0003C7E8, does that every time the block is used),
-+ *  - not to one of the last puts (Nexus's link to its other double-buffered
-+ *    block), nor a pair a wait already ran out on (the title meant it).
-+ * The walker then re-reads the word and the get register for up to
-+ * GCM_EDGE_WAIT_US (default 2000; 0 = never wait, still counted and logged):
-+ * a new word is decoded in place, a title-written get is adopted. */
-+#define GCM_EDGE_PUTS 8u
-+#define GCM_EDGE_KEPT 64u
-+static u32 s_edge_off = 0xFFFFFFFFu, s_edge_w;   /* where the last pass caught up, and the word there then */
-+static u32 s_edge_puts[GCM_EDGE_PUTS], s_edge_puts_i;
-+static struct { u32 off, w; } s_edge_kept[GCM_EDGE_KEPT];
-+static u32 s_edge_kept_i;
-+static unsigned s_edge_n_suspect, s_edge_n_word, s_edge_n_get, s_edge_n_kept;
++/* The title's side block at the end of a frame (2026-12-22; the player's
++ * Krell Canyon freeze of 2026-12-02 and the museum/Battleplex one). NA 1.00's
++ * func_005CB084 (frame end) and func_005F3E50; Into the Nexus does the same:
++ *   1. the RSX is idle at F (get == put, the end of a main buffer): build a
++ *      small block, last word = JUMP back to F; write a JUMP to the block at F;
++ *      put = the block's end E
++ *   2. wait until get == put (func_0066117C)
++ *   3. put = F, restore the word at F, and the block's memory is free again:
++ *      the next frame's job records go there.
++ * The RSX follows the JUMP at E within microseconds. A walker that is held up
++ * for longer (a busy PC) finds put already in the next frame and a job record
++ * at E, runs data as commands, resyncs, and the title waits 5 s for labels it
++ * never gets. So the JUMP back is read when the walker catches up at E, before
++ * the get that lets the title go on is published, and that copy is followed.
++ * This walker also publishes get after a label RELEASE, so a block that ends in
++ * one is looked at there.
++ * GCM_SIDE_JUMP=0: read the word again on resuming (the old way).
++ * GCM_SIDE_LATE_MS=n: test, the walker is n ms late at the end of every one. */
++#define GCM_NO_OFF 0xFFFFFFFFu
++static u32 s_edge_off = GCM_NO_OFF;                       /* where the last pass caught up with put */
++static u32 s_side_from = GCM_NO_OFF;                      /* F: the JUMP at this edge led to where the walker is */
++static u32 s_side_end = GCM_NO_OFF, s_side_w;             /* E, and the JUMP back to F read there */
++static unsigned s_side_n, s_side_n_reused;
 +
-+static int gcm_edge_suspect(u32 off, u32 w, u32 tgt, u32 put)
++static void gcm_side_note(u32 end)   /* before a get == end is published */
 +{
-+    if (w != s_edge_w || tgt == put) return 0;
-+    if (tgt < put && put - tgt <= GCM_RESYNC_BLOCK_BYTES) return 0;
-+    for (u32 k = 0; k < GCM_EDGE_PUTS; k++) if (s_edge_puts[k] && s_edge_puts[k] == tgt) return 0;
-+    for (u32 k = 0; k < GCM_EDGE_KEPT; k++) if (s_edge_kept[k].off == off && s_edge_kept[k].w == w) return 0;
-+    return 1;
++    const u32 ea = gcm_io2ea(end), w = ea ? vm_read32(ea) : 0u;
++    const int back = (w >> 29) == 1u && s_side_from != GCM_NO_OFF && (w & 0x1FFFFFFCu) == s_side_from;
++    s_side_end = back ? end : GCM_NO_OFF;
++    s_side_w = w;
++    if (!back) return;
++    static unsigned n;
++    n++;
++    if ((n & (n - 1u)) == 0)
++        fprintf(stderr, "[cellGcmSys] side blocks so far: %u (0x%08X, back to 0x%08X)\n", n, end, s_side_from);
 +}
 +
-+/* 0: the word stood and is taken as it is, 1: the title rewrote it, 2: the
-+ * title wrote get (*gget, mapped). */
-+static int gcm_edge_wait(u32 off, u32 ea, u32 w, u32 put, u32* gget)
++/* The word to decode on resuming at the end of a side block. */
++static u32 gcm_side_word(u32 off, u32 w, u32 put)
 +{
-+    static int wus = -1;
-+    if (wus < 0) { const char* e = getenv("GCM_EDGE_WAIT_US"); wus = e && *e ? atoi(e) : 2000; }
-+    const u64 t0 = get_timestamp_ns();
-+    u64 dt_us = 0;
-+    u32 w2 = w, g = s_get_published;
-+    unsigned spin = 0;
-+    int r = 0;
-+    s_edge_n_suspect++;
-+    while (wus > 0) {
-+        w2 = vm_read32(ea);
-+        g = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
-+        dt_us = (get_timestamp_ns() - t0) / 1000u;
-+        if (w2 != w) { r = 1; break; }
-+        if (g != s_get_published && gcm_io2ea(g)) { r = 2; break; }
-+        if (dt_us >= (u64)wus) break;
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("GCM_SIDE_JUMP"); on = !(e && *e == '0'); }
++    s_side_n++;
++    if (w == s_side_w) return w;
++    s_side_n_reused++;
++    static int n;
++    if (n < 24) { n++;
++        fprintf(stderr, "[cellGcmSys] side block end 0x%08X reused before the walker was back: 0x%08X, was 0x%08X "
++                "(put 0x%08X) %s [%u of %u]\n", off, w, s_side_w, put,
++                on ? "-- JUMP back taken" : "-- GCM_SIDE_JUMP=0, not used", s_side_n_reused, s_side_n); }
++    return on ? s_side_w : w;
++}
++
++static void gcm_side_late(void)
++{
++    static int late = -1;
++    if (late < 0) { const char* e = getenv("GCM_SIDE_LATE_MS"); late = e ? atoi(e) : 0; }
++    if (late <= 0) return;
 +#ifdef _WIN32
-+        if ((++spin & 63u) == 0) SwitchToThread(); else YieldProcessor();
++    Sleep((DWORD)late);
 +#else
-+        if ((++spin & 63u) == 0) sched_yield();
++    usleep((useconds_t)late * 1000u);
 +#endif
-+    }
-+    if (r == 1) s_edge_n_word++;
-+    else if (r == 2) { s_edge_n_get++; *gget = g; }
-+    else {
-+        s_edge_n_kept++;
-+        if (wus > 0) {   /* the title meant it: never wait on this pair again */
-+            s_edge_kept[s_edge_kept_i].off = off; s_edge_kept[s_edge_kept_i].w = w;
-+            s_edge_kept_i = (s_edge_kept_i + 1u) % GCM_EDGE_KEPT;
-+        }
-+    }
-+    { static int nl = 0;
-+      if (PS3_LOG_FIRST(nl, 24))
-+          fprintf(stderr, "[cellGcmSys] put-edge JUMP at 0x%08X (word 0x%08X) unchanged since the walker "
-+                  "caught up, not to put (0x%08X): %s 0x%08X after %llu us "
-+                  "[%u suspect: %u word rewritten, %u get written, %u kept]\n",
-+                  off, w, put,
-+                  r == 1 ? "rewritten to" : r == 2 ? "title wrote get" : "still", r == 1 ? w2 : r == 2 ? g : w,
-+                  (unsigned long long)dt_us, s_edge_n_suspect, s_edge_n_word, s_edge_n_get, s_edge_n_kept); }
-+    return r;
 +}
 +
  static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
@@ -8535,7 +8515,7 @@ index f073f327..15ae72c9 100644
  }
  
  /* A bad branch nearly always means the walker mis-counted a method batch a few
-@@ -1715,7 +2125,11 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+@@ -1715,7 +2105,11 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
   * chain that led there rather than raw memory around it. */
  #define GCM_TRACE_N 64
  static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
@@ -8548,7 +8528,7 @@ index f073f327..15ae72c9 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -1772,6 +2186,7 @@ void gcm_forget_spu_blocks(void)
+@@ -1772,6 +2166,7 @@ void gcm_forget_spu_blocks(void)
  
  void gcm_note_spu_put(u32 ea, u32 size)
  {
@@ -8556,7 +8536,7 @@ index f073f327..15ae72c9 100644
      if (!size || size > 0x40000u) return;
      u32 room = 0;
      u32 io = gcm_ea2io_range(ea, &room);
-@@ -1839,6 +2254,29 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1839,6 +2234,29 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
       * fences inside the block itself, and pushing them here too would publish
       * every one twice. */
      u32 from = (*getoff <= land) ? *getoff : s_last_ring_off;
@@ -8586,7 +8566,7 @@ index f073f327..15ae72c9 100644
      if (from < land) {
          unsigned rescued = 0;
          for (u32 io = from; io + 8 <= land; io += 4) {
-@@ -2238,6 +2676,11 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
+@@ -2238,6 +2656,11 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
       * gate at one of them only would be a silent half-measure. */
      if (legacy_state_live || gcm_legacy_method_has_effect(m))
          rsx_process_method(st, m, v);
@@ -8598,7 +8578,7 @@ index f073f327..15ae72c9 100644
      /* NV406E_SET_REFERENCE: queue the fence value for PACED
       * publication (gcm_ref_publish below) instead of letting a
       * later fence in the same batch overwrite it. */
-@@ -2251,20 +2694,34 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
+@@ -2251,20 +2674,34 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
          const u32 off = v & 0xFFFFFFu, idx = off / 16u;
          const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u;
          const u64 ts = gcm_report_timestamp();
@@ -8641,7 +8621,7 @@ index f073f327..15ae72c9 100644
          }
      }
  }
-@@ -2313,6 +2770,56 @@ static int gcm_report_hold(void)
+@@ -2313,6 +2750,56 @@ static int gcm_report_hold(void)
  /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
   * on every semaphore method. getenv walks the whole environment and showed in
   * RSX-thread profiles, so each is read once and cached, like the other knobs. */
@@ -8698,7 +8678,7 @@ index f073f327..15ae72c9 100644
  static void gcm_rsx_process_fifo_unlocked(void)
  {
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
-@@ -2366,6 +2873,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2366,6 +2853,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * then runs off the end of the previous frame's bytes until it meets a
       * word that is not a command, and parks there forever. */
      atomic_thread_fence(memory_order_acquire);
@@ -8712,7 +8692,7 @@ index f073f327..15ae72c9 100644
  
      /* GCM_CTXDBG=1: which context the title is actually driving. Ours is written
       * once at init; if the title repoints gCellGcmCurrentContext at a buffer of
-@@ -2388,6 +2902,28 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2388,6 +2882,27 @@ static void gcm_rsx_process_fifo_unlocked(void)
          }
      }
  
@@ -8725,8 +8705,7 @@ index f073f327..15ae72c9 100644
 +     * 0x2xxxxxxx reads as JUMP -- and ran into vertex data. A value here that
 +     * is not the one this walker last published is the title's: adopt it. */
 +    { static u32 last_put = 0;        /* P = put moved (seen at the top of a pass) */
-+      if (put != last_put) { gcm_cf_push('P', last_put, put, s_fifo_getoff); last_put = put;
-+                             s_edge_puts[s_edge_puts_i++ % GCM_EDGE_PUTS] = put; } }
++      if (put != last_put) { gcm_cf_push('P', last_put, put, s_fifo_getoff); last_put = put; } }
 +    { u32 gget = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
 +      if (gget != s_get_published) {
 +          static int n = 0;
@@ -8741,27 +8720,29 @@ index f073f327..15ae72c9 100644
      u32 start_off = s_fifo_getoff;
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
-@@ -2445,6 +2981,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2445,6 +2960,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
            fflush(stderr);
        } }
  
-+    /* Resuming where the last pass caught up (gcm_edge_suspect): only this
-+     * pass's first word is checked. */
-+    u32 edge_here = s_fifo_getoff == s_edge_off ? s_edge_off : 0xFFFFFFFFu;
-+    s_edge_off = 0xFFFFFFFFu;
++    /* Resuming where the last pass caught up: only this pass's first word is
++     * at the edge (gcm_side_word). */
++    u32 edge_here = s_fifo_getoff == s_edge_off ? s_edge_off : GCM_NO_OFF;
++    s_edge_off = GCM_NO_OFF;
++    int side_noted = 0;                       /* this pass has looked at the block's end */
      int budget = 0x100000;                    /* words per tick cap */
      /* GCM_DRAINDBG also reports WHY each pass stopped. A drain that ends far
       * short of `put` every tick is the signature of a FIFO that can never
-@@ -2478,6 +3018,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2478,6 +2998,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
              break;
          }
          u32 w = vm_read32(ea);
 +        const int at_edge = s_fifo_getoff == edge_here;
-+        edge_here = 0xFFFFFFFFu;
++        edge_here = GCM_NO_OFF;
++        if (at_edge && s_fifo_getoff == s_side_end) w = gcm_side_word(s_fifo_getoff, w, put);
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2486,7 +3028,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2486,7 +3009,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
          if (w && ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u)) {
@@ -8770,7 +8751,7 @@ index f073f327..15ae72c9 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2509,7 +3051,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2509,7 +3032,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                if (now - t0 >= (unsigned long long)ws * 1000u) {
                    fprintf(stderr, "[words] nop=%llu hdr=%llu jump=%llu call=%llu ret=%llu get=0x%08X put=0x%08X jumps:",
                            nop, hdr, jmp, cal, ret, s_fifo_getoff, put);
@@ -8779,7 +8760,7 @@ index f073f327..15ae72c9 100644
                        fprintf(stderr, " %08X@%08X", s_cf_w[q], s_cf_off[q]); }
                    fprintf(stderr, "\n");
                    nop = hdr = jmp = cal = ret = 0; t0 = now;
-@@ -2570,6 +3112,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2570,6 +3093,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                            flips, 10); }
              if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
                                 ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t); }
@@ -8788,37 +8769,25 @@ index f073f327..15ae72c9 100644
              if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                  /* Queued by _cellGcmSetFlipCommand, which already did the
                   * guest-visible half of the request. */
-@@ -2602,7 +3146,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2602,7 +3127,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
          }
  
          if (is_jump) {                         /* JUMP: 0x20000000 | offset, or offset | 1 */
 -            { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
-+            /* The first word after the walker caught up here: a stale link?
-+             * (gcm_edge_suspect; a self-JUMP park has its own grace below) */
-+            if (at_edge && jump_tgt != s_fifo_getoff &&
-+                gcm_edge_suspect(s_fifo_getoff, w, jump_tgt, put)) {
-+                u32 gget = 0;
-+                const int r = gcm_edge_wait(s_fifo_getoff, ea, w, put, &gget);
-+                if (r == 1) continue;          /* decode the title's new word at the same offset */
-+                if (r == 2) {                  /* adopt the title's get, as at the top of the drain */
-+                    gcm_cf_push('G', s_fifo_getoff, gget, put);
-+                    s_fifo_getoff = gget; s_fifo_calloff = 0; s_get_published = gget;
-+                    continue;
-+                }
-+            }
 +            { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_JMPLOG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
              { u32 tgt = jump_tgt;
-@@ -2654,6 +3211,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2654,24 +3179,28 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    s_park_pass = 1;
                    break;
                }
 +              gcm_cf_push('J', s_fifo_getoff, tgt, put);
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
++              s_side_from = at_edge ? s_fifo_getoff : GCM_NO_OFF;
                s_fifo_getoff = tgt;
                /* get is the RSX's fetch pointer: a title polling it sees the
-@@ -2661,17 +3219,19 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                * GPU leave a segment as soon as the JUMP out of it is taken.
                 * The end of the pass, where get is otherwise published, can
                 * come tens of milliseconds later. GCM_GET_EQ_PUT keeps its
                 * own value. */
@@ -8839,7 +8808,7 @@ index f073f327..15ae72c9 100644
              s_fifo_getoff = s_fifo_calloff;
              s_fifo_calloff = 0;
              continue;
-@@ -2680,6 +3240,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2680,6 +3209,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
              u32 count  = (w >> 18) & 0x7FF;
              u32 method = w & 0x1FFCu;
              u32 subch  = (w >> 13) & 7;
@@ -8862,7 +8831,7 @@ index f073f327..15ae72c9 100644
              /* TCONST_FIFO=1: how the title actually streams vertex constants.
               * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
               * arrives NON-INCREMENTING then every dword carries the same method
-@@ -2716,7 +3292,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2716,7 +3261,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -8871,7 +8840,18 @@ index f073f327..15ae72c9 100644
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                      if (!dea) break;
-@@ -2749,21 +3325,49 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2742,28 +3287,59 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                          * its own `put` equals it, which a snapshot from
+                          * before the RELEASE never does. GCM_GET_EQ_PUT keeps
+                          * publishing put at the end of the pass instead. */
++                        const u32 past = s_fifo_getoff + 4 + count * 4;
++                        if (past == put && !side_noted) { gcm_side_note(put); side_noted = 1;
++                                                          atomic_thread_fence(memory_order_release); }
+                         if (!gcm_get_eq_put())
+-                            vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
++                            vm_write32(GCM_CONTROL_GUEST_ADDR + 4, past);
+                         atomic_thread_fence(memory_order_release);
+                         vm_write32(la, v);
                          { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                              fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                      }
@@ -8933,7 +8913,7 @@ index f073f327..15ae72c9 100644
                  static u32 b_off, b_val; static unsigned long long b_t0;
                  extern unsigned long long ps3_ms_now(void);
                  const unsigned long long now = ps3_ms_now();
-@@ -2777,9 +3381,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2777,9 +3353,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              s_sema_offset, v, blk_ms, vm_read32(la)); }
                  b_t0 = 0;
              }
@@ -8955,7 +8935,7 @@ index f073f327..15ae72c9 100644
                  s_fifo_getoff += 4 + count * 4;
                  continue;
              }
-@@ -2806,10 +3421,96 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,10 +3393,96 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -9053,7 +9033,7 @@ index f073f327..15ae72c9 100644
                  /* GCM_SET_USER_COMMAND is method 0xEB00, which this decode
                   * splits into subchannel 7 / method 0x0B00 -- so it was landing
                   * in the 2D engine path and being dropped as unrecognised. It
-@@ -2959,6 +3660,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2959,6 +3632,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      gcm_2d_method(subch, m, vm_read32(dea));
                  }
              }
@@ -9061,7 +9041,7 @@ index f073f327..15ae72c9 100644
              s_fifo_getoff += 4 + count * 4;
              continue;
          }
-@@ -3006,7 +3708,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -3006,7 +3680,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 * buffer it is in was jumped/called from (GCM_CIRCLE_DUMP=1). */
                if (n <= 3 && getenv("GCM_CIRCLE_DUMP"))
                    for (u32 t = 0; t < 8; t++) {
@@ -9070,7 +9050,7 @@ index f073f327..15ae72c9 100644
                        if (s_cf_w[q]) fprintf(stderr, "[circle-jump] at io=%08X w=%08X\n", s_cf_off[q], s_cf_w[q]);
                    }
                if (n <= 3 && getenv("GCM_CIRCLE_DUMP"))
-@@ -3030,13 +3732,38 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -3030,13 +3704,41 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * for good that way in about one New Marais run in five ("stuck-get" at a
       * self-jump with no "jump-park" before it). */
      { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
@@ -9101,26 +9081,31 @@ index f073f327..15ae72c9 100644
 +      } else { stuck = 0; last = s_fifo_getoff; }
 +    sema_ok: ; }
 +
-+    /* Caught up: remember where, and the word there now (gcm_edge_suspect). */
++    /* Caught up: remember where. The end of a side block is looked at only by
++     * the pass that walked there, before get is published: later the title may
++     * have reused the block (gcm_side_note). */
++    int side_new = side_noted && s_side_end == put;
 +    if (s_fifo_getoff == put) {
-+        const u32 eea = gcm_io2ea(put);
-+        s_edge_off = eea ? put : 0xFFFFFFFFu;
-+        s_edge_w = eea ? vm_read32(eea) : 0u;
++        s_edge_off = gcm_io2ea(put) ? put : GCM_NO_OFF;
++        if (budget < 0x100000 && !side_noted) { gcm_side_note(put); side_new = s_side_end == put; }
++        else if (s_side_end != put) s_side_end = GCM_NO_OFF;
 +    }
  
      /* Publish progress: get chases put; ref advances at most ONE queued fence
       * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
-@@ -3151,7 +3878,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -3151,7 +3853,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * to answer one question for a title that reports its ring full while the
       * walker says it is drained: is the title reading `get`, or something else?
       * If the overflow survives this, `get` is not what it consults. */
 -    vm_write32(GCM_CONTROL_GUEST_ADDR + 4, gcm_get_eq_put() ? put : s_fifo_getoff);
 +    s_get_published = gcm_get_eq_put() ? put : s_fifo_getoff;
++    atomic_thread_fence(memory_order_release);   /* s_side_w was read before the title sees this */
 +    vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_get_published);
++    if (side_new) gcm_side_late();
  
      AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
      gcm_ref_publish_one();
-@@ -3347,6 +4075,18 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
+@@ -3347,6 +4052,18 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
      return CELL_OK;
  }
  
@@ -9139,7 +9124,7 @@ index f073f327..15ae72c9 100644
  /* Backend query (not a guest API): is this raw RSX offset a registered
   * display buffer? Used to split display draws (-> backbuffer) from
   * offscreen render-to-texture passes. */
-@@ -4794,6 +5534,8 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
+@@ -4794,6 +5511,8 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
  {
      vm_write32(GCM_CONTROL_GUEST_ADDR + 0, put);
      vm_write32(GCM_CONTROL_GUEST_ADDR + 4, get);
@@ -35601,7 +35586,7 @@ index 4199c58b..b9676016 100644
  } ppu_context;
  
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
-index 37e37454..70d44168 100644
+index 37e37454..39d526e5 100644
 --- a/runtime/ppu/ppu_fs.cpp
 +++ b/runtime/ppu/ppu_fs.cpp
 @@ -19,8 +19,12 @@
@@ -35742,7 +35727,7 @@ index 37e37454..70d44168 100644
      { char who[64] = "?";
        if (ps3_env_once("FS_CALLER")) { ppu_guest_caller(who, sizeof who);
            fprintf(stderr, "[fs] open '%s' -> fd %d  (opened by %s)\n", gpath, fd, who);
-@@ -480,6 +558,362 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
+@@ -480,6 +558,369 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
      p[len - 1] = p[len - 1];
  }
  
@@ -35862,6 +35847,13 @@ index 37e37454..70d44168 100644
 +        else if (t1 == "zurk") { who = 2; why = "Mr. Zurkon, a weapon"; }   /* deployed, he talks like a gun: anywhere */
 +        else if (t1 == "zoni") { who = 2; why = "a Zoni"; }   /* their calls when caught (gen_zoni_*): anywhere (owner, v54) */
 +        else if (t1 == "aphl") { who = 2; why = "the Aphelion"; }   /* the ship's radio: at landings too (tom_aphl_plat_intro_*, owner, v69) */
++        /* GrummelNet (gen_wgrum_* weapons, gen_agrum_* armor): the vendors' and
++         * the weapon level-up popup's announcer (weaponlevelup.swf: the first
++         * level-up ever, then V5 per weapon). Recorded through the radio filter
++         * ("_r"), so the rule below sent them to the controller in space and
++         * zeroed the TV's copy: the mascot never spoke on the TV (owner,
++         * 2026-12-21). He is the HUD's voice, not a radio contact: TV always. */
++        else if (t1 == "wgrum" || t1 == "agrum") { who = 0; why = "GrummelNet (vendor / level-up announcer)"; }
 +        else {
 +            /* Only those who call Ratchet over the radio, and the radio itself
 +             * (RACACIT_DS_RADIO, speaker codes = the 2nd token of a line name):
@@ -36105,7 +36097,7 @@ index 37e37454..70d44168 100644
  static void cellFsRead(ppu_context* ctx)
  {
      int fd          = (int)(uint32_t)ctx->gpr[3];
-@@ -490,10 +924,74 @@ static void cellFsRead(ppu_context* ctx)
+@@ -490,10 +931,74 @@ static void cellFsRead(ppu_context* ctx)
      if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
      uint64_t raw_nbytes = ctx->gpr[5];
      long fpos_before = ftell(f);
@@ -36180,7 +36172,7 @@ index 37e37454..70d44168 100644
      /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
       * The intro cinematic is 28 seconds and this port renders it at a few frames
       * a second, so it cannot be watched to its end -- truncating the stream makes
-@@ -657,6 +1155,7 @@ static void cellFsLseek(ppu_context* ctx)
+@@ -657,6 +1162,7 @@ static void cellFsLseek(ppu_context* ctx)
          ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EINVAL; return;
      }
      int64_t p = FS_TELL64(f);
@@ -42712,7 +42704,7 @@ index 9041b409..f2628c56 100644
      if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
  #ifdef _WIN32
 diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
-index 6f72c1e8..609280c8 100644
+index 6f72c1e8..49440315 100644
 --- a/runtime/syscalls/sys_event.c
 +++ b/runtime/syscalls/sys_event.c
 @@ -11,6 +11,9 @@

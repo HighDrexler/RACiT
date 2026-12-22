@@ -653,10 +653,21 @@ static const std::vector<Opt>& qfb_opts()
         { "Display", "RACACIT_DISPLAY_MODE", "Display mode", "windowed", { { "windowed", "Windowed" }, { "borderless", "Borderless fullscreen" }, { "fullscreen", "Exclusive fullscreen" } } },
         { "Display", "RACACIT_WINDOW_SIZE", "Window size", "", { { "", "Default" }, { "1280x720", "1280 x 720" }, { "1600x900", "1600 x 900" }, { "1920x1080", "1920 x 1080" }, { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" } } },
         { "Display", "RACACIT_PRESENT_MODE", "VSync", "fifo", { { "fifo", "On" }, { "immediate", "Off" } } },
+        { "Display", "RACACIT_ASPECT", "Aspect ratio", "keep", { { "keep", "16:9" }, { "stretch", "Stretch to window" } } },
+        { "Display", "RACACIT_CROP_BARS", "Crop black bars", "0", { { "0", "Off" }, { "1", "On" } } },
+        { "Display", "RACACIT_FOV", "Field of view", "100", { { "75", "75%" }, { "80", "80%" }, { "85", "85%" }, { "90", "90%" }, { "95", "95%" }, { "100", "100% (as the game has it)" },
+                                                             { "105", "105%" }, { "110", "110%" }, { "115", "115%" }, { "120", "120%" }, { "125", "125%" }, { "130", "130%" }, { "135", "135%" }, { "140", "140%" }, { "145", "145%" }, { "150", "150%" } } },
         { "Image", "RACACIT_RES_SCALE", "Internal resolution", "1", { { "0.5", "0.5x (640x360)" }, { "0.75", "0.75x (960x540)" }, { "1", "1x (1280x720, PS3)" }, { "1.5", "1.5x (1920x1080)" },
                                                                     { "2", "2x (2560x1440)" }, { "3", "3x (3840x2160)" }, { "4", "4x (5120x2880)" } } },
+        { "Image", "RACACIT_UPSCALE", "Upscaling", "bilinear", { { "bilinear", "Bilinear" }, { "sharp", "Sharp (bicubic + sharpen)" }, { "nearest", "Nearest (pixelated)" } } },
+        { "Image", "RACACIT_SHARPNESS", "Sharpness", "5", { { "0", "0%" }, { "1", "10%" }, { "2", "20%" }, { "3", "30%" }, { "4", "40%" }, { "5", "50%" }, { "6", "60%" }, { "7", "70%" }, { "8", "80%" }, { "9", "90%" }, { "10", "100%" } } },
+        { "Image", "RACACIT_BRIGHTNESS", "Brightness", "0", { { "-5", "-5" }, { "-4", "-4" }, { "-3", "-3" }, { "-2", "-2" }, { "-1", "-1" }, { "0", "Default" }, { "1", "+1" }, { "2", "+2" }, { "3", "+3" }, { "4", "+4" }, { "5", "+5" } } },
+        { "Image", "RACACIT_SHADOW_RES", "Shadow resolution", "2", { { "1", "Original (PS3)" }, { "2", "High (2x)" }, { "4", "Very high (4x)" } } },
+        { "Image", "RACACIT_BLOOM_RES", "Bloom resolution", "2", { { "1", "Original (PS3)" }, { "2", "High (2x)" }, { "4", "Very high (4x)" } } },
         { "Image", "RACACIT_MSAA", "Anti-aliasing", "off", { { "off", "Off" }, { "fxaa", "FXAA" }, { "2", "MSAA 2x" }, { "4", "MSAA 4x" }, { "8", "MSAA 8x" } } },
         { "Image", "RACACIT_ANISO", "Anisotropic filtering", "16", { { "0", "Off" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { "16", "16x" } } },
+        { "Image", "RACACIT_TRILINEAR", "Trilinear filtering", "0", { { "0", "Off" }, { "1", "On" } } },
+        { "Image", "RACACIT_TEX_SHARP", "Texture sharpness", "0", { { "0", "Default" }, { "1", "Sharper" }, { "2", "Sharpest" } } },
         { "Controller", "RACACIT_DS_SWAP", "Fire button", "1", { { "1", "R2 / RT (R1 and R2 swapped)" }, { "0", "R1 / RB (PS3 layout)" } } },
         { "Controller", "RACACIT_DS_RUMBLE", "Rumble", "100", {} },
         { "Controller", "RACACIT_DS_TRIGGERS", "Adaptive triggers", "1", { { "1", "On" }, { "0", "Off" } } },
@@ -684,7 +695,7 @@ static void add_options(const std::vector<std::string>& sections)
         if (!strcmp(o.key, "RACACIT_GAME_UPDATE") && g_prof != &kRacitProfile) continue;   /* A Crack in Time's own */
         if (!strcmp(o.key, "RACACIT_FPS_CAP") && g_prof != &kRacitProfile) continue;
         if (!strcmp(o.key, "RACACIT_MSAA") && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* not in Into the Nexus yet */
-        if ((!strcmp(o.key, "RACACIT_FOV") || !strcmp(o.key, "RACACIT_CAM_DIST")) && g_prof != &kRacitProfile) continue;   /* A Crack in Time's camera hooks */
+        if ((!strcmp(o.key, "RACACIT_FOV") || !strcmp(o.key, "RACACIT_CAM_DIST")) && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* only those two games have the camera hooks (Quest for Booty's list has no camera distance) */
         if (section != o.section) {
             section = o.section; scr.items.push_back(header(section));
             if (section == "Controller") scr.items.push_back(ds_plus_item());
@@ -1075,7 +1086,7 @@ static const std::vector<TodOpt>& tod_opts()
         { "Controller", "TOD_XB_TRIGGERS", "Xbox impulse triggers", 0, { { "", "On" }, { "0", "Off" } } },
         { "Controller", "TOD_PROMPTS", "Button prompts", 0, { { "", "Auto" }, { "ps3", "PlayStation 3" }, { "ps4", "PlayStation 4" }, { "ps5", "PlayStation 5" },
                                                               { "xbox", "Xbox" }, { "switch", "Nintendo Switch" }, { "keyboard", "Keyboard" } } },
-        { "Keyboard and mouse", "TOD_MOUSE", "Mouse camera", 0, { { "0", "Off" }, { "1", "On" } } },
+        { "Keyboard and mouse", "TOD_MOUSE", "Mouse camera", 1, { { "0", "Off" }, { "1", "On" } } },   // 12/20: on by default, as in A Crack in Time
         { "Keyboard and mouse", "TOD_MOUSE_SENS", "Mouse sensitivity", 2, { { "0.5", "0.5x (slow)" }, { "0.75", "0.75x" }, { "1", "1x" }, { "1.5", "1.5x" }, { "2", "2x" }, { "3", "3x (fast)" } } },
         { "Keyboard and mouse", "TOD_MOUSE_INVERT_Y", "Invert mouse Y", 0, { { "0", "Off" }, { "1", "On" } } },
         { "Game", "PS3_LANG", "Language", 0, { { "english", "English" }, { "english_gb", "English (UK)" }, { "italian", "Italiano" }, { "french", "Français" },
