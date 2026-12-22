@@ -240,12 +240,14 @@ State read_state()
         int down = 0;
         for (int i = 0; i < kWeaponCount; i++) {
             const float a = rf(inv + (uint32_t)i * 20 + 8);
-            if (ammo_init && a < ammo[i] - 0.4f && ammo[i] > 0.f) { down++; s.fired = i; s.fired_from = ammo[i]; s.fired_to = a; }
-            ammo[i] = a;
+            /* 2026-12-21: against the ammo at the last shot, not at the last poll: beams and rapid fire use it up in
+             * steps under 0.4 per poll and never counted (no speaker sound, no kick). */
+            if (!ammo_init || a > ammo[i]) ammo[i] = a;
+            else if (a < ammo[i] - 0.4f) { if (ammo[i] > 0.f) { down++; s.fired = i; s.fired_from = ammo[i]; s.fired_to = a; } ammo[i] = a; }
+            if (i == cur) s.ammo = a;
         }
         if (down > 2) s.fired = -1;                       /* a reload of the save / a refill: not a shot */
         ammo_init = true;
-        if (cur >= 0 && cur < kWeaponCount) s.ammo = ammo[cur];
     }
     s.weapon = cur >= 0 && cur < kWeaponCount ? cur : -1;
     return s;
@@ -308,6 +310,7 @@ static void watch(ULONGLONG now)
 /* Called on every pad poll of the game's main thread (host_input.cpp), also while the F1 page is open. */
 extern "C" void tod_ds_sound_shot(int weapon);   /* src/stubs/ds_sound.cpp */
 extern "C" void tod_ds_sound_poll(void);
+extern "C" volatile int g_ds_sound_weapon;       /* ds_sound.cpp: the weapon in hand, -1 none */
 extern "C" void tod_ds_poll(int ui_open)
 {
     static ULONGLONG next = 0, cfg_next = 0;
@@ -380,6 +383,7 @@ extern "C" void tod_ds_poll(int ui_open)
 
     /* RACiT 12/11: the DualSense speaker learns each weapon's shot sound from its shots (src/stubs/ds_sound.cpp) */
     if (st.play && st.fired >= 0 && st.fired == st.weapon) tod_ds_sound_shot(st.weapon);
+    g_ds_sound_weapon = st.play ? st.weapon : -1;
     tod_ds_sound_poll();
 
     /* A shot: the ammo of the weapon went down. A pulse inside the trigger, then back to the resting effect. */

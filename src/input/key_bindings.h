@@ -29,7 +29,7 @@ enum MouseSlot { M_LEFT, M_RIGHT, M_MIDDLE, M_WHEEL_UP, M_WHEEL_DOWN, NMOUSE };
 
 /* Mouse camera on when TOD_MOUSE is not set. (Kept off: it grabs the cursor, so it is opt-in until it is
  * checked on long play with a real mouse.) */
-constexpr bool kMouseDefaultOn = false;
+constexpr bool kMouseDefaultOn = true;    /* RACiT 12/20: on, as in A Crack in Time (TOD_MOUSE = 0 turns it off) */
 
 void init();                      /* once, from the main thread: reads the environment and TOD_KEY_FAKE */
 const char* ini_key(int a);       /* "KEY_CROSS" */

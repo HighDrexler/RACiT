@@ -15,31 +15,35 @@ namespace kb {
 namespace {
 
 struct Def { const char* ini; const char* label; int def_vk; };
+/* RACiT 12/20 (owner: keyboard and mouse as in A Crack in Time): ACiT's layout -- WASD walk, the mouse turns the camera
+ * (left R1 fire, right L1), Space jump, E / F / Q the other face buttons, LCtrl L2, LShift R2, V / B the stick clicks,
+ * IJKL the camera without a mouse, arrows the D-pad, Enter Start (Esc too with the mouse on), Tab Select. R and C are
+ * R1 / L1 for a keyboard without a mouse. Until 12/20: arrows walked, Z X A S the face buttons, Q W 1 2 the shoulders. */
 const Def kDefs[NACTIONS] = {
-    { "KEY_CROSS",    "Cross",    'Z' },
-    { "KEY_CIRCLE",   "Circle",   'X' },
-    { "KEY_SQUARE",   "Square",   'A' },
-    { "KEY_TRIANGLE", "Triangle", 'S' },
-    { "KEY_L1",       "L1",       'Q' },
-    { "KEY_R1",       "R1",       'W' },
-    { "KEY_L2",       "L2",       '1' },
-    { "KEY_R2",       "R2",       '2' },
-    { "KEY_L3",       "L3 (left stick click)",  0 },
-    { "KEY_R3",       "R3 (right stick click)", 0 },
+    { "KEY_CROSS",    "Cross",    VK_SPACE },
+    { "KEY_CIRCLE",   "Circle",   'E' },
+    { "KEY_SQUARE",   "Square",   'F' },
+    { "KEY_TRIANGLE", "Triangle", 'Q' },
+    { "KEY_L1",       "L1",       'C' },
+    { "KEY_R1",       "R1",       'R' },
+    { "KEY_L2",       "L2",       VK_LCONTROL },
+    { "KEY_R2",       "R2",       VK_LSHIFT },
+    { "KEY_L3",       "L3 (left stick click)",  'V' },
+    { "KEY_R3",       "R3 (right stick click)", 'B' },
     { "KEY_START",    "Start",    VK_RETURN },
     { "KEY_SELECT",   "Select",   VK_TAB },
     { "KEY_DPAD_UP",    "D-pad Up",    VK_UP },
     { "KEY_DPAD_DOWN",  "D-pad Down",  VK_DOWN },
     { "KEY_DPAD_LEFT",  "D-pad Left",  VK_LEFT },
     { "KEY_DPAD_RIGHT", "D-pad Right", VK_RIGHT },
-    { "KEY_LSTICK_UP",    "Left stick Up",    VK_UP },
-    { "KEY_LSTICK_DOWN",  "Left stick Down",  VK_DOWN },
-    { "KEY_LSTICK_LEFT",  "Left stick Left",  VK_LEFT },
-    { "KEY_LSTICK_RIGHT", "Left stick Right", VK_RIGHT },
-    { "KEY_CAMERA_UP",    "Camera Up",    0 },
-    { "KEY_CAMERA_DOWN",  "Camera Down",  0 },
-    { "KEY_CAMERA_LEFT",  "Camera Left",  0 },
-    { "KEY_CAMERA_RIGHT", "Camera Right", 0 },
+    { "KEY_LSTICK_UP",    "Left stick Up",    'W' },
+    { "KEY_LSTICK_DOWN",  "Left stick Down",  'S' },
+    { "KEY_LSTICK_LEFT",  "Left stick Left",  'A' },
+    { "KEY_LSTICK_RIGHT", "Left stick Right", 'D' },
+    { "KEY_CAMERA_UP",    "Camera Up",    'I' },
+    { "KEY_CAMERA_DOWN",  "Camera Down",  'K' },
+    { "KEY_CAMERA_LEFT",  "Camera Left",  'J' },
+    { "KEY_CAMERA_RIGHT", "Camera Right", 'L' },
 };
 
 struct MDef { const char* ini; const char* label; int def_action; };

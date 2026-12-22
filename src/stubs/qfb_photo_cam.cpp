@@ -48,6 +48,7 @@ void QFB_FN_CAM_A_LIFTED(ppu_context* ctx);
 void QFB_FN_CAM_B_LIFTED(ppu_context* ctx);
 void QFB_FN_COMPONENT(ppu_context* ctx);                   /* an object's component r4 */
 
+extern "C" { volatile int g_qfb_fov_pct = 100; }   /* the settings menu's Field of view (qfb_ui.cpp) */
 namespace {
 
 const uint32_t kClockSlot = QFB_CLOCK_SLOT;   /* -> G; its time scale at +0xA0 */
@@ -217,10 +218,39 @@ void proj_restore()
  * handed over mirrored in X (and its answer mirrored back): the controls turn and move the same way on screen. */
 inline void mirror_x(float v[3]) { v[0] = -v[0]; }
 
+/* The settings menu's Field of view (75..150 % of the game's angle; 100 = the game's own, nothing written). The render
+ * camera's lens only, in play: a cutscene keeps its framing, as in A Crack in Time. */
+int play_fov_pct()
+{
+    const int v = g_qfb_fov_pct;
+    if (v < 75 || v > 150 || v == 100) return 100;
+    const uint32_t T = vm_read32(QFB_CINE_T_SLOT);
+    return gptr(T) && vm_read32(T + QFB_CINE_FLAG_OFF) == 1 ? 100 : v;
+}
+float widen(float deg, int pct) { const float v = deg * (float)pct / 100.0f; return pct == 100 ? deg : v > 150.0f ? 150.0f : v; }
+/* The lens at cam: P00 and P11 scaled together (the game's projection is kept, and put back by proj_restore).
+ * photo: photo mode's slider decides, starting from the angle play has. */
+void lens(uint32_t cam, bool photo, int pct)
+{
+    const uint32_t p = cam + 0x110u;
+    const float c00 = rdf(p), c11 = rdf(p + 0x14u);
+    if (!s_proj_set || s_proj_cam != cam || c00 != s_p_ours[0] || c11 != s_p_ours[1]) {   /* first time, or rebuilt */
+        s_proj_set = true; s_proj_cam = cam; s_p_orig[0] = s_p_ours[0] = c00; s_p_orig[1] = s_p_ours[1] = c11;
+    }
+    if (!(fabsf(s_p_orig[0]) > 1e-3f && fabsf(s_p_orig[1]) > 1e-3f)) return;
+    const float game = 2.0f * atanf(1.0f / fabsf(s_p_orig[0])) * (180.0f / 3.14159265f);
+    float fov = widen(game, pct);
+    if (photo && !rsx_photo_fov(&fov)) return;
+    if (!(fov > 1.0f && fov < 179.0f)) return;
+    const float s = tanf(game * (3.14159265f / 360.0f)) / tanf(fov * (3.14159265f / 360.0f));
+    s_p_ours[0] = s_p_orig[0] * s; s_p_ours[1] = s_p_orig[1] * s;
+    wrf(p, s_p_ours[0]); wrf(p + 0x14u, s_p_ours[1]);
+}
+
 void cam_hook(ppu_context* ctx, void (*lifted)(ppu_context*), int fn)
 {
     const uint32_t cam = (uint32_t)ctx->gpr[3], m = (uint32_t)ctx->gpr[4];
-    if (!rsx_photo_enabled() || !gptr(cam) || !gptr(m)) { lifted(ctx); return; }
+    if ((!rsx_photo_enabled() && g_qfb_fov_pct == 100 && !s_proj_set) || !gptr(cam) || !gptr(m)) { lifted(ctx); return; }
     cam_seen(cam, m, fn);
     if (cam != s_render_cam.load(std::memory_order_relaxed)) {
         if (rsx_photo_active() && s_axes > 0 && s_have_m) {   /* a companion of the render camera: the same M */
@@ -243,7 +273,10 @@ void cam_hook(ppu_context* ctx, void (*lifted)(ppu_context*), int fn)
     s_hook_us.store(ps3_qpc_us(), std::memory_order_relaxed);
     if (!rsx_photo_active()) {
         s_have_m = false;
-        if (s_axes || s_proj_set) { proj_restore(); s_axes = 0; }
+        s_axes = 0;
+        const int pct = play_fov_pct();
+        if (pct == 100 || (s_proj_set && s_proj_cam != cam)) proj_restore();
+        if (pct != 100) lens(cam, false, pct);
         float r[3] = { 1, 0, 0 }, u[3] = { 0, 1, 0 }, f[3] = { 0, 0, 1 }, p[3] = { 0, 0, 0 };
         rsx_photo_view(r, u, f, p);   /* (resets its state) */
         float fv = 0.0f; rsx_photo_fov(&fv);
@@ -283,22 +316,7 @@ void cam_hook(ppu_context* ctx, void (*lifted)(ppu_context*), int fn)
     for (int c = 0; c < 3; c++) wrf(m + 4u * (uint32_t)(12 + c), pos[c]);
     for (int i = 0; i < 16; i++) { s_game_m[i] = M[i]; s_ours_m[i] = vm_read32(m + 4u * (uint32_t)i); }
     s_have_m = true;
-    {   /* the lens: P00 and P11 scaled together (the game's projection is kept, and put back on closing) */
-        const uint32_t p = cam + 0x110u;
-        const float c00 = rdf(p), c11 = rdf(p + 0x14u);
-        if (!s_proj_set || s_proj_cam != cam || c00 != s_p_ours[0] || c11 != s_p_ours[1]) {   /* first time, or rebuilt */
-            s_proj_set = true; s_proj_cam = cam; s_p_orig[0] = c00; s_p_orig[1] = c11;
-        }
-        if (fabsf(s_p_orig[0]) > 1e-3f && fabsf(s_p_orig[1]) > 1e-3f) {
-            const float game = 2.0f * atanf(1.0f / fabsf(s_p_orig[0])) * (180.0f / 3.14159265f);
-            float fov = game;
-            if (rsx_photo_fov(&fov) && fov > 1.0f && fov < 179.0f) {
-                const float s = tanf(game * (3.14159265f / 360.0f)) / tanf(fov * (3.14159265f / 360.0f));
-                s_p_ours[0] = s_p_orig[0] * s; s_p_ours[1] = s_p_orig[1] * s;
-                wrf(p, s_p_ours[0]); wrf(p + 0x14u, s_p_ours[1]);
-            }
-        }
-    }
+    lens(cam, true, play_fov_pct());
     lifted(ctx);
     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf((void*)ctx); }   /* the frustum */
     if (m != cam + 0xD0u)   /* the caller's matrix as it was: its camera runs on from its own state */

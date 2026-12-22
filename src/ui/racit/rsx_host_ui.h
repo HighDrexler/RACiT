@@ -100,6 +100,10 @@ typedef struct rsx_host_options {
     int   power_pack;     /* 1: the Power pack pre-order bonus (RACACIT_POWER_PACK)    */
     int   cheats;         /* 1: the Cheats page (RACACIT_CHEATS)                      */
     int   save_ui;        /* 1: the save list screen (RACACIT_SAVE_UI)                */
+    int   shadow_res;     /* QfB: shadow maps, 1 (as on the PS3), 2 or 4 (RACACIT_SHADOW_RES)   */
+    int   bloom_res;      /* QfB: the bloom's targets, 1, 2 or 4 (RACACIT_BLOOM_RES)   */
+    int   tex_sharp;      /* QfB: texture sharpness 0 default, 1 sharper, 2 sharpest (RACACIT_TEX_SHARP) */
+    int   crop_bars;      /* QfB: 1 = the picture's thin black bars cut off (RACACIT_CROP_BARS) */
     unsigned gen;          /* bumped on every change                           */
     unsigned swap_gen;     /* bumped when the swapchain must be rebuilt        */
     unsigned sampler_gen;  /* bumped when texture filtering changed            */

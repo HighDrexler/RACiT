@@ -27,6 +27,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 /* clang-cl: SDL_endian.h defines _m_prefetch, a clang builtin, unless this guard is set (only C++ refuses it) */
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <stdint.h>
 #include <math.h>
@@ -68,6 +70,11 @@ extern volatile int g_cellPad_input_block;   /* cellPad.c: port 0 reads as an un
 extern volatile int g_rsx_display_reload;    /* rsx_draw_engine.c: the window pump reloads RSX_DISPLAY/WINDOW/VSYNC/SCALE */
 extern volatile int g_rsx_aa_pending;        /* rsx_draw_engine.c: a new RSX_AA mode, taken by that reload */
 extern int g_rsx_aniso;                      /* rsx_d3d12_engine.c: live */
+extern volatile int g_rsx_trilinear, g_rsx_out_upscale;             /* rsx_d3d12_engine.c: live (the output pass) */
+extern volatile float g_rsx_out_sharpness, g_rsx_out_gamma;
+extern volatile float g_rsx_tex_lod_bias;                           /* rsx_draw_engine.c: live */
+extern volatile int g_rsx_crop_bars, g_rsx_present_stretch;
+extern volatile int g_qfb_fov_pct;                                  /* qfb_photo_cam.cpp: live */
 extern volatile int g_pad_rumble_pct;        /* cellPad.c (RACiT): the Rumble row, live */
 int cellPad_host_pad0_menu_button(void);     /* cellPad.c: touchpad / PS / Guide on port 0 */
 uint32_t cellPad_host_pad0_buttons(void);    /* cellPad.c: port 0's real pad */
@@ -106,6 +113,17 @@ void apply_options(bool live)
     const int aa = clampi(o.msaa, 0, 4);
     const bool aa_new = env_set("RSX_AA", kAaEnv[aa]);
     { char b[8]; snprintf(b, sizeof b, "%d", o.aniso ? o.aniso : 1); env_set("RSX_ANISO", b); }
+    { char b[8]; snprintf(b, sizeof b, "%d", o.shadow_res); disp |= env_set("RSX_SHADOW_SCALE", b); }
+    { char b[8]; snprintf(b, sizeof b, "%d", o.bloom_res); disp |= env_set("RSX_BLOOM_SCALE", b); }
+    /* Live in the engine without a reload (RACiT's options, 2026-12-21) */
+    g_rsx_trilinear = o.trilinear;
+    g_rsx_out_upscale = o.upscale == RSX_UI_UPSCALE_SHARP ? 1 : o.upscale == RSX_UI_UPSCALE_NEAREST ? 2 : 0;
+    g_rsx_out_sharpness = (float)o.sharpness / 10.0f;
+    g_rsx_out_gamma = o.brightness ? exp2f(-0.1f * (float)o.brightness) : 1.0f;
+    g_rsx_tex_lod_bias = o.tex_sharp == 2 ? -1.0f : o.tex_sharp ? -0.5f : 0.0f;
+    g_rsx_crop_bars = o.crop_bars ? 8 : 0;
+    g_rsx_present_stretch = !o.keep_aspect;
+    g_qfb_fov_pct = o.fov;
     /* DualSense Plus' live settings, read by cellPad.c from the process environment */
     env_set("TOD_DS_LIGHT", o.ds_lightbar ? "1" : "0");
     env_set("TOD_DS_MOTION", o.ds_motion ? "1" : "0");
@@ -758,6 +776,103 @@ void photo_save(const unsigned char* rgba, int w, int h, int stride, const int c
 
 }  // namespace
 
+/* RACiT 12/20 (owner: "hitting save just makes the screen blink and load doesn't show a menu of saves, just loads the
+ * most recent save"): the game's Save and Load are cellSaveDataListSave2 / ListLoad2, where a PS3 shows its save list.
+ * cellSaveData.c asks a picker hook and, with none installed, takes the newest save itself -- QfB never installed one
+ * (Tools of Destruction's picker lives in tod_overlay.cpp, which QfB does not build). This hook puts up the Settings
+ * menu's save screen (A Crack in Time's, rsx_host_ui_save_pick): every save with its ICON0, title, place and time, a
+ * "New save" row when saving, overwrite and delete with a confirmation. RACACIT_SAVE_UI=0 (or TOD_SAVE_PICKER=0)
+ * goes back to the automatic pick. */
+extern "C" {
+typedef int (*cellSaveData_pick_hook_t)(int, int, const char* const*, const char* const*, int, int);
+void cellSaveData_set_pick_hook(cellSaveData_pick_hook_t fn);   /* cellSaveData.c */
+const char* cellSaveData_root(void);
+unsigned char* stbi_load(const char* filename, int* x, int* y, int* comp, int req_comp);   /* cellPngDec.c owns stb_image */
+void stbi_image_free(void* p);
+}
+namespace {
+/* PARAM.SFO: one UTF-8 string value by key ("" when missing). */
+std::string sfo_value(const std::string& path, const char* key)
+{
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return {};
+    std::vector<unsigned char> b;
+    unsigned char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0 && b.size() < (1u << 20)) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    auto u32 = [&](size_t o) { return o + 4 <= b.size() ? (uint32_t)b[o] | (uint32_t)b[o + 1] << 8 | (uint32_t)b[o + 2] << 16 | (uint32_t)b[o + 3] << 24 : 0u; };
+    auto u16 = [&](size_t o) { return o + 2 <= b.size() ? (uint32_t)b[o] | (uint32_t)b[o + 1] << 8 : 0u; };
+    if (b.size() < 20 || memcmp(b.data(), "\0PSF", 4)) return {};
+    const uint32_t kt = u32(8), dt = u32(12), cnt = u32(16);
+    for (uint32_t i = 0; i < cnt && 20 + i * 16 + 16 <= b.size(); i++) {
+        const size_t e = 20 + i * 16;
+        const size_t ko = kt + u16(e);
+        if (ko >= b.size() || strcmp((const char*)&b[ko], key)) continue;
+        const size_t vo = dt + u32(e + 12), vl = u32(e + 4);
+        if (vo + vl > b.size()) return {};
+        std::string v((const char*)&b[vo], vl);
+        v.resize(strlen(v.c_str()));
+        return v;
+    }
+    return {};
+}
+int del_save(const char* dir)
+{
+    const char* root = cellSaveData_root();
+    if (!root || !dir || !*dir || strchr(dir, '/') || strchr(dir, '\\') || strstr(dir, "..")) return -1;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", root, dir);
+    for (char* c = path; *c; c++) if (*c == '/') *c = '\\';
+    char from[1210] = {};                     /* SHFileOperation wants a double-NUL list */
+    snprintf(from, sizeof from - 1, "%s", path);
+    SHFILEOPSTRUCTA op = {};
+    op.wFunc = FO_DELETE; op.pFrom = from; op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    const int r = SHFileOperationA(&op);
+    fprintf(stderr, "[savepick] delete %s -> %s\n", dir, r == 0 ? "done" : "failed");
+    return r == 0 && !op.fAnyOperationsAborted ? 0 : -1;
+}
+int save_pick_hook(int is_save, int n, const char* const* names, const char* const* infos, int new_idx, int def_idx)
+{
+    const char* root = cellSaveData_root();
+    std::vector<rsx_save_entry> ent;
+    std::vector<int> idx;                     /* ent[k] -> names[idx[k]] */
+    std::vector<unsigned char*> icons;
+    for (int i = 0; i < n; i++) {
+        if (i == new_idx) continue;
+        rsx_save_entry e;
+        memset(&e, 0, sizeof e);
+        snprintf(e.dir, sizeof e.dir, "%s", names[i]);
+        const std::string d = std::string(root ? root : ".") + "/" + names[i];
+        const std::string t = sfo_value(d + "/PARAM.SFO", "TITLE"), st = sfo_value(d + "/PARAM.SFO", "SUB_TITLE"),
+                          dt = sfo_value(d + "/PARAM.SFO", "DETAIL");
+        snprintf(e.title, sizeof e.title, "%s", t.empty() ? names[i] : t.c_str());
+        snprintf(e.subtitle, sizeof e.subtitle, "%s", st.c_str());
+        snprintf(e.detail, sizeof e.detail, "%s", dt.c_str());
+        const char* inf = infos[i] ? infos[i] : "";         /* "YYYY-MM-DD  HH:MM   -   subtitle" (cellSaveData.c) */
+        if (inf[0] >= '0' && inf[0] <= '9' && strlen(inf) >= 17) snprintf(e.when, sizeof e.when, "%.17s", inf);
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExA(d.c_str(), GetFileExInfoStandard, &fa))
+            e.mtime = (long long)(((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
+        int w = 0, h = 0, c = 0;
+        unsigned char* px = stbi_load((d + "/ICON0.PNG").c_str(), &w, &h, &c, 4);
+        if (px) { e.icon = px; e.icon_w = w; e.icon_h = h; icons.push_back(px); }
+        ent.push_back(e);
+        idx.push_back(i);
+    }
+    int initial = RSX_SAVE_PICK_NEW;
+    for (size_t k = 0; k < idx.size(); k++) if (idx[k] == def_idx) initial = (int)k;
+    if (def_idx == new_idx && new_idx >= 0) initial = RSX_SAVE_PICK_NEW;
+    else if (initial == RSX_SAVE_PICK_NEW && !ent.empty()) initial = 0;
+    fprintf(stderr, "[savepick] save screen (%s, %d saves%s)\n", is_save ? "save" : "load", (int)ent.size(), new_idx >= 0 ? ", new save offered" : "");
+    const int r = rsx_host_ui_save_pick(is_save, ent.data(), (int)ent.size(), new_idx >= 0, initial, del_save);
+    for (unsigned char* p : icons) stbi_image_free(p);
+    if (r == RSX_SAVE_PICK_UNAVAILABLE) return -2;
+    if (r == RSX_SAVE_PICK_CANCEL) return -1;
+    if (r == RSX_SAVE_PICK_NEW) return new_idx >= 0 ? new_idx : -1;
+    return r >= 0 && r < (int)idx.size() ? idx[r] : -1;
+}
+}  // namespace
+
 /* qfb_main.cpp, after qfb.ini is in the environment and before the engine starts: the menu's options (with
  * older RSX_* settings taken over), the engine's environment from them, and the overlay hooks. */
 extern "C" void qfb_ui_env_init(const char* settings_path)
@@ -772,6 +887,11 @@ extern "C" void qfb_ui_env_init(const char* settings_path)
     from_rsx("RACACIT_MSAA", "RSX_AA", [](const char* v) -> const char* {
         return (!_stricmp(v, "fxaa") || !strcmp(v, "1")) ? "fxaa" : !_stricmp(v, "msaa2") ? "2" : !_stricmp(v, "msaa4") ? "4"
              : !_stricmp(v, "msaa8") ? "8" : "off"; });
+    from_rsx("RACACIT_SHADOW_RES", "RSX_SHADOW_SCALE", nullptr);
+    from_rsx("RACACIT_BLOOM_RES", "RSX_BLOOM_SCALE", nullptr);
+    from_rsx("RACACIT_CROP_BARS", "RSX_CROP_BARS", nullptr);
+    from_rsx("RACACIT_TEX_SHARP", "RSX_TEX_LOD_BIAS", [](const char* v) -> const char* {
+        const double b = atof(v); return b <= -0.75 ? "2" : b < -0.1 ? "1" : "0"; });
     if (!env_has("RACACIT_ANISO")) _putenv_s("RACACIT_ANISO", "16");   /* the engine's own default */
     rsx_host_ui_load_options();
     rsx_host_options o;
@@ -785,6 +905,7 @@ extern "C" void qfb_ui_env_init(const char* settings_path)
     ov.message = ui_message;
     ov.render = ui_render;
     rsx_d3d12_set_overlay(&ov);
+    { const char* sp = getenv("TOD_SAVE_PICKER"); if (!(sp && sp[0] == '0')) cellSaveData_set_pick_hook(save_pick_hook); }   /* 12/20 */
     if (rsx_photo_enabled()) {   /* photo mode's pass, its view and the photo (rsx_photo.c) */
         RsxD3D12Photo ph = {};
         ph.pass = rsx_photo_pass; ph.view = rsx_photo_set_view; ph.take = rsx_photo_take_request; ph.save = photo_save;

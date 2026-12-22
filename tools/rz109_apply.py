@@ -9,6 +9,7 @@ Per ogni funzione (variante piana e `_p`) cerca i cicli (label `loc_X:` + salto 
 Ciclo ammesso solo se: ogni istruzione e' un'assegnazione `rN = spu_xxx(...)` (nessun DP: dfa/dfm/dfma/frds/fesd/dfc*..),
  spu_ls_wr/spu_ls_rd, SPU_LOOP_BARRIER, `if (cond) [{ SPU_LOOP_BARRIER(); ] goto L; [}]` con L dentro il ciclo; niente
  return, chiamate, spu_wrch/rdch, SPU_TAIL*, goto fuori dal ciclo (salterebbe LEAVE); nessun salto dall'esterno dentro il ciclo.
+MODO TRATTO (seg_mode, --seg N, default 7, 0 = off; RZ109_SEG=0 a runtime): straight stretches between calls.
 Soglia: >= MINOPS operazioni float statiche (default 6).
 MODO FUNZIONE (default attivo, --no-func lo spegne): una funzione con >= FMINOPS (default 10) op float, senza chiamate
  (spu_link/spu_drain_call), senza DP, senza canali/stop/salti indiretti, viene racchiusa per intero: ENTER dopo il prologo,
@@ -47,7 +48,7 @@ HEAD = r'''
 #include <string.h>
 extern SPU_THREAD_LOCAL int g_spu_rz;
 void spu_rz_slow_note(void);
-static int g_rz109_on = -1;
+static int g_rz109_on = -1, g_rz109_seg = 1;
 static void rz109_init_(void) {
     const char* e_ = getenv("RZ109"); int on = !(e_ && e_[0] == '0');
     const char* s_ = getenv("RZ109_SKIP");
@@ -55,11 +56,16 @@ static void rz109_init_(void) {
         while (*p_) { const char* q_ = p_; while (*q_ && *q_ != ',' && *q_ != ';') q_++;
             size_t n_ = (size_t)(q_ - p_); if (n_ >= 4 && n_ <= 12 && (size_t)n_ <= strlen(me_)) { char t_[16]; memcpy(t_, p_, n_); t_[n_] = 0; if (strstr(me_, t_)) on = 0; }
             p_ = *q_ ? q_ + 1 : q_; } }
+    { const char* g_ = getenv("RZ109_SEG"); g_rz109_seg = !(g_ && g_[0] == '0'); }
     g_rz109_on = on;
 }
 #define RZ109_ENTER(K) unsigned rz109_csr##K = 0; int rz109_act##K = 0; \
     do { if (__builtin_expect(g_rz109_on < 0, 0)) rz109_init_(); \
          if (g_rz109_on && !g_spu_rz) { rz109_csr##K = _mm_getcsr(); _mm_setcsr(0xFFC0u); g_spu_rz = 1; rz109_act##K = 1; } } while (0)
+/* straight stretch between calls (seg_mode): the same, with its own switch RZ109_SEG=0 */
+#define RZ109_ENTERS(K) unsigned rz109_csr##K = 0; int rz109_act##K = 0; \
+    do { if (__builtin_expect(g_rz109_on < 0, 0)) rz109_init_(); \
+         if (g_rz109_on && g_rz109_seg && !g_spu_rz) { rz109_csr##K = _mm_getcsr(); _mm_setcsr(0xFFC0u); g_spu_rz = 1; rz109_act##K = 1; } } while (0)
 #define RZ109_LEAVE(K) do { if (rz109_act##K) { g_spu_rz = 0; _mm_setcsr(rz109_csr##K); rz109_act##K = 0; } } while (0)
 /* percorso esatto originale (inline) e versione RZ: stessi bit (spu_helpers.h SPU_RZ_FP_TLS, copiata qui con prefisso rz109_) */
 static inline u128 rz109_o_fa(u128 a, u128 b) { return spu_fa(a, b); }
@@ -243,6 +249,28 @@ def func_mode(lines, f0, f1, fminops):
     return (enter_at, exits, nf), None
 
 
+SEG_DENY = re.compile(r'\bspu_(fi|frest|frsqest|csflt|cuflt|cflts|cfltu)\(')
+
+
+def seg_mode(lines, f0, f1, taken, segmin):
+    """2026-12-21: straight stretches (register assignments and LS accesses only: no label, branch, call, channel or DP) in what the
+    function / loop modes left out, e.g. a hot loop with one call in it. -> list of (first line, last line, float ops)."""
+    out = []; run = []
+    def flush():
+        fl = [i for i in run if FLOAT_RE.search(lines[i])]
+        if len(fl) >= segmin:
+            out.append((fl[0], fl[-1], len(fl)))
+        run.clear()
+    for i in range(f0 + 1, f1):
+        s = lines[i]
+        ok = (ASSIGN_OK.match(s) or STMT_OK[0].match(s)) and not DP_RE.search(s) and not DENY_FUNC.search(s) and not SEG_DENY.search(s) \
+            and not any(a <= i <= b for (a, b) in taken)
+        if ok: run.append(i)
+        else: flush()
+    flush()
+    return out
+
+
 def wrap_exits(line, K):
     out = []; pos = 0
     for m in EXIT_RE.finditer(line):
@@ -272,6 +300,9 @@ def main():
     nofunc = '--no-func' in args
     if '--fmin' in args:
         k = args.index('--fmin'); fminops = int(args[k + 1]); del args[k:k + 2]
+    segmin = 7
+    if '--seg' in args:
+        k = args.index('--seg'); segmin = int(args[k + 1]); del args[k:k + 2]
     if '--min' in args:
         k = args.index('--min'); minops = int(args[k + 1]); del args[k:k + 2]
     args = [a for a in args if not a.startswith('--')]
@@ -321,6 +352,12 @@ def main():
             aft.setdefault(t[1], []).append('    RZ109_LEAVE(%d);' % K)
             nfl_total += t[2]
             print('OK  %s lines %d-%d floatops=%d' % (name, t[0] + 1, t[1] + 1, t[2]))
+        for t in seg_mode(lines, f0, f1, [(a, b) for (a, b, _n) in ok], segmin) if segmin else []:
+            K += 1; wrapf.add((f0, f1)); nfun_ok += 1
+            ins.setdefault(t[0], []).append('    RZ109_ENTERS(%d);' % K)
+            aft.setdefault(t[1], []).append('    RZ109_LEAVE(%d);' % K)
+            nfl_total += t[2]
+            print('SEG %s lines %d-%d floatops=%d' % (name, t[0] + 1, t[1] + 1, t[2]))
         for t in rej:
             if t[2] >= minops:
                 print('REJ %s lines %d-%d floatops=%d  %s' % (name, t[0] + 1, t[1] + 1, t[2], t[3]))

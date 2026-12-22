@@ -253,6 +253,10 @@ void rsx_host_ui_load_options(void)
     o.cam_dist      = clampi(env_int("RACACIT_CAM_DIST", 100), 50, 200);
     { const char* v = getenv("RACACIT_LANGUAGE");
       for (int i = 1; i < (int)(sizeof k_lang_codes / sizeof k_lang_codes[0]); i++) if (v && !strcmp(v, k_lang_codes[i])) o.language = i; }
+    o.shadow_res    = env_int("RACACIT_SHADOW_RES", 2); o.shadow_res = o.shadow_res >= 4 ? 4 : o.shadow_res >= 2 ? 2 : 1;
+    o.bloom_res     = env_int("RACACIT_BLOOM_RES", 2);  o.bloom_res  = o.bloom_res >= 4 ? 4 : o.bloom_res >= 2 ? 2 : 1;
+    o.tex_sharp     = clampi(env_int("RACACIT_TEX_SHARP", 0), 0, 2);
+    o.crop_bars     = env_int("RACACIT_CROP_BARS", 0) ? 1 : 0;
     o.fps_cap       = env_int("RACACIT_FPS_CAP", 0);
     if (o.fps_cap < 0) o.fps_cap = 0;
     o.start_skips_movies = env_int("RACACIT_START_SKIPS_MOVIES", 1) ? 1 : 0;
@@ -328,6 +332,10 @@ static void settings_lines(const rsx_host_options* o, char kv[][96], int* n)
     snprintf(kv[k++], 96, "RACACIT_RES_SCALE=%g", (double)o->res_scale);
     snprintf(kv[k++], 96, "RACACIT_ANISO=%d", o->aniso);
     snprintf(kv[k++], 96, "RACACIT_TRILINEAR=%d", o->trilinear);
+    snprintf(kv[k++], 96, "RACACIT_SHADOW_RES=%d", o->shadow_res);
+    snprintf(kv[k++], 96, "RACACIT_BLOOM_RES=%d", o->bloom_res);
+    snprintf(kv[k++], 96, "RACACIT_TEX_SHARP=%d", o->tex_sharp);
+    snprintf(kv[k++], 96, "RACACIT_CROP_BARS=%d", o->crop_bars);
     snprintf(kv[k++], 96, "RACACIT_FPS=%d", o->fps);
     snprintf(kv[k++], 96, "RACACIT_DISCORD=%d", o->discord);
     snprintf(kv[k++], 96, "RACACIT_SKIP_CLANK=%d", o->skip_clank);
@@ -587,7 +595,8 @@ enum { R_DISPLAY = 1, R_WINSIZE, R_VSYNC, R_ASPECT, R_UPSCALE, R_SHARP, R_BRIGHT
        R_FOV, R_CAMDIST, R_SKIPINTRO, R_SKIPSTART, R_AUTOCONT, R_SHOULDER,
        R_CH_BOLTAMT, R_CH_ADDBOLTS, R_CH_WPN, R_CH_WPNUP, R_CH_WPNMAX, R_CH_WPNRESET, R_CH_GOD,
        R_CH_DEST, R_CH_GO,
-       R_LANG, R_FPSCAP, R_STARTSKIP, R_ALLCUTS, R_FREELAND, R_TODDISC, R_POWERPACK, R_CHEATS, R_SAVEUI, R_MSAA,
+       R_LANG, R_FPSCAP, R_STARTSKIP, R_ALLCUTS, R_FREELAND, R_TODDISC, R_POWERPACK, R_CHEATS, R_SAVEUI, R_MSAA, R_SHADOWRES, R_BLOOMRES, R_TEXSHARP, R_CROP,   /* the last four: QfB */
+      
        R_PHOTO };
 typedef struct { int kind, id; const char* label; } ui_row;
 /* Three pages: General; Graphics -- every option that changes how the game
@@ -599,6 +608,7 @@ static const ui_row k_rows_general[] = {
     { K_OPT, R_WINSIZE, "Window size" },
     { K_OPT, R_VSYNC,   "VSync" },
     { K_OPT, R_ASPECT,  "Aspect ratio" },
+    { K_OPT, R_CROP,    "Crop black bars" },
     { K_HEAD, 0, "Camera" },
     { K_OPT, R_FOV,     "Field of view" },
     { K_OPT, R_CAMDIST, "Camera distance" },
@@ -646,10 +656,14 @@ static const ui_row k_rows_graphics[] = {
     { K_OPT, R_BRIGHT,  "Brightness" },
     { K_OPT, R_BLOOM,   "Bloom" },
     { K_OPT, R_MSAA,    "Anti-aliasing" },
+    { K_HEAD, 0, "Shadows and bloom" },
+    { K_OPT, R_SHADOWRES, "Shadow resolution" },
+    { K_OPT, R_BLOOMRES,  "Bloom resolution" },
     { K_HEAD, 0, "Textures" },
     { K_OPT, R_TEXQ,    "Texture quality" },
     { K_OPT, R_ANISO,   "Anisotropic filtering" },
     { K_OPT, R_TRI,     "Trilinear filtering" },
+    { K_OPT, R_TEXSHARP, "Texture sharpness" },
     { K_HEAD, 0, "Performance" },
     { K_OPT, R_PACE,    "Frame pacing" },
     { K_OPT, R_CPU,     "CPU usage" },
@@ -725,8 +739,7 @@ static int tr_shown(void) { return s_page == TR_PAGE && !cheats_mode(); }
 static int qfb_row_ok(int id)
 {
     switch (id) {
-    case R_ASPECT: case R_UPSCALE: case R_SHARP: case R_BRIGHT: case R_BLOOM: case R_TEXQ: case R_TRI:
-    case R_PACE: case R_CPU: case R_FOV: case R_CAMDIST: case R_SKIPCLANK: case R_SKIPINTRO: case R_SKIPSTART:
+    case R_BLOOM: case R_TEXQ: case R_PACE: case R_CPU: case R_CAMDIST: case R_SKIPCLANK: case R_SKIPINTRO: case R_SKIPSTART:
     case R_AUTOCONT: case R_SHOULDER: case R_KBM: case R_MSENS: case R_MINV: case R_LANG: case R_FPSCAP:
     case R_STARTSKIP: case R_ALLCUTS: case R_FREELAND: case R_TODDISC: case R_POWERPACK: case R_CHEATS: case R_SAVEUI:
         return 0;
@@ -826,6 +839,7 @@ static int row_enabled(int i, const rsx_host_options* o)
 {
     if (k_rows[i].kind == K_HEAD || k_rows[i].kind == K_GAP) return 0;
     if (k_rows[i].id == R_WINSIZE) return o->display_mode == RSX_UI_DISPLAY_WINDOWED;
+    if (k_rows[i].id == R_TRI) return !o->aniso;   /* QfB: anisotropic filtering blends the mips already */
     if (k_rows[i].id == R_SHARP) return o->upscale == RSX_UI_UPSCALE_SHARP;
     if (k_rows[i].id == R_DSVOL) return o->ds_speaker;
     if (k_rows[i].id == R_DSHVOL) return o->ds_haptics;
@@ -911,7 +925,11 @@ static void value_text(int id, const rsx_host_options* o, char* b, size_t n)
         const int w = (int)(1280.0f * o->res_scale + 0.5f), h = (int)(720.0f * o->res_scale + 0.5f);
         snprintf(b, n, "%gx  (%dx%d)", (double)o->res_scale, w, h); break; }
     case R_ANISO:   if (o->aniso) snprintf(b, n, "%dx", o->aniso); else snprintf(b, n, "Off"); break;
-    case R_TRI:     snprintf(b, n, "%s", o->trilinear ? "On" : "Off"); break;
+    case R_TRI:     snprintf(b, n, "%s", o->aniso ? "On (with anisotropic)" : o->trilinear ? "On" : "Off"); break;
+    case R_SHADOWRES: snprintf(b, n, "%s", o->shadow_res == 4 ? "Very high (4x)" : o->shadow_res == 2 ? "High (2x)" : "Original (PS3)"); break;
+    case R_BLOOMRES:  snprintf(b, n, "%s", o->bloom_res == 4 ? "Very high (4x)" : o->bloom_res == 2 ? "High (2x)" : "Original (PS3)"); break;
+    case R_TEXSHARP:  snprintf(b, n, "%s", o->tex_sharp == 2 ? "Sharpest" : o->tex_sharp ? "Sharper" : "Default"); break;
+    case R_CROP:      snprintf(b, n, "%s", o->crop_bars ? "On" : "Off"); break;
     case R_DSSPK:   snprintf(b, n, "%s", o->ds_speaker ? "On" : "Off"); break;
     case R_DSVOL:   snprintf(b, n, "%d%%", o->ds_volume); break;
     case R_DSHAP:   snprintf(b, n, "%s", o->ds_haptics ? "On" : "Off (rumble motors)"); break;
@@ -1007,6 +1025,10 @@ static void adjust(int id, int dir)
         int cur = 0; for (int i = 0; i < n; i++) if (k_aniso[i] == o->aniso) cur = i;
         o->aniso = k_aniso[cycle(cur, n, dir)]; o->sampler_gen++; break; }
     case R_TRI:     o->trilinear = !o->trilinear; o->sampler_gen++; break;
+    case R_SHADOWRES: { const int c = cycle(o->shadow_res == 4 ? 2 : o->shadow_res == 2 ? 1 : 0, 3, dir); o->shadow_res = 1 << c; break; }
+    case R_BLOOMRES:  { const int c = cycle(o->bloom_res == 4 ? 2 : o->bloom_res == 2 ? 1 : 0, 3, dir); o->bloom_res = 1 << c; break; }
+    case R_TEXSHARP:  o->tex_sharp = cycle(o->tex_sharp, 3, dir); o->sampler_gen++; break;
+    case R_CROP:      o->crop_bars = !o->crop_bars; break;
     case R_DSSPK:   o->ds_speaker = !o->ds_speaker; break;
     case R_DSVOL:   o->ds_volume = clampi(o->ds_volume + dir * 5, 0, 100); break;
     case R_DSHAP:   o->ds_haptics = !o->ds_haptics; break;

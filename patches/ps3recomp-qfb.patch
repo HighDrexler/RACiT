@@ -1,8 +1,298 @@
+diff --git a/libs/audio/audio_stretch.h b/libs/audio/audio_stretch.h
+new file mode 100644
+index 00000000..68a27955
+--- /dev/null
++++ b/libs/audio/audio_stretch.h
+@@ -0,0 +1,180 @@
++/* audio_stretch.h -- pitch-preserving time stretch for the audio output (WSOLA).
++ *
++ * The game writes its sound on the CPU. A PC that cannot make the 187.5 blocks a
++ * second a PS3's SPU always makes has no sound for the difference, and playing
++ * what there is with silence between makes the crackle: 5 ms holes, many a
++ * second. Here the sound is played a little longer instead: same pitch, no holes.
++ * With nothing to stretch (a stall) it carries on from the sound just played, and
++ * fades out if that goes on.
++ *
++ * Overlap-add of 1024-sample Hann frames every 512 samples. At ratio 1 a frame
++ * follows the last exactly and the sum is the input, sample for sample. Otherwise
++ * each frame is taken near where the ratio says, at the spot that best continues
++ * the last one, so waveforms line up in the overlap (no comb filtering, no clicks).
++ *
++ * All state lives in one struct; no allocation, no locks: one thread only. */
++#ifndef AUDIO_STRETCH_H
++#define AUDIO_STRETCH_H
++
++#include <math.h>
++#include <string.h>
++
++#define AST_FRAME   1024u               /* samples per channel: 21 ms at 48 kHz */
++#define AST_HOP     512u                /* output per step */
++#define AST_SEARCH  288                 /* how far a frame may move each way: 6 ms */
++#define AST_RING    32768u              /* input kept, played and not: 680 ms */
++#define AST_MASK    (AST_RING - 1u)
++#define AST_DEC     4                   /* the search compares every 4th sample */
++#define AST_FADE_STEPS 8u               /* no new input for this many steps (85 ms): fade out */
++
++typedef struct {
++    float ring[AST_RING * 2];           /* stereo input */
++    float win[AST_FRAME];
++    float ola[AST_FRAME * 2];           /* output being summed */
++    float out[AST_HOP * 2];             /* a finished hop */
++    unsigned out_pos;                   /* samples of out[] already taken; AST_HOP = none left */
++    unsigned long long wr;              /* input samples ever written */
++    unsigned long long a_prev;          /* where the last frame came from */
++    double nom;                         /* where the ratio says the next frame comes from */
++    double ratio;                       /* output time / input time */
++    float gain;                         /* the fade, 0..1 */
++    unsigned dry;                       /* steps with no new input */
++    unsigned long long wr_seen;
++    int started;
++    unsigned long long dry_steps, stretched_steps, steps, fades;   /* for the report */
++} audio_stretch;
++
++static void ast_init(audio_stretch* s)
++{
++    memset(s, 0, sizeof *s);
++    const double pi = 3.14159265358979323846;
++    /* Periodic Hann: frames AST_HOP apart sum to exactly 1. */
++    for (unsigned i = 0; i < AST_FRAME; i++) s->win[i] = (float)(0.5 - 0.5 * cos(2.0 * pi * i / AST_FRAME));
++    s->ratio = 1.0; s->gain = 1.0f; s->out_pos = AST_HOP;
++}
++
++/* Samples per channel waiting to be played, in time as they will sound at ratio 1. */
++static double ast_level(const audio_stretch* s)
++{
++    if (!s->started) return (double)s->wr;
++    const double d = (double)s->wr - s->nom;
++    return (d > 0.0 ? d : 0.0) + (double)(AST_HOP - s->out_pos);
++}
++
++static void ast_push(audio_stretch* s, const float* stereo, unsigned n)
++{
++    for (unsigned i = 0; i < n; i++) {
++        const unsigned w = (unsigned)(s->wr & AST_MASK);
++        s->ring[w * 2] = stereo[i * 2]; s->ring[w * 2 + 1] = stereo[i * 2 + 1];
++        s->wr++;
++    }
++}
++
++static void ast_set_ratio(audio_stretch* s, double r)
++{
++    if (fabs(r - 1.0) < 0.002) r = 1.0;
++    s->ratio = r;
++}
++
++static inline float ast_mono(const audio_stretch* s, unsigned long long p)
++{
++    const unsigned w = (unsigned)(p & AST_MASK);
++    return s->ring[w * 2] + s->ring[w * 2 + 1];
++}
++
++/* How well the AST_HOP samples at a match those at b, -1..1. */
++static float ast_match(const audio_stretch* s, unsigned long long a, unsigned long long b, int step)
++{
++    float ab = 0.0f, aa = 1e-9f, bb = 1e-9f;
++    for (unsigned i = 0; i < AST_HOP; i += (unsigned)step) {
++        const float x = ast_mono(s, a + i), y = ast_mono(s, b + i);
++        ab += x * y; aa += x * x; bb += y * y;
++    }
++    return ab / sqrtf(aa * bb);
++}
++
++/* Sum in the next frame and finish a hop. 0 if the input has not filled the first frame. */
++static int ast_step(audio_stretch* s)
++{
++    if (!s->started) {
++        if (s->wr < AST_FRAME) return 0;
++        s->started = 1;
++        s->a_prev = s->wr - AST_FRAME;
++        s->nom = (double)s->a_prev;
++    } else {
++        const unsigned long long natural = s->a_prev + AST_HOP;
++        const unsigned long long newest = s->wr - AST_FRAME;      /* the last whole frame */
++        /* The past that is still safely in the ring. */
++        const unsigned long long oldest = s->wr > AST_RING - AST_FRAME * 2u ? s->wr - (AST_RING - AST_FRAME * 2u) : 0u;
++        unsigned long long a;
++        if (s->ratio == 1.0 && natural <= newest && natural >= oldest) {
++            a = natural;                                          /* exact: no search, no change to the sound */
++            s->nom = (double)a;
++        } else {
++            s->nom += (double)AST_HOP / s->ratio;
++            if (s->nom > (double)newest) s->nom = (double)newest;  /* ran out: no debt, reuse what was played */
++            if (s->nom < (double)oldest) s->nom = (double)oldest;
++            const unsigned long long c = (unsigned long long)s->nom;
++            unsigned long long lo = c > oldest + AST_SEARCH ? c - AST_SEARCH : oldest;
++            unsigned long long hi = c + AST_SEARCH;
++            if (hi > newest) hi = newest;
++            /* Dry, a frame right behind the last would repeat it: look further back
++             * so the loop is at least a period long. */
++            if (c == newest && lo + AST_SEARCH * 2 > hi) lo = hi > oldest + AST_SEARCH * 2 ? hi - AST_SEARCH * 2 : oldest;
++            a = c; float best = -2.0f;
++            for (unsigned long long p = lo; p <= hi; p += AST_DEC) {
++                const float m = ast_match(s, p, natural, AST_DEC);
++                if (m > best) { best = m; a = p; }
++            }
++            for (unsigned long long p = a > lo + AST_DEC ? a - AST_DEC + 1 : lo; p <= a + AST_DEC - 1 && p <= hi; p++) {
++                const float m = ast_match(s, p, natural, 2);
++                if (m > best) { best = m; a = p; }
++            }
++            s->stretched_steps++;
++        }
++        s->a_prev = a;
++    }
++    /* The fade: only a real stall, not a slow writer. */
++    s->steps++;
++    if (s->wr == s->wr_seen) { s->dry++; s->dry_steps++; } else s->dry = 0;
++    s->wr_seen = s->wr;
++    const float want = s->dry >= AST_FADE_STEPS ? 0.0f : 1.0f;
++    if (want == 0.0f && s->gain > 0.0f) s->fades++;
++    for (unsigned i = 0; i < AST_FRAME; i++) {
++        const unsigned w = (unsigned)((s->a_prev + i) & AST_MASK);
++        s->ola[i * 2]     += s->win[i] * s->ring[w * 2];
++        s->ola[i * 2 + 1] += s->win[i] * s->ring[w * 2 + 1];
++    }
++    const float g0 = s->gain, dg = (want - g0) / AST_HOP * 2.0f;    /* a whole fade takes 5 ms */
++    float g = g0;
++    for (unsigned i = 0; i < AST_HOP; i++) {
++        if (dg > 0.0f ? g < want : g > want) { g += dg; if (dg > 0.0f ? g > want : g < want) g = want; }
++        s->out[i * 2] = s->ola[i * 2] * g; s->out[i * 2 + 1] = s->ola[i * 2 + 1] * g;
++    }
++    s->gain = g;
++    memmove(s->ola, s->ola + AST_HOP * 2, AST_HOP * 2 * sizeof(float));
++    memset(s->ola + AST_HOP * 2, 0, AST_HOP * 2 * sizeof(float));
++    s->out_pos = 0;
++    return 1;
++}
++
++/* n samples per channel of output. 0 (and no output) if there is nothing yet at
++ * all, which is only before the first frame. */
++static int ast_pull(audio_stretch* s, float* stereo, unsigned n)
++{
++    unsigned got = 0;
++    while (got < n) {
++        if (s->out_pos >= AST_HOP && !ast_step(s)) {
++            if (!got) return 0;
++            memset(stereo + got * 2, 0, (n - got) * 2 * sizeof(float));
++            return 1;
++        }
++        unsigned k = AST_HOP - s->out_pos;
++        if (k > n - got) k = n - got;
++        memcpy(stereo + got * 2, s->out + s->out_pos * 2, k * 2 * sizeof(float));
++        s->out_pos += k; got += k;
++    }
++    return 1;
++}
++
++#endif /* AUDIO_STRETCH_H */
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 63dcd422..10d8f283 100644
+index 63dcd422..cdba8e21 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
-@@ -320,7 +320,9 @@ static unsigned __stdcall audio_render_thread_func(void* arg)
+@@ -135,6 +135,13 @@ typedef struct {
+     u32                  buf_size;       /* buffer size in bytes */
+     u64                  read_index;     /* current read position (block index) */
+     u64                  write_index;    /* where the game is writing */
++    /* The read index the game sees. Late-writer mode (below): it moves on the clock and read_index is the
++     * playback cursor; otherwise the two are the same. */
++    u64                  pub_index;
++    unsigned             pub_steps, pub_finished_base;
++    int                  lw_anchored;    /* late writer: pub_finished_base lined up with the ring */
++    unsigned             lw_held;        /* ticks the published index has been held */
++    unsigned             lw_hold_frame, lw_hold_fin;   /* game frame and finished count when the hold began */
+     float                level;          /* cellAudioSetPortLevel gain, 0..1 */
+     /* For address reporting to guest */
+     u64                  port_addr;      /* guest-visible buffer address */
+@@ -170,6 +177,89 @@ static mutex_t       s_audio_mutex;
+ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+ static unsigned long long g_audio_gaps, g_audio_gap_blocks;   /* AUDIO_GAPS totals */
+ 
++/* ---------------------------------------------------------------------------
++ * Late writer (AUDIO_LATE_WRITER=0: off, as before 2026-12-18)
++ *
++ * ToD and QfB make their sound on an SPU job once a frame: it fills port 0's
++ * ring (8 blocks, 42.7 ms) up to the block before the read index, each block
++ * in 1-3 draft passes and then the finished block from one LS address (0x15800
++ * in both games, SPU_DMA_RANGE traces 2026-12-18). At 60 fps a frame is ~3
++ * blocks. On a slow PC, under ~27 fps, a frame outlasts the ring: the read
++ * index ran past the writer, read empty and half-written blocks, and the game
++ * -- it writes while its position differs from the read index -- then wrote
++ * BEHIND it, so the whole ring played as silence. A player's video (23-33 fps):
++ * ~35 ms holes every ~90 ms, 40% of the sound gone. ACiT had exactly this (its
++ * v89-v99) and this is its cure, ported:
++ *   - pub_index, the index the game sees, moves on the clock with the period
++ *     events, as on the PS3 (held a step when 6 ahead of the writer);
++ *   - read_index is the playback cursor: each block the game has FINISHED goes,
++ *     in order, at once, into a time stretcher (audio_stretch.h, ACiT's);
++ *   - the device is fed from the stretcher: at full supply sample for sample;
++ *     short of blocks, the sound plays a little longer at the same pitch
++ *     instead of stopping.
++ * The finishing LS address is learnt from the PUT order (the last PUT into a
++ * block before the next block's first; AUDIO_FINAL_LSA=<hex> sets it). A port
++ * the game fills some other way (no such PUT) plays as before. Every 30 s, if
++ * the game fell short, one "[cellAudio] in the last 30 s" line says by how much.
++ * -----------------------------------------------------------------------*/
++#include "audio_stretch.h"
++#define AUDIO_LW_BLOCKS 32u
++#if defined(__clang__) || defined(__GNUC__)
++#define LW_LD(x)    __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
++#define LW_ST(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
++#define LW_INC(x)   __atomic_fetch_add(&(x), 1u, __ATOMIC_RELAXED)
++#else
++#define LW_LD(x)    (x)
++#define LW_ST(x, v) ((x) = (v))
++#define LW_INC(x)   InterlockedIncrement((volatile LONG*)&(x))
++#endif
++static volatile u8  s_blk_done[CELL_AUDIO_PORT_MAX][AUDIO_LW_BLOCKS];  /* finished by the game, not read yet */
++static volatile u8  s_port_done_seen[CELL_AUDIO_PORT_MAX];             /* the port is filled that way */
++static volatile u32 s_finished[CELL_AUDIO_PORT_MAX];                   /* blocks finished, ever */
++static volatile u32 s_last_fin[CELL_AUDIO_PORT_MAX];                   /* last finished block + 1; 0 = none */
++static volatile u32 s_final_lsa;                                       /* learnt; 0 = not yet */
++static int s_lw_on = -1;
++static int s_lw_active;              /* this mix runs the late-writer path (mixer thread only) */
++static audio_stretch s_st;
++static u32 s_q_target = 6, s_q_base = 6;   /* blocks kept in the stretcher: 6 (32 ms), +2 per dropout, up to 24 */
++static unsigned s_pub_steps, s_late_skips, s_late_fades, s_lw_sound;
++static float s_last_out[2];
++static int s_splice;
++
++/* On an SPU thread, after the PUT's copy. */
++static void audio_put_hook(uint32_t ea, uint32_t lsa, uint32_t size)
++{
++    if (ea < 0x58000000u || ea >= 0x58000000u + CELL_AUDIO_PORT_MAX * 0x200000u) return;
++    const int p = (int)((ea - 0x58000000u) / 0x200000u);
++    const AudioPortSlot* port = &s_ports[p];
++    if (!port->in_use || !port->buffer || !port->port_addr) return;
++    const u32 bb = CELL_AUDIO_BLOCK_SAMPLES * (u32)port->param.nChannel * 4u;
++    const u32 off = ea - (u32)port->port_addr;
++    if (!bb || size != bb || off >= port->buf_size || off % bb) return;
++    const u32 blk = off / bb;
++    if (blk >= AUDIO_LW_BLOCKS) return;
++    lsa &= 0x3FFFFu;
++    if (!s_final_lsa) {
++        /* Learn: the last PUT into a block before one into another block. 16 alike in a row settle it. */
++        static u32 last_blk[CELL_AUDIO_PORT_MAX], last_lsa[CELL_AUDIO_PORT_MAX], cand, votes;
++        if (last_blk[p] && last_blk[p] - 1u != blk) {
++            if (last_lsa[p] == cand) votes++; else { cand = last_lsa[p]; votes = 1; }
++            if (votes >= 16) {
++                s_final_lsa = cand;
++                fprintf(stderr, "[cellAudio] port %d: the game finishes each block with a PUT from LS 0x%05X: "
++                        "playing finished blocks only, through the time stretch (AUDIO_LATE_WRITER=0 turns it off)%c", p, cand, 10);
++            }
++        }
++        last_blk[p] = blk + 1u; last_lsa[p] = lsa;
++        return;
++    }
++    if (lsa != s_final_lsa) return;
++    LW_ST(s_blk_done[p][blk], (u8)1);
++    LW_ST(s_last_fin[p], blk + 1u);
++    s_port_done_seen[p] = 1;
++    LW_INC(s_finished[p]);
++}
++
+ /* The host's hold on the output (dod3: DOD3_UNFOCUSED, the window out of
+  * focus). 1: mixed as usual, played as silence. 2: paused -- the ports are
+  * not read and the title is not notified, so its audio (music, a movie's
+@@ -320,7 +410,9 @@ static unsigned __stdcall audio_render_thread_func(void* arg)
          warm = 1;
          MemoryBarrier();
          s_ring_tail = (LONG)(t + n);
@@ -13,7 +303,7 @@ index 63dcd422..10d8f283 100644
      }
      return 0;
  }
-@@ -647,7 +649,8 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+@@ -647,7 +739,8 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
      HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
      if (SUCCEEDED(hr) && buf) {
          memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
@@ -23,6 +313,320 @@ index 63dcd422..10d8f283 100644
      }
  }
  
+@@ -798,7 +891,7 @@ static void audio_mix_one_block(void)
+         { static int wp = -1; if (wp < 0) wp = getenv("AUDIO_WRITEPOS") ? 1 : 0;
+           if (wp) {
+               static u8 was[CELL_AUDIO_PORT_MAX][32]; static u32 hist[CELL_AUDIO_PORT_MAX][32]; static u32 total[CELL_AUDIO_PORT_MAX];
+-              const u32 pub = (u32)(port->read_index % nblock);
++              const u32 pub = (u32)(port->pub_index % nblock);
+               for (u32 b = 0; b < nblock && b < 32; b++) {
+                   const float* bp = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * nch;
+                   int nz = 0;
+@@ -825,7 +918,10 @@ static void audio_mix_one_block(void)
+                        lag = e ? atoi(e) : 0;
+                        if (lag < 0) lag = 0; }
+         const u32 lag_b = (u32)lag < nblock - 1u ? (u32)lag : nblock - 2u;
+-        u32 block_idx = (u32)((port->read_index + nblock - lag_b) % nblock);
++        /* Late-writer mode: the cursor's block if the game has finished it, else nothing from this port yet. */
++        const int by_put = s_lw_active && s_port_done_seen[p] && nblock <= AUDIO_LW_BLOCKS;
++        u32 block_idx = by_put ? (u32)(port->read_index % nblock) : (u32)((port->read_index + nblock - lag_b) % nblock);
++        if (by_put && !LW_LD(s_blk_done[p][block_idx])) continue;
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
+ 
+@@ -883,7 +979,7 @@ static void audio_mix_one_block(void)
+                           fprintf(stderr, "[audio-gap] port %d: %u block(s) (%.1f ms) not written in time, "
+                                   "ending at frame %u; ring [%s] published %u\n", p, run[p],
+                                   run[p] * CELL_AUDIO_BLOCK_SAMPLES * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
+-                                  g_rsx_engine_frame, map, (unsigned)(port->read_index % nblock));
++                                  g_rsx_engine_frame, map, (unsigned)(port->pub_index % nblock));
+                       }
+                   }
+                   run[p] = 0; heard[p] = 1;
+@@ -1093,13 +1189,19 @@ static void audio_mix_one_block(void)
+          * preventing stale PCM from replaying when a producer stalls, the
+          * cleared block is an observable consumption signal for producers. */
+         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
++        if (by_put) {   /* read: the clock (audio_pub_tick) publishes, not this */
++            LW_ST(s_blk_done[p][block_idx], (u8)0);
++            port->read_index++;
++            continue;
++        }
+ 
+         /* Keep the monotonic counter for tags/timestamps, but publish the
+          * ring slot to the guest. SurMixer multiplies this value by the block
+          * size directly; an unbounded counter walks beyond the audio buffer. */
+         port->read_index++;
++        port->pub_index = port->read_index;
+         if (port->read_idx_addr)
+-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++            vm_write64((u32)port->read_idx_addr, port->pub_index % nblock);
+     }
+ 
+     mutex_unlock(&s_audio_mutex);
+@@ -1165,9 +1267,193 @@ static void audio_notify_event_queues(void)
+ #endif
+ 
+ #ifdef _WIN32
++
++/* ---- late writer: the clock, the feed, the output (mixer thread) ---- */
++
++/* Is a running port filled by finished-block PUTs? */
++static int audio_lw_any(void)
++{
++    if (s_lw_on <= 0 || !s_final_lsa) return 0;
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++)
++        if (s_ports[p].in_use && s_ports[p].running && s_ports[p].buffer && s_port_done_seen[p]) return 1;
++    return 0;
++}
++
++/* Samples in the stretcher beyond its frame, in blocks. */
++static double audio_st_blocks(void)
++{
++    const double d = ast_level(&s_st) - AST_FRAME;
++    return d > 0.0 ? d / CELL_AUDIO_BLOCK_SAMPLES : 0.0;
++}
++
++/* One step of the index the game sees, per block of real time. Held once when
++ * it gets 6 ahead of what the game has finished, then counted again from there
++ * (ACiT's rule), and while the whole ring is unread. Never held for long: this
++ * writer writes only when the index it sees moves, so a lasting hold starves it
++ * (run new3c_tr, 2026-12-18: an index held at a whole ring past the writer for
++ * 60 s while the game ran on: nothing written, silence). */
++static void audio_pub_tick(void)
++{
++    mutex_lock(&s_audio_mutex);
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++        AudioPortSlot* port = &s_ports[p];
++        if (!port->in_use || !port->running || !port->buffer || !s_port_done_seen[p]) continue;
++        const u32 nblock = (u32)port->param.nBlock;
++        if (!nblock || nblock > AUDIO_LW_BLOCKS) continue;
++        u32 done = 0;
++        for (u32 b = 0; b < nblock; b++) done += LW_LD(s_blk_done[p][b]);
++        int step = done < nblock;
++        const unsigned finished = LW_LD(s_finished[p]);
++        const int lag = (int)(port->pub_steps - (finished - port->pub_finished_base));
++        if (step) {
++            if (lag >= 6 || lag < -32) port->pub_finished_base = finished - port->pub_steps;
++            if (lag >= 6) step = 0;
++        }
++        { static int tr = -1; static ULONGLONG t0; static unsigned held_n, ticks_n;
++          if (tr < 0) tr = getenv("AUDIO_LW_TRACE") ? 1 : 0;
++          if (tr) { ticks_n++; held_n += !step; const ULONGLONG tn = GetTickCount64();
++            if (tn - t0 >= 1000) { extern uint32_t g_rsx_engine_frame;
++              fprintf(stderr, "[lw-trace] port %d pub %llu read %llu finished %u lag %d done %u last %u held %u/%u ticks frame %u%c",
++                      p, (unsigned long long)port->pub_index, (unsigned long long)port->read_index, finished, lag, done,
++                      (unsigned)LW_LD(s_last_fin[p]), held_n, ticks_n, (unsigned)g_rsx_engine_frame, 10);
++              held_n = ticks_n = 0; t0 = tn; } } }
++        if (!step) continue;
++        port->pub_steps++;
++        s_pub_steps++;
++        port->pub_index++;
++        if (port->read_idx_addr)
++            vm_write64((u32)port->read_idx_addr, port->pub_index % nblock);
++    }
++    mutex_unlock(&s_audio_mutex);
++}
++
++/* Before a mix: is there anything to play from the ports filled by PUT? Read
++ * blocks are cleared and the game writes in order, so the first finished block
++ * from the cursor on is the next to play (the cursor moves on its own only when
++ * a port starts, or if the writer lapped it: *skipped). Late = such a port has
++ * none, and no other port wants mixing. *paced = a port not filled by PUT is
++ * running: mix to keep the output fed. */
++static int audio_game_late(u32* skipped, int* paced)
++{
++    *skipped = 0;
++    int late = 0, other = 0, put = 0;
++    mutex_lock(&s_audio_mutex);
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++        AudioPortSlot* port = &s_ports[p];
++        if (!port->in_use || !port->running || !port->buffer) continue;
++        const u32 nblock = (u32)port->param.nBlock;
++        if (!s_port_done_seen[p] || !nblock || nblock > AUDIO_LW_BLOCKS) { other = 1; continue; }
++        put = 1;
++        const u32 cur = (u32)(port->read_index % nblock);
++        if (LW_LD(s_blk_done[p][cur])) continue;
++        u32 d = 1;
++        while (d < nblock && !LW_LD(s_blk_done[p][(cur + d) % nblock])) d++;
++        if (d == nblock) { late = 1; continue; }
++        port->read_index += d;
++        if (d > *skipped) *skipped = d;
++        s_splice = 1;
++    }
++    mutex_unlock(&s_audio_mutex);
++    *paced = other || !put;
++    return late && !other;
++}
++
++/* Everything the game has finished goes into the stretcher at once. */
++static void audio_feed_stretcher(void)
++{
++    for (int n = 0; n < 16; n++) {
++        u32 skipped = 0; int paced = 0;
++        const int late = audio_game_late(&skipped, &paced);
++        if (skipped) s_late_skips++;
++        if (late || (paced && audio_st_blocks() >= (double)s_q_target)) return;
++        audio_mix_one_block();
++        /* After a jump the new block does not follow the last one: glide into it over 2 ms. */
++        if (s_splice) {
++            for (u32 i = 0; i < 96; i++) {
++                const float g = (float)i / 96.0f;
++                s_mix_buffer[i * 2]     = s_mix_buffer[i * 2] * g     + s_last_out[0] * (1.0f - g);
++                s_mix_buffer[i * 2 + 1] = s_mix_buffer[i * 2 + 1] * g + s_last_out[1] * (1.0f - g);
++            }
++            s_splice = 0;
++        }
++        s_last_out[0] = s_mix_buffer[(CELL_AUDIO_BLOCK_SAMPLES - 1) * 2];
++        s_last_out[1] = s_mix_buffer[(CELL_AUDIO_BLOCK_SAMPLES - 1) * 2 + 1];
++        if (!s_lw_sound)
++            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i += 8) if (s_mix_buffer[i] != 0.0f) { s_lw_sound = 1; break; }
++        ast_push(&s_st, s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
++    }
++}
++
++/* One block from the stretcher, at the ratio the level asks for. The game
++ * writes in bursts (~3 blocks a frame at 60 fps), nothing to act on: stretching
++ * starts when under a block is left and then fills back to the target, so at
++ * full supply the ratio is exactly 1. A short dip barely stretches; a lasting
++ * shortage settles where it must. */
++static void audio_output_stretched(float* out)
++{
++    static double smooth = 1.0;
++    static int filling;
++    const double have = audio_st_blocks();
++    const double err = (double)s_q_target - have;
++    double r = 1.0;
++    if (have < 1.0) filling = 1; else if (err <= 0.0) filling = 0;
++    if (filling) r = 1.02 + (err > 0.0 ? err : 0.0) * 0.1;
++    else if (err < -20.0) r = 0.92;
++    else if (err < -6.0) r = 0.97;
++    if (r > 1.8) r = 1.8;
++    smooth += (r - smooth) * 0.1;
++    if (r == 1.0 && fabs(smooth - 1.0) < 0.01) smooth = 1.0;
++    ast_set_ratio(&s_st, smooth);
++    if (!ast_pull(&s_st, out, CELL_AUDIO_BLOCK_SAMPLES))
++        memset(out, 0, CELL_AUDIO_BLOCK_SAMPLES * 2 * sizeof(float));
++}
++
++/* Every 30 s, if the sound was ever short: how much was stretched, how often it
++ * stopped altogether (a dropout: nothing new for 85 ms), and how many blocks a
++ * second the game finished of the 187.5 it should (under that = the CPU is
++ * short). A dropout with sound keeps 2 more blocks in hand (up to 24 = 128 ms);
++ * a quiet minute gives them back. */
++static void audio_late_report(void)
++{
++    static ULONGLONG t0; static unsigned f0, quiet; static unsigned long long st0, n0, fades0;
++    const ULONGLONG t = GetTickCount64();
++    if (s_st.fades < fades0 || s_st.steps < n0) { fades0 = s_st.fades; st0 = s_st.stretched_steps; n0 = s_st.steps; }   /* stretcher reset */
++    if (s_st.fades != fades0) {
++        s_late_fades += (unsigned)(s_st.fades - fades0); fades0 = s_st.fades;
++        if (s_lw_sound && s_q_target < 24) {
++            s_q_target += 2;
++            fprintf(stderr, "[cellAudio] the game fell behind the audio: keeping %u blocks (%u ms) in hand from now on%c",
++                    s_q_target, s_q_target * CELL_AUDIO_BLOCK_SAMPLES * 1000u / CELL_AUDIO_SAMPLE_RATE, 10);
++        }
++    }
++    s_lw_sound = 0;
++    const unsigned finished = LW_LD(s_finished[0]);
++    if (!t0) { t0 = t; f0 = finished; s_pub_steps = 0; st0 = s_st.stretched_steps; n0 = s_st.steps; }
++    if (t - t0 < 30000) return;
++    const double sec = (double)(t - t0) / 1000.0;
++    const unsigned long long st = s_st.stretched_steps - st0, n = s_st.steps - n0;
++    if (s_late_fades || s_late_skips || st)
++        fprintf(stderr, "[cellAudio] in the last 30 s: stretched %u%% of the time, %u dropouts, %u jumps, game finished %.1f blocks/s, "
++                "read index %.1f/s (in hand %u blocks)%c",
++                n ? (unsigned)(st * 100u / n) : 0u, s_late_fades, s_late_skips, (finished - f0) / sec, s_pub_steps / sec, s_q_target, 10);
++    quiet = s_late_fades ? 0 : quiet + 1;
++    if (quiet >= 2 && s_q_target > s_q_base) { s_q_target -= 2; quiet = 0; }
++    s_late_skips = s_late_fades = 0; s_pub_steps = 0;
++    f0 = finished; st0 = s_st.stretched_steps; n0 = s_st.steps;
++    t0 = t;
++}
++
+ static unsigned __stdcall audio_mix_thread_func(void* arg)
+ {
+     (void)arg;
++    /* Late writer: on unless AUDIO_LATE_WRITER=0; AUDIO_FINAL_LSA=<hex> skips the learning;
++     * AUDIO_LATE_TARGET=<blocks> (2-24, default 6) is the reserve kept in the stretcher. */
++    { const char* e = getenv("AUDIO_LATE_WRITER"); s_lw_on = !(e && e[0] == '0');
++      const char* f = getenv("AUDIO_FINAL_LSA"); if (f && *f) s_final_lsa = (u32)strtoul(f, NULL, 16) & 0x3FFFFu;
++      const char* q = getenv("AUDIO_LATE_TARGET");
++      if (q && atoi(q) >= 2 && atoi(q) <= 24) s_q_target = s_q_base = (u32)atoi(q);
++      ast_init(&s_st);
++      if (s_lw_on) { extern void (*g_audio_put_hook)(uint32_t, uint32_t, uint32_t); g_audio_put_hook = audio_put_hook; } }
+     /* The mixer is what keeps the device fed: MMCSS "Pro Audio" puts it in
+      * the scheduler class Windows reserves for audio engines, ahead of every
+      * normal and high-priority thread of the game; without avrt (or if it
+@@ -1313,8 +1599,23 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+             audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+             continue;
+         }
+-        /* Mix and submit one block */
+-        audio_mix_one_block();
++        /* Mix and submit one block -- in late-writer mode the index the game
++         * sees steps here, everything it has finished goes to the stretcher, and
++         * the block for the device comes out of that. */
++        { static int was_active;
++          s_lw_active = audio_lw_any();
++          if (s_lw_active != was_active) {
++              if (!s_lw_active) ast_init(&s_st);   /* back to direct reads: drop what is left */
++              was_active = s_lw_active;
++          } }
++        if (s_lw_active) {
++            audio_pub_tick();
++            audio_feed_stretcher();
++            audio_output_stretched(s_mix_buffer);
++            audio_late_report();
++        } else {
++            audio_mix_one_block();
++        }
+         if (g_audio_hold) memset(s_mix_buffer, 0, sizeof s_mix_buffer);
+         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
+          * "is any port producing sound" is answerable (LBP Bink movie audio). */
+@@ -1611,6 +1912,14 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+     port->param.nBlock   = nblk;
+     port->read_index  = 0;
+     port->write_index = 0;
++    port->pub_index   = 0;
++    port->pub_steps   = 0;
++    port->pub_finished_base = LW_LD(s_finished[found]);
++    for (u32 b = 0; b < AUDIO_LW_BLOCKS; b++) LW_ST(s_blk_done[found][b], (u8)0);
++    s_port_done_seen[found] = 0;
++    LW_ST(s_last_fin[found], 0u);
++    port->lw_anchored = 0;
++    port->lw_held = 0;
+     port->level       = 1.0f;
+ 
+     /* Allocate the audio buffer in GUEST memory so portAddr/readIndexAddr are
+@@ -1669,6 +1978,7 @@ s32 cellAudioPortClose(u32 portNum)
+ 
+     s_ports[portNum].in_use  = 0;
+     s_ports[portNum].running = 0;
++    s_port_done_seen[portNum] = 0;
+ 
+     mutex_unlock(&s_audio_mutex);
+     return CELL_OK;
+@@ -1752,8 +2062,8 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
+         mutex_unlock(&s_audio_mutex);
+         return CELL_AUDIO_ERROR_PARAM;
+     }
+-    u64 t = port->read_index + blockNo - (port->read_index % nblk);
+-    if (blockNo < port->read_index % nblk) t += nblk;
++    u64 t = port->pub_index + blockNo - (port->pub_index % nblk);
++    if (blockNo < port->pub_index % nblk) t += nblk;
+     mutex_unlock(&s_audio_mutex);
+ 
+     vm_write64(tag_ea, t);
+@@ -1773,7 +2083,7 @@ s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
+         return CELL_AUDIO_ERROR_PARAM;
+ 
+     mutex_lock(&s_audio_mutex);
+-    u64 global_counter = s_ports[portNum].read_index;
++    u64 global_counter = s_ports[portNum].pub_index;
+     mutex_unlock(&s_audio_mutex);
+     if (tag > global_counter)
+         return CELL_AUDIO_ERROR_TAG_NOT_FOUND;
 diff --git a/libs/audio/ds_player.c b/libs/audio/ds_player.c
 new file mode 100644
 index 00000000..590603e9
@@ -1019,7 +1623,7 @@ index 00000000..a9417277
 +#endif
 +#endif
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9cfd16dc..9a309918 100644
+index 9cfd16dc..a82be0a5 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -94,12 +94,19 @@ typedef struct {
@@ -1042,7 +1646,15 @@ index 9cfd16dc..9a309918 100644
  /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
  static int s_data_fresh[PAD_MAX_HOST_PORTS];
  /* What each host port holds (CELL_PAD_HOST_*): written where the backend
-@@ -432,6 +439,43 @@ static u8           s_ds_sent_on[PAD_MAX_HOST_PORTS][2];
+@@ -114,6 +121,7 @@ static volatile int s_host_pad0;            /* a real pad is on port 0 */
+ /* g_cellPad_input_block: while non-zero port 0 reads as an untouched pad (nothing
+  * pressed, sticks centred) -- the port's overlay owns the input. */
+ volatile int g_cellPad_input_block;
++volatile u32 g_cellPad_fire_ms;   /* when the game last read R1 (fire) down on port 0; the DualSense speaker follows it (ds_sound.cpp) */
+ /* alert10: called once per GetData of port 0 with the words handed to the guest (after PAD_REPLAY): may clear bits / centre sticks */
+ void (*volatile g_cellPad_filter)(u16* button);
+ 
+@@ -432,6 +440,43 @@ static u8           s_ds_sent_on[PAD_MAX_HOST_PORTS][2];
  static int          s_ds_dirty[PAD_MAX_HOST_PORTS];
  static Uint32       s_ds_last[PAD_MAX_HOST_PORTS];
  
@@ -1086,7 +1698,7 @@ index 9cfd16dc..9a309918 100644
  static int pad_sdl_is_ds(int port)
  {
  #if SDL_VERSION_ATLEAST(2, 0, 14)
-@@ -451,6 +495,11 @@ static void pad_ds_atexit(void)
+@@ -451,6 +496,11 @@ static void pad_ds_atexit(void)
          Uint8 st[47]; memset(st, 0, sizeof st);
          st[0] = 0x04 | 0x08; st[10] = 0x05; st[21] = 0x05;
          SDL_GameControllerSendEffect(s_sdl_controllers[i], st, sizeof st);
@@ -1098,7 +1710,7 @@ index 9cfd16dc..9a309918 100644
      }
  }
  
-@@ -489,6 +538,96 @@ static void pad_sdl_ds_apply(int force_off)
+@@ -489,6 +539,96 @@ static void pad_sdl_ds_apply(int force_off)
      }
  }
  
@@ -1195,7 +1807,7 @@ index 9cfd16dc..9a309918 100644
  /* The subsystem, started on the pad thread. */
  static int pad_sdl_start(void)
  {
-@@ -533,6 +672,7 @@ static int pad_sdl_start(void)
+@@ -533,6 +673,7 @@ static int pad_sdl_start(void)
       * from filling with every stick movement. */
      SDL_JoystickEventState(SDL_IGNORE);
      SDL_GameControllerEventState(SDL_IGNORE);
@@ -1203,7 +1815,7 @@ index 9cfd16dc..9a309918 100644
      return 1;
  }
  
-@@ -573,6 +713,9 @@ static void pad_sdl_open_new(void)
+@@ -573,6 +714,9 @@ static void pad_sdl_open_new(void)
      const int num = SDL_NumJoysticks();
      for (int d = 0; d < num; d++) {
          if (!SDL_IsGameController(d)) continue;
@@ -1213,7 +1825,7 @@ index 9cfd16dc..9a309918 100644
          const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(d);
          int slot = -1, open = 0;
          for (int i = 0; i < PAD_MAX_HOST_PORTS && !open; i++) {
-@@ -586,15 +729,89 @@ static void pad_sdl_open_new(void)
+@@ -586,15 +730,89 @@ static void pad_sdl_open_new(void)
          s_sdl_controllers[slot] = gc;
          s_host_kind[slot] = pad_sdl_kind(gc);
          s_ds_dirty[slot] = 1; memset(s_ds_sent[slot], 0, sizeof s_ds_sent[slot]); memset(s_ds_sent_on[slot], 0, sizeof s_ds_sent_on[slot]);
@@ -1303,7 +1915,7 @@ index 9cfd16dc..9a309918 100644
      /* Also runs every driver's device detection, so a pad plugged in
       * mid-game is seen without anyone pumping SDL's event queue. */
      SDL_GameControllerUpdate();
-@@ -634,6 +851,8 @@ static void pad_sdl_read(PadHostState* st)
+@@ -634,6 +852,8 @@ static void pad_sdl_read(PadHostState* st)
          if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))             btns |= CELL_PAD_CTRL_CIRCLE;
          if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))             btns |= CELL_PAD_CTRL_CROSS;
          if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X))             btns |= CELL_PAD_CTRL_SQUARE;
@@ -1312,7 +1924,7 @@ index 9cfd16dc..9a309918 100644
  
          /* Triggers via axis */
          int lt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-@@ -641,7 +860,7 @@ static void pad_sdl_read(PadHostState* st)
+@@ -641,7 +861,7 @@ static void pad_sdl_read(PadHostState* st)
          if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
          const u16 phys = (u16)(btns | (rt > 3000 ? CELL_PAD_CTRL_R2 : 0));
          int swapped_r1 = -1;
@@ -1321,7 +1933,7 @@ index 9cfd16dc..9a309918 100644
              /* The pull that counts as the button: the port's threshold. "Fire on R2": the game's R1 is the
               * trigger and its R2 the bumper. */
              const int thr = s_ds_r2_thr;
-@@ -681,12 +900,29 @@ static void pad_sdl_read(PadHostState* st)
+@@ -681,12 +901,29 @@ static void pad_sdl_read(PadHostState* st)
          hs->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
          if (swapped_r1 >= 0 && (btns & CELL_PAD_CTRL_R1)) hs->press_r1 = pad_sdl_trigger_to_u8(swapped_r1);   /* analog fire */
          pad_host_remap(hs, swapped_r1 >= 0);   /* issue #26: R1/R2 already traded on a DualSense with fire on R2 */
@@ -1351,7 +1963,7 @@ index 9cfd16dc..9a309918 100644
  static void pad_sdl_rumble_apply(void)
  {
      static Uint32 last[PAD_MAX_HOST_PORTS];
-@@ -697,6 +933,7 @@ static void pad_sdl_rumble_apply(void)
+@@ -697,6 +934,7 @@ static void pad_sdl_rumble_apply(void)
          s_rumble = e ? (e[0] != '0') : !(r && *r); }
      if (!s_rumble) return;
      const Uint32 now = SDL_GetTicks();
@@ -1359,7 +1971,7 @@ index 9cfd16dc..9a309918 100644
      for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
          SDL_GameController* gc = s_sdl_controllers[i];
          s_trig_rumble_has[i] = gc && SDL_GameControllerHasRumbleTriggers(gc);
-@@ -707,11 +944,21 @@ static void pad_sdl_rumble_apply(void)
+@@ -707,11 +945,21 @@ static void pad_sdl_rumble_apply(void)
                  SDL_GameControllerRumbleTriggers(gc, s_trig_rumble[i][0], s_trig_rumble[i][1], s_trig_rumble_ms[i]);
          }
          const int on = s_sdl_rumble[i][0] || s_sdl_rumble[i][1];
@@ -1383,7 +1995,7 @@ index 9cfd16dc..9a309918 100644
      }
  }
  
-@@ -763,7 +1010,8 @@ static void pad_poll_sdl2(void)
+@@ -763,7 +1011,8 @@ static void pad_poll_sdl2(void)
  /* DualSense calls (cellPad.h). Any thread. */
  int cellPad_host_ds_present(u32 port)
  {
@@ -1393,7 +2005,7 @@ index 9cfd16dc..9a309918 100644
  }
  void cellPad_host_ds_triggers(u32 port, const u8* r2, const u8* l2)
  {
-@@ -995,13 +1243,30 @@ static unsigned long long pad_now_ms(void)
+@@ -995,13 +1244,30 @@ static unsigned long long pad_now_ms(void)
  
  /* Port 0's real-pad buttons as last read (before the keyboard is merged in):
   * for host-side hotkeys on the controller (ToD's hold-START movie skip). */
@@ -1424,7 +2036,7 @@ index 9cfd16dc..9a309918 100644
  static void pad_poll_host_input(void)
  {
      PadHostState* hs = &s_host_state[0];
-@@ -1070,6 +1335,7 @@ static void pad_poll_backend(void)
+@@ -1070,6 +1336,7 @@ static void pad_poll_backend(void)
            hs->analog_rx = hs->analog_ry = 128;
            hs->trigger_l2 = hs->trigger_r2 = 0;
            hs->connected = 1;
@@ -1432,7 +2044,15 @@ index 9cfd16dc..9a309918 100644
            return;
        } }
  
-@@ -1571,6 +1837,12 @@ skip_inject: ;
+@@ -1522,6 +1789,7 @@ skip_inject: ;
+                 fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
+                         steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
+         } } }
++    if (port_no == 0 && (data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & (CELL_PAD_CTRL_R1 >> 8))) g_cellPad_fire_ms = GetTickCount();
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+@@ -1571,6 +1839,12 @@ skip_inject: ;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
@@ -1743,10 +2363,79 @@ index 00000000..2ad1e2bf
 +void cellPad_host_ds_haptic_kick(float amp, unsigned ms, float f0, float f1, float crack) { (void)amp; (void)ms; (void)f0; (void)f1; (void)crack; }
 +#endif
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index a220c1bd..acf002bd 100644
+index a220c1bd..558d8470 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1986,6 +1986,8 @@ static int spurs_dispatch_slot(struct SpursInst* si, u32 sn, u32 enabled, int ti
+@@ -1737,6 +1737,28 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
+         if (_n <= 3) _n++;
+     }
+ 
++    /* QfB 2026-12-20, A/B switch, off by default: SPURS_WKL_MAXC_NAMED=<instance name>=<n>[,...] lets that named workload
++     * run on n lanes (the game asks 1 for each Wws_Job list; QfB's main thread waits on SharedJobList0, the animation
++     * jobs, while the other lanes idle). Capped by the instance's SPUs. */
++    {
++        const char* e = getenv("SPURS_WKL_MAXC_NAMED");
++        const char* nm = nmins ? (const char*)(vm_base + nmins) : NULL;
++        if (e && *e && nm) {
++            const size_t nl = strlen(nm);
++            for (const char* p = e; *p; ) {
++                const char* q = strchr(p, '=');
++                if (!q) break;
++                if ((size_t)(q - p) == nl && !strncmp(p, nm, nl)) {
++                    const int n = atoi(q + 1);
++                    if (n >= 1) { fprintf(stderr, "[spurs-maxc] %s: maxContention %u -> %d (SPURS_WKL_MAXC_NAMED)\n", nm, maxc, n); maxc = (u32)n; }
++                    break;
++                }
++                const char* c = strchr(q, ',');
++                if (!c) break;
++                p = c + 1;
++            }
++        }
++    }
+     /* Forward the BE-decoded values (priority as guest EA of the 8-byte table). */
+     return cellSpursAddWorkload(spurs, wid, (const void*)(uintptr_t)pm_ea,
+                                pm_sz, data,
+@@ -1904,6 +1926,30 @@ static int spurs_dispatch_slot(struct SpursInst* si, u32 sn, u32 enabled, int ti
+     const u32 ea = si->ea;
+     struct SpursPmSlot* slot = &si->slots[sn];
+     int done_slot = 0;
++    /* Priority first, as the real kernel (and RPCS3's spursKernel1SelectWorkload) chooses: among the workloads that are
++     * ready (readyCount / signal) and may run on this lane, the best priority on the lane wins (1 = best, 0 = not on this
++     * lane); round robin only among equals. This loop used to take the next ready workload in cursor order whatever its
++     * priority. ToD 2026-12-18, 3 host cores: a freed lane 2 went to PhysColl (wid 10, priority 8 on lanes 0-2, whose jobs
++     * then spin in-job) instead of SharedJobList0 (wid 0, priority 4 on lane 2 ONLY, the animation jobs): PhysColl ended up
++     * on all three lanes, wid 0 ready and never run, the PPU parked in func_0048DCB0 for good (8 of 12 runs froze).
++     * SPURS_PRIO_DISPATCH=0 = the old cursor order. */
++    u32 best_pr = 0;
++    { static int s_prio = -1; if (s_prio < 0) { const char* e = getenv("SPURS_PRIO_DISPATCH"); s_prio = !(e && e[0] == '0'); }
++      static int s_lv = -1; if (s_lv < 0) { const char* e = getenv("SPURS_READY_LEVEL"); s_lv = (e && *e && *e != '0') ? 1 : 0; }
++      if (s_prio) {
++        const u32 sig = vm_read16(ea + SPURS_WKL_SIGNAL1);
++        for (u32 w = 0; w < 16; w++) {
++            if (!(enabled & (0x80000000u >> w)) || vm_read8(ea + SPURS_WKL_STATE1 + w) != 2 ||
++                !s_workloads[w].in_use || s_workloads[w].spurs_ea != ea) continue;
++            const u32 pr = vm_read8(ea + SPURS_WKL_INFO1 + w * SPURS_WKL_INFO_SZ + 0x18 + sn);
++            if (!pr) continue;
++            const u32 mc = vm_read8(ea + SPURS_WKL_MAXCONT + w);
++            if (!mc || si->active[w] >= mc || !spurs_resolve_pm(w)) continue;
++            const u32 rd = vm_read8(ea + SPURS_WKL_READY1 + w);
++            const int k = s_lv ? (rd > si->active[w] || (sig & (0x8000u >> w))) : (rd || (sig & (0x8000u >> w)));
++            if (k && (!best_pr || pr < best_pr)) best_pr = pr;
++        }
++      } }
+             for (int pass = 0; pass < (spurs_lane_aff() ? 2 : 1) && !done_slot; pass++)
+             for (u32 checked = 0; checked < 16; checked++) {
+                 u32 wid = si->cursor;
+@@ -1933,6 +1979,8 @@ static int spurs_dispatch_slot(struct SpursInst* si, u32 sn, u32 enabled, int ti
+                 int kicked = s_level ? (ready > si->active[wid] || (signal & (0x8000u >> wid)))
+                                      : (ready || (signal & (0x8000u >> wid)));
+                 if (s_level && !kicked) continue;
++                if (best_pr && (!kicked || vm_read8(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x18 + sn) > best_pr))
++                    continue;   /* a better-priority (or a ready) workload wants this lane: see best_pr above */
+                 if (kicked) si->idle[wid] = 0;
+                 /* SPURS_STRICT_READY=1: like the real kernel, never enter a workload
+                  * that has neither a readyCount nor a signal. The idle back-off below
+@@ -1986,6 +2034,8 @@ static int spurs_dispatch_slot(struct SpursInst* si, u32 sn, u32 enabled, int ti
   * occupies only its own slot; a later runnable producer can use another slot.
   * Admission and lifecycle state are serialized per instance. Guest execution
   * never runs under that lock, and only a genuine return releases contention. */
@@ -1755,7 +2444,7 @@ index a220c1bd..acf002bd 100644
  static int getenv_cpu_stats_cached(void) { static int s = -1; if (s < 0) s = getenv("SPURS_CPU_STATS") ? 1 : 0; return s; }
  
  /* SPURS_WAKE_GUARD=1 (default 0): the PM workers sleep at most SPURS_WAKE_GUARD_US (default 500, rounded UP to whole ms: the
-@@ -2095,6 +2097,26 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+@@ -2095,6 +2145,26 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
      { extern void tl_name(const char*, int); char nb[64]; snprintf(nb, sizeof nb, "SPURS %08X lane%u", si->ea, (unsigned)slot->spu_num); tl_name(nb, 100 + (int)slot->spu_num + (si->nspus > 1 ? 0 : 50)); }   /* TOD_TIMELINE */
      spl_acq(&si->lock, __func__, __LINE__);
      for (;;) {
@@ -1782,7 +2471,7 @@ index a220c1bd..acf002bd 100644
          while (!slot->busy && !si->stopping) {
              const int gms = si->nspus > 1 ? spurs_wake_guard_ms() : 0;
              if (!gms) spl_sleep(spurs_slot_wake() ? &slot->wake_cv : &si->wake, &si->lock, INFINITE, __func__, __LINE__);
-@@ -2205,7 +2227,8 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+@@ -2205,7 +2275,8 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
           * decision, same lock order si->lock -> registry) instead of waiting for the coordinator to
           * wake up and scan: that wake-up costs ~90-150 us between consecutive runs on a lane. */
          { static int s_ho = -1; if (s_ho < 0) { const char* e = getenv("SPURS_HANDOFF"); s_ho = e ? atoi(e) : 0; }
@@ -1792,7 +2481,7 @@ index a220c1bd..acf002bd 100644
                spl_acq(&s_workload_registry_lock, __func__, __LINE__);
                si->handoffs += spurs_dispatch_slot(si, slot->spu_num, vm_read32(si->ea + SPURS_WKL_ENABLED), 0);
                spl_rel(&s_workload_registry_lock);
-@@ -2246,9 +2269,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+@@ -2246,9 +2317,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
      static int s_spin_us = -1;
      if (s_spin_us < 0) { const char* e = getenv("SPURS_KERNEL_SPIN_US"); s_spin_us = e ? atoi(e) : 0;
          fprintf(stderr, "[cellSpurs] coordinator wait: %s (%d us)\n", s_spin_us ? "spin" : "1 ms condvar", s_spin_us); }
@@ -1804,7 +2493,20 @@ index a220c1bd..acf002bd 100644
              /* The PPU kicks with inline atomics on the instance line, which never
               * signal the condvar: poll the ready/signal bytes instead of sleeping
               * a timer tick per kick. */
-@@ -2560,8 +2584,8 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
+@@ -2348,6 +2420,12 @@ static DWORD WINAPI spurs_lane_prof_thread(LPVOID p)
+     ULONGLONG next = GetTickCount64() + 20000;
+     for (;;) {
+         Sleep(a.us / 1000 ? a.us / 1000 : 1);
++        /* SPURS_LANE_PROF_RING=<guest TOC hex> (QfB USA): count only while the main thread's 126-entry animation command ring is full
++         * (func_00374510 waits then), so the profile shows what the reader does while the main thread waits for it. */
++        { static long long ring = -1; if (ring < 0) { const char* e = getenv("SPURS_LANE_PROF_RING"); ring = e ? strtoll(e, 0, 16) : 0; }
++          if (ring) { const u32 b = vm_read32((u32)ring + 0x35A8u); if (b < 0x10000u) continue;
++                      const u32 q = vm_read32(b + 0x10000u - 0x7DE0u); if (q < 0x10000u) continue;
++                      if (((vm_read32(q + 0xCu) - vm_read16(q + 0xAu)) & 0x7Fu) < 0x7Cu) continue; } }
+         for (u32 sn = 0; sn < si->nspus; sn++) {
+             if (!(a.mask & (1u << sn))) continue;
+             struct SpursPmSlot* slot = &si->slots[sn];
+@@ -2560,8 +2638,8 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
      /* SPURS_RCS_NOLOCK=1 (aud104, default off): the store is one byte on the instance line (a single store on hardware); the readyCount
       * mirror is never read. Taking si->lock + the registry lock made the caller (ToD's synth tick) wait for the coordinator's whole
       * dispatch pass / a lane's bookkeeping, 10-115 ms under load. Validate lock-free, store, wake the coordinator. */
@@ -1861,10 +2563,73 @@ index 8cf66133..de7429da 100644
       * overwrote SAVE_1 instead of creating the new slot. Now a save with newData creates that slot (unless it exists
       * on disk), and a load / save over an existing slot takes the NEWEST fixedList entry.
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 807bb731..f1419f44 100644
+index 807bb731..d23bb2d0 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -2054,7 +2054,7 @@ int g_gcm_fifo_fast = 1;
+@@ -2050,11 +2050,70 @@ static void gcm_fire_pos_flip(void)
+  * processor too, as before the walker's fast paths. */
+ int g_gcm_fifo_fast = 1;
+ 
++/* The title's side block at the end of a frame (2026-12-22, from Into the Nexus
++ * and A Crack in Time, where it froze the game; no such freeze seen here).
++ * func_003EB598 (NPUA80145):
++ *   1. the RSX is idle at F (get == put, the end of a main buffer): build a
++ *      small block, last word = JUMP back to F; write a JUMP to the block at F;
++ *      put = the block's end E
++ *   2. wait until get == put
++ *   3. put = F, restore the word at F; the block's memory is free again
++ * The RSX follows the JUMP at E within microseconds. A walker that is held up
++ * for longer can find other data at E and run it as commands. So the JUMP back
++ * is read when the walker catches up at E, before the get that lets the title
++ * go on is published, and that copy is followed on resuming.
++ * GCM_SIDE_JUMP=0: read the word again on resuming (the old way).
++ * GCM_SIDE_LATE_MS=n: test, the walker is n ms late at the end of every one. */
++#define GCM_NO_OFF 0xFFFFFFFFu
++static u32 s_edge_off = GCM_NO_OFF;                       /* where the last pass caught up with put */
++static u32 s_side_from = GCM_NO_OFF;                      /* F: the JUMP at this edge led to where the walker is */
++static u32 s_side_end = GCM_NO_OFF, s_side_w;             /* E, and the JUMP back to F read there */
++static u32 s_side_put = GCM_NO_OFF;                       /* this pass's put, until the block's end was looked at */
++
++static void gcm_side_note(u32 end)   /* before a get == end is published */
++{
++    const u32 ea = gcm_io2ea(end), w = ea ? vm_read32(ea) : 0u;
++    const int back = (w >> 29) == 1u && s_side_from != GCM_NO_OFF && (w & 0x1FFFFFFCu) == s_side_from;
++    s_side_end = back ? end : GCM_NO_OFF;
++    s_side_w = w;
++    if (!back) return;
++    static unsigned n;
++    n++;
++    if ((n & (n - 1u)) == 0)
++        fprintf(stderr, "[cellGcmSys] side blocks so far: %u (0x%08X, back to 0x%08X)\n", n, end, s_side_from);
++}
++
++/* Resuming at the end of a side block: where to go on. */
++static u32 gcm_side_resume(u32 off, u32 put)
++{
++    static int on = -1; static unsigned resumed, reused;
++    if (on < 0) { const char* e = getenv("GCM_SIDE_JUMP"); on = !(e && *e == '0'); }
++    const u32 ea = gcm_io2ea(off), w = ea ? vm_read32(ea) : 0u;
++    resumed++;
++    if (w != s_side_w && ++reused <= 24u)
++        fprintf(stderr, "[cellGcmSys] side block end 0x%08X reused before the walker was back: 0x%08X, was 0x%08X "
++                "(put 0x%08X) %s [%u of %u]\n", off, w, s_side_w, put,
++                on ? "-- JUMP back taken" : "-- GCM_SIDE_JUMP=0, not used", reused, resumed);
++    return on ? s_side_w & 0x1FFFFFFCu : off;
++}
++
++static void gcm_side_late(void)
++{
++    static int late = -1;
++    if (late < 0) { const char* e = getenv("GCM_SIDE_LATE_MS"); late = e ? atoi(e) : 0; }
++    if (late <= 0) return;
++#ifdef _WIN32
++    Sleep((DWORD)late);
++#else
++    usleep((useconds_t)late * 1000u);
++#endif
++}
++
+ /* Publish `get` before the walker writes a label. The guest-visible `get` used
   * to move only at the end of a drain pass, while a semaphore release lands
   * (and wakes its waiter) in the middle of one. The RSX has fetched past a
   * release by the time it executes it, so a title may read `get` right after
@@ -1873,20 +2638,83 @@ index 807bb731..f1419f44 100644
   * once after label 0x41 and spins until `put` equals it -- with the pass's old
   * `get` that never happens and the render thread hangs (metropolis, ~270 s).
   * `next` is the offset just past the releasing method: everything before it
+@@ -2064,6 +2123,7 @@ static void gcm_publish_get_early(u32 next)
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("GCM_EARLY_GET"); on = e ? atoi(e) : 1;
+                   if (getenv("GCM_GET_EQ_PUT")) on = 0; }
++    if (next == s_side_put) { gcm_side_note(next); s_side_put = GCM_NO_OFF; atomic_thread_fence(memory_order_release); }
+     /* RSX_DRAW_SPLIT=2: `get` tells the PPU the earlier draws' guest data was consumed, so it is published by B2 (control job, in
+      * order behind the queued draws) instead of making the walker wait. Without B2: plain write. */
+     if (on) rsx_draw_engine_b2_ordered_write32(GCM_CONTROL_GUEST_ADDR + 4, next);
+@@ -2218,6 +2278,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+     /* GCM_SUBCH1_2D, as the word loop reads it: subchannel 1 is 3D unless set
+      * (Drakengard 3 sets it). */
+     if (s_fifo_getoff == s_pos_flip_io) gcm_fire_pos_flip();
++    /* Only this pass's first word is at the edge (gcm_side_note). */
++    const u32 edge_here = s_fifo_getoff == s_edge_off ? s_edge_off : GCM_NO_OFF;
++    s_edge_off = GCM_NO_OFF;
++    s_side_put = put;
++    if (edge_here != GCM_NO_OFF && edge_here == s_side_end && put != s_side_end)
++        s_fifo_getoff = gcm_side_resume(s_fifo_getoff, put);
+     unsigned long long s_slow_t0 = 0;
+     while (s_fifo_getoff != put && budget-- > 0) {
+         unsigned long long it_ = 0;
+@@ -2488,6 +2554,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                   why = "parked";
+                   break;
+               }
++              s_side_from = s_fifo_getoff == edge_here ? edge_here : GCM_NO_OFF;
+               s_fifo_getoff = tgt; }
+             continue;
+         }
+@@ -3075,6 +3142,18 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         }
+     }
+ 
++    /* Caught up: remember where. The end of a side block is looked at only by
++     * the pass that walked there, before get is published: later the title may
++     * have reused the block (gcm_side_note). */
++    int side_new = 0;
++    if (s_fifo_getoff == put) {
++        s_edge_off = gcm_io2ea(put) ? put : GCM_NO_OFF;
++        if (budget < 0x100000) { if (s_side_put == put) gcm_side_note(put); side_new = s_side_end == put; }
++        else if (s_side_end != put) s_side_end = GCM_NO_OFF;
++        atomic_thread_fence(memory_order_release);
++    }
++    s_side_put = GCM_NO_OFF;
++
+     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
+ #ifdef _WIN32
+     /* A ring-full recycle is waiting on this (WaitOnAddress): let it look now. */
+@@ -3090,6 +3169,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+     { static int eq = -1;
+       if (eq < 0) { const char* e = getenv("GCM_GET_EQ_PUT"); eq = e ? atoi(e) : 0; }
+       rsx_draw_engine_b2_ordered_write32(GCM_CONTROL_GUEST_ADDR + 4, eq ? put : s_fifo_getoff); }   /* RSX_DRAW_SPLIT=2: published by B2 behind the queued draws */
++    if (side_new) gcm_side_late();
+ 
+     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
+     gcm_ref_publish_one();
 diff --git a/libs/video/rsx_d3d12_engine.c b/libs/video/rsx_d3d12_engine.c
-index 3e6fb018..ced47535 100644
+index 3e6fb018..f28cbb4b 100644
 --- a/libs/video/rsx_d3d12_engine.c
 +++ b/libs/video/rsx_d3d12_engine.c
-@@ -414,6 +414,8 @@ static void eng_wait_serv(HANDLE h)
+@@ -414,7 +414,15 @@ static void eng_wait_serv(HANDLE h)
   * next present (SetFullscreenState and the ResizeBuffers it requires must
   * not run inside the message handler). */
  static int s_fs_restore;
 +static int s_fs_retries;                     /* RACiT 12/11: tries left after exclusive full screen was refused at the start */
 +static unsigned long long s_fs_retry_ms;     /* GetTickCount64 of the next try */
  static volatile LONG s_fs_left;   /* the window thread left exclusive full screen: the submit thread must ResizeBuffers before the next Present (else DXGI_ERROR_INVALID_CALL, black screen) */
++/* menufix (2026-12-18): the focus was lost in exclusive full screen: the SUBMIT thread leaves it (SetFullscreenState FALSE)
++ * with no Present in flight. Done on the window thread before, it deadlocked when a Present was running at that moment:
++ * owner log 12-15 (Stratus City, F1 page just opened): presenter in Present > dxgi > NtUserSetWindowPos waiting for the
++ * window thread, the window thread inside SetFullscreenState waiting for the swap chain Present held: no flip for 31 min.
++ * RSX_FS_LEAVE_ON_WINDOW=1 = the old way. */
++static volatile LONG s_fs_leave_req;
  static ID3D12Device* s_dev;
  static u64 s_pc_adapter_id;   /* vendor/device/revision: the pipeline library is per GPU */
-@@ -776,6 +778,8 @@ static DXGI_FORMAT eng_dxgi(rsx_be_format f)
+ static IDXGIAdapter3* s_adapter3;   /* RSX_VRAM_LOG: the device's video memory use and budget */
+@@ -776,6 +784,8 @@ static DXGI_FORMAT eng_dxgi(rsx_be_format f)
      case RSX_BE_FMT_BC3:             return DXGI_FORMAT_BC3_UNORM;
      case RSX_BE_FMT_R16:             return DXGI_FORMAT_R16_UNORM;
      case RSX_BE_FMT_R16G16:          return DXGI_FORMAT_R16G16_UNORM;
@@ -1895,7 +2723,7 @@ index 3e6fb018..ced47535 100644
      case RSX_BE_FMT_R16G16F:         return DXGI_FORMAT_R16G16_FLOAT;
      case RSX_BE_FMT_R16G16B16A16F:   return DXGI_FORMAT_R16G16B16A16_FLOAT;
      case RSX_BE_FMT_R32F:            return DXGI_FORMAT_R32_FLOAT;
-@@ -788,7 +792,7 @@ static u32 eng_bpp(DXGI_FORMAT f)
+@@ -788,7 +798,7 @@ static u32 eng_bpp(DXGI_FORMAT f)
  {
      switch (f) {
      case DXGI_FORMAT_R8_UNORM: return 1;
@@ -1904,7 +2732,7 @@ index 3e6fb018..ced47535 100644
      case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R16G16_UNORM:
      case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R32_FLOAT: return 4;
      case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
-@@ -2220,7 +2224,7 @@ static void eng_collect_retired(void)
+@@ -2220,7 +2230,7 @@ static void eng_collect_retired(void)
   * release of every frame wait ~5.5 ms for the encode of the previous frame, log lane110/p2 "joins forced: obj_release x238 (1321 ms)"): the handle is queued
   * and the real release (retired flag, view removal, retire list) runs at the next join/hand-over/collect, when the encode is done. The retire fence is
   * s_fence_value + (records waiting at the CALL ? 1 : 0), evaluated at processing time = what the immediate path computes right after its join. */
@@ -1913,7 +2741,7 @@ index 3e6fb018..ced47535 100644
  #define ENG_REL_PEND_MAX 2048
  static EngRelPend s_rel_pend[ENG_REL_PEND_MAX]; static unsigned long long s_rel_n_defer, s_rel_n_flush;   /* t_rel_hold: a lane coordinator join with lanes possibly in flight: no flush there */
  static volatile u32 s_zown_gen;   /* lane111: moves when every object may have been replaced (shutdown, rescale): the coordinator's ahead-made snapshot objects are dropped */
-@@ -2244,11 +2248,15 @@ static void eng_obj_release_do(u32 handle, u32 rec)
+@@ -2244,11 +2254,15 @@ static void eng_obj_release_do(u32 handle, u32 rec)
          s_retired_count++;
      }
  }
@@ -1930,7 +2758,7 @@ index 3e6fb018..ced47535 100644
      s_rel_n_flush += n;
  }
  static void eng_obj_release(void* user, u32 handle)
-@@ -2256,7 +2264,7 @@ static void eng_obj_release(void* user, u32 handle)
+@@ -2256,7 +2270,7 @@ static void eng_obj_release(void* user, u32 handle)
      s_lane_swc++;
      (void)user;
      if (s_enc_pending && !t_on_enc && !LB->spec && rel_defer_on() && s_rel_pn < ENG_REL_PEND_MAX) {
@@ -1939,7 +2767,7 @@ index 3e6fb018..ced47535 100644
          s_rel_pn++; s_rel_n_defer++;
          return;
      }
-@@ -2853,13 +2861,31 @@ static void eng_collect_retired_buffers(void)
+@@ -2853,13 +2867,31 @@ static void eng_collect_retired_buffers(void)
          s_buf_free[s_buf_free_count++] = i;
      }
  }
@@ -1975,7 +2803,24 @@ index 3e6fb018..ced47535 100644
  }
  
  /* ---- window ---------------------------------------------------------------- */
-@@ -3082,6 +3108,46 @@ static ID3D12DescriptorHeap* eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE type, u32
+@@ -2881,7 +2913,15 @@ static LRESULT CALLBACK eng_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_CLOSE:   s_window_closed = 1; DestroyWindow(hwnd); return 0;
+     case WM_ACTIVATEAPP:
+         V2EV("focus", "\"state\":\"%s\"", wp ? "gained" : "lost");
+-        if (wp && s_display == DISP_FULLSCREEN) s_fs_restore = 1;
++        if (wp && s_display == DISP_FULLSCREEN) { s_fs_restore = 1; InterlockedExchange(&s_fs_leave_req, 0); }
++        if (!wp && s_display == DISP_FULLSCREEN && s_swap && !s_headless) {
++            const char* ow = getenv("RSX_FS_LEAVE_ON_WINDOW");
++            if (!(ow && ow[0] == '1')) {   /* menufix: the submit thread leaves full screen and minimizes (see s_fs_leave_req) */
++                InterlockedExchange(&s_fs_leave_req, 1);
++                fprintf(stderr, "[RSX d3d12] focus lost: leaving exclusive full screen before the next present\n");
++                break;
++            }
++        }
+         /* Alt-Tab out of exclusive full screen: the swap chain leaves it HERE, on the window thread (DXGI no longer watches
+          * the window, see MakeWindowAssociation). Before, DXGI's own hook ran inside this message and took the swap-chain lock
+          * that Present (encode thread) held while it waited for this very thread: deadlock, "no flip" for ever. */
+@@ -3082,6 +3122,46 @@ static ID3D12DescriptorHeap* eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE type, u32
  
  /* ---- device ---------------------------------------------------------------- */
  
@@ -2022,7 +2867,7 @@ index 3e6fb018..ced47535 100644
  /* The swap chain over s_hwnd at s_win_w x s_win_h for s_display: flip
   * model, three buffers; tearing allowed whenever the system supports it
   * outside exclusive full screen, so v-sync can be switched off while
-@@ -3107,7 +3173,7 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
+@@ -3107,7 +3187,7 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
      IDXGISwapChain1* sc1 = NULL;
      DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsd = {0};
      fsd.Windowed = TRUE;
@@ -2031,7 +2876,7 @@ index 3e6fb018..ced47535 100644
      if (s_display == DISP_FULLSCREEN) {
          /* Exclusive: the swap chain owns the output. 04/11 menu110: it is made WINDOWED with ALLOW_MODE_SWITCH and put in
           * full screen below with SetFullscreenState, here, on the window thread, while the encode and present threads are
-@@ -3116,6 +3182,8 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
+@@ -3116,6 +3196,8 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
           * run a1: deadlock, "no flip" for ever). ALLOW_MODE_SWITCH lets the mode differ from the desktop's (RSX_WINDOW). */
          sd.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
          want_fs = 1;
@@ -2040,7 +2885,7 @@ index 3e6fb018..ced47535 100644
      }
      hr = CALL(factory, CreateSwapChainForHwnd, (IUnknown*)s_queue, s_hwnd, &sd, &fsd, NULL, &sc1);
      if (FAILED(hr) && s_display == DISP_FULLSCREEN) {
-@@ -3153,7 +3221,25 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
+@@ -3153,7 +3235,25 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
      if (want_fs) {
          /* The switch itself, on this (window) thread, nothing presenting. A refusal leaves a borderless window. */
          HRESULT fh = CALL(s_swap, SetFullscreenState, TRUE, NULL);
@@ -2066,7 +2911,7 @@ index 3e6fb018..ced47535 100644
              for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
              fh = CALL(s_swap, ResizeBuffers, 0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
              if (FAILED(fh)) { fprintf(stderr, "[rsx engine/d3d12] ResizeBuffers after full screen failed: 0x%08lX\n", (long)fh); return -1; }
-@@ -3162,6 +3248,12 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
+@@ -3162,6 +3262,12 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
                  CALL(s_dev, CreateRenderTargetView, s_backbuf[i], NULL, cpu_handle(s_backbuf_rtv_heap, s_rtv_step, i));
              }
              fprintf(stderr, "[RSX d3d12] exclusive full screen entered on the window thread\n");
@@ -2079,7 +2924,7 @@ index 3e6fb018..ced47535 100644
          } else {
              fprintf(stderr, "[rsx engine/d3d12] SetFullscreenState(TRUE) refused (0x%08lX); borderless instead\n", (long)fh);
              s_display = DISP_BORDERLESS;
-@@ -4212,6 +4304,7 @@ static int eng_level_hook(char* out, size_t n)
+@@ -4212,6 +4318,7 @@ static int eng_level_hook(char* out, size_t n)
  /* Writes the library out: at exit, and every 30 s while states are being added
   * (the game is usually ended by killing it, not by a clean exit). */
  static ULONGLONG s_pc_last_store;   /* tick of the last state stored */
@@ -2087,7 +2932,7 @@ index 3e6fb018..ced47535 100644
  static void eng_pc_save(int final)   /* 0: at most every 30 s, 1: at exit, 2: idle save (no throttle) */
  {
      if (!s_pc_lib || !s_pc_dirty) { if (final == 3) InterlockedExchange(&s_pc_saving, 0); return; }
-@@ -4248,10 +4341,10 @@ static void eng_pc_save(int final)   /* 0: at most every 30 s, 1: at exit, 2: id
+@@ -4248,10 +4355,10 @@ static void eng_pc_save(int final)   /* 0: at most every 30 s, 1: at exit, 2: id
              int w = fwrite(hd, sizeof hd, 1, f) == 1 && fwrite(ids, sizeof ids, 1, f) == 1 && fwrite(buf, 1, n, f) == n;
              w = (fclose(f) == 0) && w;
              if (w) { remove(lp); rename(tp, lp); } else remove(tp);
@@ -2100,7 +2945,7 @@ index 3e6fb018..ced47535 100644
          }
      }
      free(buf);
-@@ -4291,26 +4384,53 @@ static u64 eng_pso_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d)
+@@ -4291,26 +4398,53 @@ static u64 eng_pso_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d)
  
  /* CreateGraphicsPipelineState through the library: a hit costs a load, a miss
   * the driver compile and a store. */
@@ -2159,7 +3004,51 @@ index 3e6fb018..ced47535 100644
      }
      return hr;
  }
-@@ -7414,12 +7534,20 @@ static void eng_fullscreen_restore(void)
+@@ -4808,8 +4942,11 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
+     RSX_B2P_LEAVE();
+     return v;
+ }
++volatile int g_rsx_trilinear;   /* the settings menu's Trilinear filtering: mips blended on every mipped texture (anisotropic does already) */
+ static int eng_sampler_slot_impl(const rsx_be_sampler_desc* d, int aniso_ok)
+ {
++    rsx_be_sampler_desc tri;
++    if (g_rsx_trilinear && aniso_ok && d->min_linear && d->mip_present && !d->mip_linear) { tri = *d; tri.mip_linear = 1; d = &tri; }
+     aniso_ok = aniso_ok && g_eng_aniso_on && eng_aniso() > 1 && d->min_linear && d->mag_linear && d->mip_present;
+     const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
+                   | ((u64)d->mip_linear << 2) | ((u64)d->mip_present << 3)
+@@ -5057,7 +5194,7 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float
+     if (!w || !h) return;
+     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
+     { const int ks = eng_shadow_k(rsx_pass_cw(), rsx_pass_ch());
+-      if (ks > 1 && eng_obj_scaled(depth)) scf_rect(&x, &y, &w, &h, s_scale * (float)ks);
++      if (ks > 1) scf_rect(&x, &y, &w, &h, s_scale * (float)ks);   /* also at 1x internal: the map is ks times larger there too (only a quarter was cleared: a dark square under the caster) */
+       else if (eng_obj_scaled(depth)) {
+           /* 02/11 aa110: the depth of the horizontally stretched scene: a guest rect is x*scale*xx wide on the host (else the right quarter keeps stale depth and nothing passes the test there) */
+           const EngObj* zo = eng_owner(depth);
+@@ -7394,6 +7531,22 @@ static void eng_backbuf_rebuild(const char* why)
+     }
+     fprintf(stderr, "[RSX d3d12] back buffers rebuilt (%s)\n", why);
+ }
++/* menufix: the focus loss's leave, on the submit thread with the encode / present threads joined (no Present in flight, so
++ * DXGI's SetWindowPos inside SetFullscreenState is answered by a window thread that waits on nothing of ours but through
++ * eng_wait_serv). Then the window is minimized asynchronously, as the window thread did before. */
++static void eng_fullscreen_leave_now(void)
++{
++    InterlockedExchange(&s_fs_leave_req, 0);
++    if (!s_swap || s_headless) return;
++    eng_present_join();
++    BOOL fs_now = FALSE;
++    if (SUCCEEDED(CALL(s_swap, GetFullscreenState, &fs_now, NULL)) && fs_now) {
++        CALL(s_swap, SetFullscreenState, FALSE, NULL);
++        InterlockedExchange(&s_fs_left, 1);
++        fprintf(stderr, "[RSX d3d12] focus lost: left exclusive full screen\n");
++    }
++    ShowWindowAsync(s_hwnd, SW_MINIMIZE);
++}
+ /* After the window thread left exclusive full screen on a focus loss (07/11: every Present then failed with INVALID_CALL). */
+ static void eng_fullscreen_left(void)
+ {
+@@ -7414,12 +7567,20 @@ static void eng_fullscreen_restore(void)
      fence_wait(fence_signal());
      /* the window back to the whole screen first (asynchronous: this is not the window thread, which may be waiting for us) */
      SetWindowPos(s_hwnd, HWND_TOP, 0, 0, (int)s_win_w, (int)s_win_h, SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -2183,7 +3072,7 @@ index 3e6fb018..ced47535 100644
      eng_backbuf_rebuild("full screen");
  }
  
-@@ -7445,6 +7573,139 @@ static u32 eng_aa_target(u32 w, u32 h)
+@@ -7445,6 +7606,170 @@ static u32 eng_aa_target(u32 w, u32 h)
      return handle;
  }
  
@@ -2205,38 +3094,40 @@ index 3e6fb018..ced47535 100644
 +static volatile LONG s_photo_cap;        /* the target to read back after the submit (0: none) */
 +static int s_photo_cap_crop[4];
 +
-+static int eng_photo_ready(void)
++/* A pass over the finished frame with root constants: t0 the frame, b0 nconst values, s0 linear clamp, s1 point clamp.
++ * 1 when its root signature and pipeline are made. */
++static int eng_frame_pass_make(const char* hlsl, size_t len, const char* ps_entry, const char* what, UINT nconst,
++                               ID3D12RootSignature** rs, ID3D12PipelineState** pso)
 +{
-+    if (s_photo_pso) return 1;
-+    if (s_photo_tried) return 0;
-+    s_photo_tried = 1;
++    char nm[32];
 +    D3D12_DESCRIPTOR_RANGE r = {0};
 +    r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r.NumDescriptors = 1;
 +    D3D12_ROOT_PARAMETER p[2] = {0};
 +    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[0].DescriptorTable.NumDescriptorRanges = 1;
 +    p[0].DescriptorTable.pDescriptorRanges = &r; p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 +    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; p[1].Constants.ShaderRegister = 0;
-+    p[1].Constants.Num32BitValues = 32; p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-+    D3D12_STATIC_SAMPLER_DESC ss = {0};
-+    ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-+    ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-+    ss.MaxLOD = D3D12_FLOAT32_MAX; ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    p[1].Constants.Num32BitValues = nconst; p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_STATIC_SAMPLER_DESC ss[2] = {0};
++    ss[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++    ss[0].AddressU = ss[0].AddressV = ss[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    ss[0].MaxLOD = D3D12_FLOAT32_MAX; ss[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    ss[1] = ss[0]; ss[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT; ss[1].ShaderRegister = 1;
 +    D3D12_ROOT_SIGNATURE_DESC rd = {0};
-+    rd.NumParameters = 2; rd.pParameters = p; rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
++    rd.NumParameters = 2; rd.pParameters = p; rd.NumStaticSamplers = 2; rd.pStaticSamplers = ss;
 +    ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
 +    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
-+        fprintf(stderr, "[rsx engine/d3d12] photo root signature: %s\n", err ? (const char*)CALL0(err, GetBufferPointer) : "?");
++        fprintf(stderr, "[rsx engine/d3d12] %s root signature: %s\n", what, err ? (const char*)CALL0(err, GetBufferPointer) : "?");
 +        RELEASE(err); return 0;
 +    }
 +    HRESULT hr = CALL(s_dev, CreateRootSignature, 0, CALL0(sig, GetBufferPointer), CALL0(sig, GetBufferSize),
-+                      &IID_ID3D12RootSignature, (void**)&s_photo_rs);
++                      &IID_ID3D12RootSignature, (void**)rs);
 +    RELEASE(sig);
-+    if (FAILED(hr)) { fprintf(stderr, "[rsx engine/d3d12] photo root signature failed: 0x%08lX\n", (long)hr); return 0; }
-+    ID3DBlob* vs = eng_compile(kPhotoHLSL, sizeof kPhotoHLSL - 1, "vs_main", "vs_5_0", "photo vs");
-+    ID3DBlob* ps = eng_compile(kPhotoHLSL, sizeof kPhotoHLSL - 1, "ps_photo", "ps_5_0", "photo ps");
++    if (FAILED(hr)) { fprintf(stderr, "[rsx engine/d3d12] %s root signature failed: 0x%08lX\n", what, (long)hr); return 0; }
++    ID3DBlob* vs = (snprintf(nm, sizeof nm, "%s vs", what), eng_compile(hlsl, len, "vs_main", "vs_5_0", nm));
++    ID3DBlob* ps = (snprintf(nm, sizeof nm, "%s ps", what), eng_compile(hlsl, len, ps_entry, "ps_5_0", nm));
 +    if (vs && ps) {
 +        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
-+        pd.pRootSignature = s_photo_rs;
++        pd.pRootSignature = *rs;
 +        pd.VS.pShaderBytecode = CALL0(vs, GetBufferPointer); pd.VS.BytecodeLength = CALL0(vs, GetBufferSize);
 +        pd.PS.pShaderBytecode = CALL0(ps, GetBufferPointer); pd.PS.BytecodeLength = CALL0(ps, GetBufferSize);
 +        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -2246,13 +3137,37 @@ index 3e6fb018..ced47535 100644
 +        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 +        pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 +        pd.SampleDesc.Count = 1;
-+        hr = CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&s_photo_pso);
-+        if (FAILED(hr)) { s_photo_pso = NULL; fprintf(stderr, "[rsx engine/d3d12] photo pipeline failed: 0x%08lX\n", (long)hr); }
++        hr = CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)pso);
++        if (FAILED(hr)) { *pso = NULL; fprintf(stderr, "[rsx engine/d3d12] %s pipeline failed: 0x%08lX\n", what, (long)hr); }
 +    }
 +    RELEASE(vs); RELEASE(ps);
-+    if (!s_photo_pso) { RELEASE(s_photo_rs); return 0; }
-+    fprintf(stderr, "[rsx engine/d3d12] photo pass ready\n");
++    if (!*pso) { RELEASE(*rs); return 0; }
++    fprintf(stderr, "[rsx engine/d3d12] %s pass ready\n", what);
 +    return 1;
++}
++
++static int eng_photo_ready(void)
++{
++    if (s_photo_pso) return 1;
++    if (s_photo_tried) return 0;
++    s_photo_tried = 1;
++    return eng_frame_pass_make(kPhotoHLSL, sizeof kPhotoHLSL - 1, "ps_photo", "photo", 32, &s_photo_rs, &s_photo_pso);
++}
++
++/* The output pass (rsx_present_passes.h kOutHLSL): upscaling, sharpness and brightness of the settings menu, set live by
++ * the host. At their defaults the plain blit draws the window as before and nothing of this is made. */
++volatile int g_rsx_out_upscale;                                    /* 0 smooth (the plain blit), 1 sharp, 2 nearest */
++volatile float g_rsx_out_sharpness = 0.5f, g_rsx_out_gamma = 1.0f; /* 0..1; the brightness exponent, 1 = as drawn */
++static ID3D12RootSignature* s_out_rs;
++static ID3D12PipelineState* s_out_pso;
++static int s_out_tried;
++static int eng_out_ready(void)
++{
++    if (!g_rsx_out_upscale && g_rsx_out_gamma == 1.0f) return 0;
++    if (s_out_pso) return 1;
++    if (s_out_tried) return 0;
++    s_out_tried = 1;
++    return eng_frame_pass_make(kOutHLSL, sizeof kOutHLSL - 1, "ps_out", "output", 4, &s_out_rs, &s_out_pso);
 +}
 +
 +/* RACiT (QfB): the photo pass's pipeline is built by a worker as soon as the device is up, not on the frame photo mode
@@ -2299,21 +3214,26 @@ index 3e6fb018..ced47535 100644
 +    return handle;
 +}
 +
-+/* The pass: the frame (src_srv) through rsx_photo_pass.h into rtv, w x h. par: the 32 root constants. */
-+static void eng_photo_pass(D3D12_CPU_DESCRIPTOR_HANDLE rtv, u32 w, u32 h, D3D12_CPU_DESCRIPTOR_HANDLE src_srv, const float* par)
++/* Such a pass: the frame (src_srv) into rtv, w x h; or, with at_vp / at_rect, placed as eng_fullscreen_pass_at does. */
++static void eng_frame_pass(ID3D12RootSignature* rs, ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_HANDLE rtv, u32 w, u32 h,
++                           D3D12_CPU_DESCRIPTOR_HANDLE src_srv, const float* par, UINT npar, const float* at_vp, const int* at_rect)
 +{
 +    const D3D12_GPU_DESCRIPTOR_HANDLE tab = eng_srv_table(&src_srv, 1);   /* first: see eng_fullscreen_pass_at */
-+    CALL(s_list, SetGraphicsRootSignature, s_photo_rs);
++    CALL(s_list, SetGraphicsRootSignature, rs);
 +    CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
 +    D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
 +    D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
++    if (at_vp && at_rect) {
++        vp.TopLeftX = at_vp[0]; vp.TopLeftY = at_vp[1]; vp.Width = at_vp[2]; vp.Height = at_vp[3];
++        sc.left = at_rect[0]; sc.top = at_rect[1]; sc.right = at_rect[0] + at_rect[2]; sc.bottom = at_rect[1] + at_rect[3];
++    }
 +    CALL(s_list, RSSetViewports, 1, &vp);
 +    CALL(s_list, RSSetScissorRects, 1, &sc);
-+    CALL(s_list, SetPipelineState, s_photo_pso);
++    CALL(s_list, SetPipelineState, pso);
 +    CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 +    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 +    CALL(s_list, SetGraphicsRootDescriptorTable, 0, tab);
-+    CALL(s_list, SetGraphicsRoot32BitConstants, 1, 32, par, 0);
++    CALL(s_list, SetGraphicsRoot32BitConstants, 1, npar, par, 0);
 +    CALL(s_list, DrawInstanced, 3, 1, 0, 0);
 +    /* the blit after it is a helper pass: its root signature again */
 +    CALL(s_list, SetGraphicsRootSignature, s_helper_rootsig);
@@ -2323,16 +3243,18 @@ index 3e6fb018..ced47535 100644
  /* ---- RSX_ENCODE_THREAD=1: the frame's command list is recorded on a thread of its own -------------------
   *
   * The walker produces the records of frame N (s_rec) while the encode thread records frame N-1 from the
-@@ -7662,7 +7923,7 @@ static void eng_submit_impl(u32 present_surface, int wait)
+@@ -7661,8 +7986,9 @@ static void eng_submit_impl(u32 present_surface, int wait)
+     if (present_surface) { s_last_present_surface = present_surface; s_last_present_tick = GetTickCount64(); }
      if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
      if (!s_ready) { ENG_JOIN("not_ready"); eng_rec_reset(); s_rt_mark = ~0u; eng_stage_submitted(0); s_vis_npending = 0; return; }
++    if (s_fs_leave_req && present_surface) { ENG_JOIN("fs_leave"); eng_fullscreen_leave_now(); }
      if (s_fs_left && present_surface) { ENG_JOIN("fs_left"); eng_fullscreen_left(); }
 -    if (s_fs_restore && present_surface) { ENG_JOIN("fs_restore"); eng_fullscreen_restore(); }
 +    if (s_fs_restore && present_surface && (!s_fs_retries || GetTickCount64() >= s_fs_retry_ms)) { ENG_JOIN("fs_restore"); eng_fullscreen_restore(); }
      eng_lanes_flatten();   /* RSX_LANES: the block lists become s_rec */
      if (!s_rec_count && !present_surface) return;
      double pt = pw_on() ? pw_t() : 0.0;
-@@ -7745,6 +8006,31 @@ static void eng_exec_frame(u32 present_surface, int wait, u32 seq, const EngReco
+@@ -7745,6 +8071,31 @@ static void eng_exec_frame(u32 present_surface, int wait, u32 seq, const EngReco
                      src = ao; shown = aa;
                  }
              }
@@ -2351,7 +3273,7 @@ index 3e6fb018..ced47535 100644
 +                        res_transition(po->res, &po->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
 +                        res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 +                        bar_flush();
-+                        eng_photo_pass(obj_rtv(ph_t), src->w, src->h, obj_srv(shown), par);
++                        eng_frame_pass(s_photo_rs, s_photo_pso, obj_rtv(ph_t), src->w, src->h, obj_srv(shown), par, 32, NULL, NULL);
 +                        res_transition(po->res, &po->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 +                        src = po; shown = ph_t; ph_on = 1;
 +                        if (s_photo.take && s_photo.take()) {
@@ -2364,8 +3286,14 @@ index 3e6fb018..ced47535 100644
              D3D12_RESOURCE_STATES st = before;
              res_transition(dst, &st, D3D12_RESOURCE_STATE_RENDER_TARGET);
              res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-@@ -7760,8 +8046,17 @@ static void eng_exec_frame(u32 present_surface, int wait, u32 seq, const EngReco
+@@ -7758,10 +8109,23 @@ static void eng_exec_frame(u32 present_surface, int wait, u32 seq, const EngReco
+                 const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                 CALL(s_list, ClearRenderTargetView, rtv, black, 0, NULL);
              }
++            if (!s_headless && eng_out_ready()) {
++                const float op[4] = { (float)g_rsx_out_upscale, g_rsx_out_sharpness, g_rsx_out_gamma, 0.0f };
++                eng_frame_pass(s_out_rs, s_out_pso, rtv, s_win_w, s_win_h, obj_srv(shown), op, 4, lvp, lrect);
++            } else
              eng_fullscreen_pass_at(s_present_pso && !s_headless ? s_present_pso : s_blit_pso, rtv, s_win_w, s_win_h,
                                     obj_srv(shown), s_headless ? NULL : lvp, s_headless ? NULL : lrect);
 -            if (windowed && s_overlay.render)   /* the port's overlay, over the finished frame */
@@ -2383,7 +3311,7 @@ index 3e6fb018..ced47535 100644
              if (windowed) res_transition(dst, &st, D3D12_RESOURCE_STATE_PRESENT);
              else s_offscreen_state = st;
              bar_flush();
-@@ -8033,7 +8328,7 @@ static u64 eng_px_bytes(DXGI_FORMAT f)
+@@ -8033,7 +8397,7 @@ static u64 eng_px_bytes(DXGI_FORMAT f)
      case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R32G32_FLOAT: case ENG_DEPTH_FMT:
      case ENG_DEPTH_RES_FMT: return 8;
      case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
@@ -2392,7 +3320,7 @@ index 3e6fb018..ced47535 100644
      default: return 4;
      }
  }
-@@ -8269,6 +8564,32 @@ static void eng_present(void* user, u32 surface)
+@@ -8269,6 +8633,32 @@ static void eng_present(void* user, u32 surface)
            s_stat_tex = s_stat_rt = s_stat_snap = s_stat_snap_reused = s_stat_buf = 0; } }
      if (!eng_owner(surface)) { eng_submit(0, 0); return; }
      eng_submit(surface, 0);
@@ -2425,13 +3353,14 @@ index 3e6fb018..ced47535 100644
      /* The frame grab shows what was presented: after FXAA when it is on. */
      eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : surface);
      s_pres_n++;
-@@ -8331,7 +8652,9 @@ static void eng_release_device(void)
+@@ -8331,7 +8721,10 @@ static void eng_release_device(void)
      if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
      RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);
      RELEASE(s_null_tex); RELEASE(s_blit_pso); RELEASE(s_depth_pso); RELEASE(s_depth_pack_pso);
 -    RELEASE(s_present_pso); RELEASE(s_fxaa_pso);
 +    for (int i = 0; i < 2000 && InterlockedCompareExchange(&s_photo_build, 1, 1) == 1; i++) Sleep(1);   /* its worker */
 +    RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_photo_pso); RELEASE(s_photo_rs); s_photo_tried = 0;
++    RELEASE(s_out_pso); RELEASE(s_out_rs); s_out_tried = 0;
 +    InterlockedExchange(&s_photo_build, 0);
      RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
      RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
@@ -2471,7 +3400,7 @@ index 054eadcb..d1028f00 100644
  /* Test hooks, as the Metal backend's. */
  u32  rsx_d3d12_engine_debug_color(void);
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index 8b5045c0..d8bbfdd6 100644
+index 8b5045c0..df72ac2b 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -2682,6 +2682,28 @@ static rsx_be_format eng_texfmt(rsx_texfmt f)
@@ -2513,7 +3442,52 @@ index 8b5045c0..d8bbfdd6 100644
  static int eng_ui_vs(u64 h)
  {
      static int init;
-@@ -3129,7 +3154,9 @@ static u32 eng_texture_upload_impl(u32 location, u32 offset, u32 fmt, u32 w, u32
+@@ -2942,6 +2967,10 @@ static void present_fit(float a, float x, float y, float w, float h, float r[4])
+     r[1] = y + (h - r[3]) * 0.5f;
+ }
+ 
++/* The settings menu's live levers (RACiT, QfB): rows cut off the top and bottom of the frame (-1 = read
++ * RSX_CROP_BARS), and the frame stretched over the whole window. */
++volatile int g_rsx_crop_bars = -1, g_rsx_present_stretch;
++
+ int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
+ {
+     vp[0] = vp[1] = 0.0f; vp[2] = (float)ww; vp[3] = (float)wh;
+@@ -2949,6 +2978,16 @@ int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
+     if (!fw || !fh || !ww || !wh) return 0;
+     const float fa = (float)fw / (float)fh, wa = (float)ww / (float)wh;
+     s_window_aspect = wa;
++    if (g_rsx_crop_bars < 0) { const char* e = getenv("RSX_CROP_BARS"); g_rsx_crop_bars = e ? atoi(e) : 0; }
++    const int crop = g_rsx_crop_bars > 60 ? 0 : g_rsx_crop_bars;
++    if (g_rsx_present_stretch) {   /* the whole window, whatever its shape (Aspect ratio: Stretch to window) */
++        if (crop > 0 && !s_layout_video && !(fa > 1.80f && fa < 1.84f)) {
++            const float cy = (float)crop / 720.0f;
++            vp[3] = (float)wh / (1.0f - 2.0f * cy); vp[1] = -cy * vp[3];
++            return 1;
++        }
++        return 0;
++    }
+     /* The screen: the shape the player has, in the middle of the window. */
+     const float sa = s_screen_aspect > 0.0f ? s_screen_aspect : wa;
+     float scr[4];
+@@ -2995,11 +3034,12 @@ int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
+      * the bottom of the frame and stretches the rest to the screen (n=8: no bars in the game; 2.3% taller picture). Default 0 = off.
+      * A movie keeps its own picture. */
+     int cropped = 0;
+-    { static int crop = -1;
+-      if (crop < 0) { const char* e = getenv("RSX_CROP_BARS"); crop = e ? atoi(e) : 0; if (crop < 0 || crop > 60) crop = 0; }
++    {
+       if (crop > 0 && !vid && ca == fa) {
+-          const float cy = (float)fh * (float)crop / 720.0f;
+-          pic[1] += cy; pic[3] -= 2.0f * cy;
++          if (fa > 1.80f && fa < 1.84f)   /* the 1280x704 picture itself was handed over: the bars are the fit's, so fill 16:9 with it */
++              present_fit(16.0f / 9.0f, scr[0], scr[1], scr[2], scr[3], dst);
++          else { const float cy = (float)fh * (float)crop / 720.0f; pic[1] += cy; pic[3] -= 2.0f * cy; }
++          k = dst[2] / pic[2];
+           ky = dst[3] / pic[3]; cropped = 1; } }
+     vp[0] = dst[0] - pic[0] * k; vp[1] = dst[1] - pic[1] * ky;
+     vp[2] = (float)fw * k; vp[3] = (float)fh * ky;
+@@ -3129,7 +3169,9 @@ static u32 eng_texture_upload_impl(u32 location, u32 offset, u32 fmt, u32 w, u32
      BEACON_WAIT("tex_create");
      LANE->cnt_texup++;
      V2CTX(offset, (location << 16) | fmt);
@@ -2524,7 +3498,24 @@ index 8b5045c0..d8bbfdd6 100644
                                              w, h, nlv, faces, remap, fmt);
      BEACON_POP();
      s_fstat.tex_create_ms += eng_now_ms() - t_create;
-@@ -4195,8 +4222,40 @@ static void eng_pipe_start_workers_locked(void)
+@@ -3409,13 +3451,14 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+  * bias, SET_TEXTURE_FILTER [12:0] (signed 4.8, as RPCS3 decodes it), is applied
+  * from 26/10 together with the user's RSX_TEX_LOD_BIAS (tod.ini, default 0;
+  * negative = sharper); only on a sampler that reads mips. */
++volatile float g_rsx_tex_lod_bias = 1e9f;   /* 1e9: read RSX_TEX_LOD_BIAS; the settings menu sets it live */
+ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0, u32 border,
+                                rsx_be_sampler_desc* out)
+ {
+     out->border_argb = border;
+-    { static float user = 1e9f;
++    { float user = g_rsx_tex_lod_bias;
+       if (user > 1e8f) { const char* e = getenv("RSX_TEX_LOD_BIAS"); user = e && *e ? (float)atof(e) : 0.0f;
+-                         if (user < -4.0f) user = -4.0f; if (user > 4.0f) user = 4.0f; }
++                         if (user < -4.0f) user = -4.0f; if (user > 4.0f) user = 4.0f; g_rsx_tex_lod_bias = user; }
+       int raw = (int)(filter & 0x1FFFu); if (raw & 0x1000) raw -= 0x2000;   /* signed 13 bit, 1/256 */
+       float b = (float)raw / 256.0f + user;
+       if (b < -7.5f) b = -7.5f; if (b > 7.5f) b = 7.5f;
+@@ -4195,8 +4238,40 @@ static void eng_pipe_start_workers_locked(void)
   * effects at once had waited 8 ms apiece, 300 ms in one frame.
   * Called with s_pj_mu held; the wait releases it. */
  static double s_pj_waited_ms;     /* waited on the walker since the last present */
@@ -2565,7 +3556,7 @@ index 8b5045c0..d8bbfdd6 100644
      static long wait_ms = -1;
      static u32 budget_frame;
      static long left_us;
-@@ -6685,7 +6744,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -6685,7 +6760,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          }
          RSX_B2P_ENTER(B2P_TEXSLOT); RSX_B2P_ADD(B2C_TEXSLOT, 1);
          { WP2_BEGIN(_w48);
@@ -2574,7 +3565,7 @@ index 8b5045c0..d8bbfdd6 100644
                                         t.width, t.height, t.mipmaps, t.pitch,
                                         (int)t.cubemap, t.remap & 0xFFFFu);
          WP2_END(_w48, 48); }
-@@ -7460,6 +7519,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -7460,6 +7535,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
      const u32 pipeline = eng_pipeline_get(&layout, &rs, rt_fmt,
                                            n_targets, &pipeline_is_fixed);
      if (!pipeline) { s_dstat.drop_pipeline++; eng_draw_trace("DROP-pipeline", prim, indexed, n_draw, 0, tex_mask); return; }
@@ -2583,7 +3574,7 @@ index 8b5045c0..d8bbfdd6 100644
      WP_MARK(2);   /* pipeline lookup */
      RSX_B2P_SET(B2P_IDX);
      /* RSX_SURF_DUMP_AT_FP=<hash>: the first time (from RSX_SURF_DUMP_FROM) a
-@@ -8734,6 +8795,10 @@ static void eng_present_impl(u32 buffer_id)
+@@ -8734,6 +8811,10 @@ static void eng_present_impl(u32 buffer_id)
            last = now;
            if (now - win_start >= 5.0 && n) {
                const double span = now - win_start;
@@ -2594,7 +3585,7 @@ index 8b5045c0..d8bbfdd6 100644
                fprintf(stderr, "[frametime] t=%.0fs %.1f fps, mean %.1f ms, worst %.1f ms, %u of %u frames over 34 ms",
                        now - first, n / span, span * 1000.0 / n, worst, slow, n);
                /* The texture write-watch's work in the window, when it runs. */
-@@ -8742,9 +8807,12 @@ static void eng_present_impl(u32 buffer_id)
+@@ -8742,9 +8823,12 @@ static void eng_present_impl(u32 buffer_id)
                    static unsigned long long s0;
                    uint64_t f = 0, pp = 0;          /* vm_watch_stats takes uint64_t: unsigned long on Linux */
                    vm_watch_stats(&f, &pp);
@@ -2610,7 +3601,7 @@ index 8b5045c0..d8bbfdd6 100644
                }
                fputc('\n', stderr);
                win_start = now; worst = 0.0; n = 0; slow = 0;
-@@ -8939,7 +9007,24 @@ static void eng_query_method(u32 m, u32 arg)
+@@ -8939,7 +9023,24 @@ static void eng_query_method(u32 m, u32 arg)
           * flickered out for single frames. Finish the GPU work up to here and
           * deliver the counts before the fence lands. RSX_QUERY_NOSYNC=1 off. */
          if (g_rsx_query_nosync < 0) g_rsx_query_nosync = getenv("RSX_QUERY_NOSYNC") ? 1 : 0;
@@ -3098,6 +4089,73 @@ index 8294859f..9a987c0e 100644
          k = (long long)ceil(0.8 * ratio - 1e-9);
          if (k < 1) k = 1;
          if (k > 8) { vb_case(3, "refresh far from the wanted rate: fixed timer", 1.0 / d, 0); s_vb.unlocked_calls++; s_vb.next_j = 0; return 0; }
+diff --git a/libs/video/rsx_present_passes.h b/libs/video/rsx_present_passes.h
+index 36677bfb..1758154b 100644
+--- a/libs/video/rsx_present_passes.h
++++ b/libs/video/rsx_present_passes.h
+@@ -14,6 +14,62 @@
+  * pixel is on an edge; the edge's direction and its two ends along it are
+  * searched for; the pixel is re-sampled across the edge by how far it sits
+  * from the nearer end, and blended for sub-pixel aliasing. */
++/* The output pass (RACiT, 2026-12-21): ACiT's presentation pass (rsx_vulkan_backend.c k_pp_ps) for this engine, used
++ * instead of ps_blit_area only when one of its options is on. par: x 0 smooth, 1 sharp (Catmull-Rom in five
++ * bilinear taps, then a contrast-adaptive sharpen that backs off where the picture is already contrasty), 2 nearest;
++ * y the sharpness 0..1; z the brightness exponent. Scaling down it averages as ps_blit_area does. */
++static const char kOutHLSL[] =
++    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
++    "VSOut vs_main(uint vid : SV_VertexID) {\n"
++    "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
++    "    VSOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
++    "}\n"
++    "Texture2D<float4> src : register(t0);\n"
++    "SamplerState smp : register(s0);\n"
++    "SamplerState pnt : register(s1);\n"
++    "cbuffer PC : register(b0) { float4 par; };\n"
++    "float3 tap(float2 uv) { return src.SampleLevel(smp, uv, 0).rgb; }\n"
++    "float3 area(float2 uv, float2 d, float2 fp) {\n"
++    "    int nx = clamp((int)ceil(fp.x - 0.01), 1, 4), ny = clamp((int)ceil(fp.y - 0.01), 1, 4);\n"
++    "    float3 acc = 0;\n"
++    "    for (int y = 0; y < ny; y++)\n"
++    "        for (int x = 0; x < nx; x++)\n"
++    "            acc += tap(uv + (float2(x + 0.5, y + 0.5) / float2(nx, ny) - 0.5) * d);\n"
++    "    return acc / (float)(nx * ny);\n"
++    "}\n"
++    "float3 bicubic(float2 uv, float2 sz, float2 px) {\n"
++    "    float2 p = uv * sz - 0.5, f = frac(p), tc = (floor(p) + 0.5) * px;\n"
++    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
++    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
++    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
++    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
++    "    float2 w12 = w1 + w2, t0 = tc - px, t3 = tc + 2.0 * px, t12 = tc + (w2 / w12) * px;\n"
++    "    float3 c = tap(float2(t12.x, t0.y)) * (w12.x * w0.y) + tap(float2(t0.x, t12.y)) * (w0.x * w12.y)\n"
++    "             + tap(t12) * (w12.x * w12.y) + tap(float2(t3.x, t12.y)) * (w3.x * w12.y)\n"
++    "             + tap(float2(t12.x, t3.y)) * (w12.x * w3.y);\n"
++    "    return c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);\n"
++    "}\n"
++    "float3 sharpen(float2 uv, float3 c, float2 t) {\n"
++    "    float3 n = tap(uv + float2(0.0, -t.y)), s = tap(uv + float2(0.0, t.y));\n"
++    "    float3 e = tap(uv + float2(t.x, 0.0)), w = tap(uv + float2(-t.x, 0.0));\n"
++    "    float3 mn = min(c, min(min(n, s), min(e, w))), mx = max(c, max(max(n, s), max(e, w)));\n"
++    "    float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));\n"
++    "    float3 wt = amp * (-1.0 / lerp(8.0, 4.5, par.y));\n"
++    "    return saturate((c + (n + s + e + w) * wt) / (1.0 + 4.0 * wt));\n"
++    "}\n"
++    "float4 ps_out(VSOut i) : SV_Target {\n"
++    "    uint w, h; src.GetDimensions(w, h);\n"
++    "    float2 sz = float2(w, h), px = 1.0 / sz;\n"
++    "    float2 d = float2(ddx(i.uv.x), ddy(i.uv.y)), fp = abs(d) * sz;\n"
++    "    bool down = fp.x > 1.25 || fp.y > 1.25;\n"
++    "    float3 c;\n"
++    "    if (par.x > 1.5) c = src.SampleLevel(pnt, i.uv, 0).rgb;\n"
++    "    else {\n"
++    "        c = down ? area(i.uv, d, fp) : par.x > 0.5 ? saturate(bicubic(i.uv, sz, px)) : tap(i.uv);\n"
++    "        if (par.x > 0.5) c = sharpen(i.uv, c, max(px, abs(d)));\n"
++    "    }\n"
++    "    return float4(pow(saturate(c), par.z), 1.0);\n"
++    "}\n";
+ static const char kPresentHLSL[] =
+     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+     "VSOut vs_main(uint vid : SV_VertexID) {\n"
 diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
 index e6038b81..c71ad0db 100644
 --- a/libs/video/rsx_vp_decompiler.c
@@ -3528,7 +4586,7 @@ index e5b318f4..4093192b 100644
          const long long stuck = now_ms - since;
          if (stuck < wd_ms || now_ms - nat_move_t < wd_ms || (last_rec && now_ms - last_rec < wd_gap)) continue;
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 540d74f3..3eaeffcf 100644
+index 540d74f3..def9a631 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -24,6 +24,9 @@ int64_t ps3_guest_ticks(int64_t host_ticks);   /* sys_timer.c: the decrementer s
@@ -3541,7 +4599,17 @@ index 540d74f3..3eaeffcf 100644
  /* Plain setjmp/longjmp save and restore the signal mask on macOS -- a system
   * call each, on every SPURS job. Nothing in the SPU runtime touches the mask. */
  #ifndef _WIN32
-@@ -227,8 +230,18 @@ void spu_dbg_e60(spu_context* ctx)
+@@ -180,6 +183,9 @@ void (*g_spu_out_mbox_hook)(uint32_t group_id, uint32_t spu_id,
+  * stream is, so the only evidence is the DMA that writes it. NULL until
+  * installed, so a title with no SPU-built FIFO pays nothing. */
+ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
++/* cellAudio: every SPU PUT, with its LS address, so the mixer knows which port blocks the game has
++ * FINISHED (ToD/QfB write each block in 1-3 draft passes before the final one). NULL = unused. */
++void (*g_audio_put_hook)(uint32_t ea, uint32_t lsa, uint32_t size) = 0;
+ /* rissa127: called BEFORE an SPU PUT lands (ea, LS source, size); SPU_COLL_RING=2 compares the native log at the ticket's last PUT */
+ void (*g_spu_ring_preput)(uint32_t ea, const uint8_t* src, uint32_t size) = 0;
+ 
+@@ -227,8 +233,18 @@ void spu_dbg_e60(spu_context* ctx)
   * host SPU thread (longjmp to spu_run_with_halt) so the job stops AT the stop,
   * with ctx->status + the outbound mailbox value available for the dispatcher to
   * service. Env YDKJ_STOP_NOHALT restores the old (looping) behavior for A/B. */
@@ -3560,7 +4628,7 @@ index 540d74f3..3eaeffcf 100644
      /* A lifted `stop` sets status and RETURNS to its caller -- for a SPURS
       * policy this is stop-and-signal: it returns up into the kernel/policy
       * service loop, which continues (i.e. the SPU "resumes" past the stop). That
-@@ -1160,6 +1173,7 @@ static __attribute__((noinline)) void spu_r35_fast_init(void)
+@@ -1160,6 +1176,7 @@ static __attribute__((noinline)) void spu_r35_fast_init(void)
  extern int g_ctw_on; static void spu_colltab_check(spu_context* ctx, const char* where); static void ctw_note(spu_context* ctx, uint32_t channel, uint32_t v);
  void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
  {
@@ -3568,7 +4636,7 @@ index 540d74f3..3eaeffcf 100644
      R35C(R35_WRCH);
      if (__builtin_expect(g_r35_on, 0)) { if (channel == MFC_Cmd) g_r35c[R35_WRCH_CMD]++; else if (channel == MFC_WrTagMask) g_r35c[R35_WRCH_TAGM]++; else if (channel == MFC_WrTagUpdate) g_r35c[R35_WRCH_TAGU]++; else g_r35c[R35_WRCH_OTH]++; }
      spu_abort_poll(ctx);
-@@ -1494,6 +1508,32 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+@@ -1494,6 +1511,32 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
          if (s_spin_raw < 0) { const char* e = getenv("SPU_CHWAIT_SPIN_RAW_US"); s_spin_raw = e ? atoi(e) : 0; if (s_spin_raw < 0) s_spin_raw = 0; }
          const int raw_coll = s_spin_raw > 0 && (ctx->image_id == 110 || ctx->image_id == 111);
          const int spin_us = s_spin_us > 0 ? s_spin_us : (raw_coll ? s_spin_raw : 0);
@@ -3601,7 +4669,7 @@ index 540d74f3..3eaeffcf 100644
          if (spin_us > 0) {
              LARGE_INTEGER q0, q, fq; QueryPerformanceCounter(&q0); QueryPerformanceFrequency(&fq);
              const long long lim = (long long)spin_us * fq.QuadPart / 1000000;
-@@ -1555,6 +1595,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+@@ -1555,6 +1598,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
   * ===========================================================================*/
  u128 spu_rdch(spu_context* ctx, uint32_t channel)
  {
@@ -3609,7 +4677,7 @@ index 540d74f3..3eaeffcf 100644
      R35C(R35_RDCH);
      spu_abort_poll(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-@@ -1659,6 +1700,7 @@ int spu_raw_stop_fast(void)
+@@ -1659,6 +1703,7 @@ int spu_raw_stop_fast(void)
  
  uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
  {
@@ -3617,7 +4685,7 @@ index 540d74f3..3eaeffcf 100644
      if (__builtin_expect(s_abort_any, 0) && spu_raw_stop_fast()) spu_abort_poll(ctx);
      /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
       * with the pc each SPU is sitting at.
-@@ -3355,9 +3397,16 @@ void spu_indirect_branch(spu_context* ctx);
+@@ -3355,9 +3400,16 @@ void spu_indirect_branch(spu_context* ctx);
   *   2nd (bisl at 0x2D98.., link 0x2DC0):        target r82 = LS[0x6D30 + 4*idx]   (same idx, table shifted by 4 entries)
   * and the compare is on the MASKED register: a bisl masks the target to 256 KB, the lifted code keeps the raw word, so a wild table
   * word with high bits (r16 = 0x00xx136BE-like, read from LS beyond the 11-word table) used to make r16 != pc and the net was skipped. */
@@ -3636,7 +4704,7 @@ index 540d74f3..3eaeffcf 100644
  static int spu_collnet_guard(spu_context* ctx);
  #define SPU_IB_SPECIAL(ctx, pc) \
      (__builtin_expect((ctx)->irq_saved | s_task_elf_count | s_task_entry_count | g_spu_stack_reset_count | \
-@@ -3485,6 +3534,7 @@ static volatile long s_ibv_ok, s_ibv_bad, s_ibv_nopeek;
+@@ -3485,6 +3537,7 @@ static volatile long s_ibv_ok, s_ibv_bad, s_ibv_nopeek;
  void spu_indirect_branch(spu_context* ctx)
  {
      R35C(R35_IB);
@@ -3644,7 +4712,7 @@ index 540d74f3..3eaeffcf 100644
      if (__builtin_expect(s_ib_fast != 1, 0)) {
          SPU_IB_TAIL(spu_ib_cold(ctx));
      }
-@@ -3522,7 +3572,7 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3522,7 +3575,7 @@ void spu_indirect_branch(spu_context* ctx)
   * re-read has to recover it, mode 1: straight to the empty handler) to exercise the path without waiting for the race. */
  SPU_THREAD_LOCAL uint32_t g_collnet_rec_ea;
  volatile long g_coll_get_retry, g_coll_get_calls;
@@ -3653,7 +4721,7 @@ index 540d74f3..3eaeffcf 100644
  /* 0x28A8: rotqbyi r42,10 puts record bytes 10..13 in the preferred word and `and 0xFFFF` keeps the LOW halfword = bytes 12,13 (NOT 10,11:
   * the first version of this net looked at the wrong halfword, so it never saw a bad index) */
  static inline uint32_t collnet_idx(const uint8_t* rec) { return ((uint32_t)rec[12] << 8) | rec[13]; }
-@@ -3537,8 +3587,8 @@ static int spu_collnet_guard(spu_context* ctx)
+@@ -3537,8 +3590,8 @@ static int spu_collnet_guard(spu_context* ctx)
      }
      if (!s_on) return 0;
      /* which of the two dispatches: 1st (link 0x28E0, r16, table 0x6D20, idx 0..10) or 2nd (link 0x2DC0, r82, table 0x6D30 = entries 4.., idx 0..6) */
@@ -3664,7 +4732,7 @@ index 540d74f3..3eaeffcf 100644
      uint8_t* rec = &ctx->ls[0x23000];
      if (g_ctw_on != 0) spu_colltab_check(ctx, "dispatch guard");
      uint32_t idx = collnet_idx(rec);
-@@ -3587,7 +3637,7 @@ static int spu_collnet_guard(spu_context* ctx)
+@@ -3587,7 +3640,7 @@ static int spu_collnet_guard(spu_context* ctx)
      if (second && idx_bad) fixed = 0;
      if (nb <= 1000) {
          fprintf(stderr, "[coll-net] img=%d %s dispatch idx=0x%04X target 0x%05X (reg raw 0x%08X) does not match the table (#%ld, %s, %s) rec_ea=0x%08X rereads=%d -> %s\n",
@@ -3673,7 +4741,7 @@ index 540d74f3..3eaeffcf 100644
                  idx_bad ? "LS index wild" : "LS index ok, register stale/wild", rea, rereads,
                  fixed ? "dispatching the right handler" : "empty handler (return to link)");
          if (nb <= 8) {
-@@ -3799,7 +3849,7 @@ void spu_indirect_branch_full(spu_context* ctx)
+@@ -3799,7 +3852,7 @@ void spu_indirect_branch_full(spu_context* ctx)
                      uint32_t mypr = PMR8(sea + 0xB00 + cur * 0x20 + 0x18 + lane);
                      /* SPURS_PM_STARVE_MS=<n> (default 0 = off): a workload pinned to THIS lane only (priority nonzero on no other lane) and
                       * LOWER than ours is starved while a shared higher-priority job holds the lane (ToD 07/11 Sargasso: wid 11 prio 7 on all
@@ -3682,7 +4750,7 @@ index 540d74f3..3eaeffcf 100644
                       * only the anim watchdog moved it, one command per second). After n ms of this run the poll yields to it anyway. */
                      static int s_starve_ms = -1;
                      if (s_starve_ms < 0) { const char* e = getenv("SPURS_PM_STARVE_MS"); s_starve_ms = e ? atoi(e) : 0; if (s_starve_ms < 0) s_starve_ms = 0; }
-@@ -4062,13 +4112,13 @@ void spu_indirect_branch_full(spu_context* ctx)
+@@ -4062,13 +4115,13 @@ void spu_indirect_branch_full(spu_context* ctx)
           * spu_collnet_guard) that still ends on a pc with no lifted code (a wild table word, not only LS 0) is
           * an empty handler too. SPU_COLLNET=0 keeps the stop. */
          const uint32_t cn_link = ctx->gpr[0]._u32[0] & SPU_LS_MASK;   /* 0x28E0 = 1st dispatch, 0x2DC0 = 2nd */
@@ -3698,7 +4766,7 @@ index 540d74f3..3eaeffcf 100644
                      ctw_hex("[colltab]   table at this event:", &ctx->ls[0x6D20]);
                      fprintf(stderr, "[colltab]   target pc=0x%05X idx word=0x%04X\n", p0, ((uint32_t)ctx->ls[0x2300C] << 8) | ctx->ls[0x2300D]);
                      fprintf(stderr, "[colltab]   registers whose preferred word == target:");
-@@ -4733,4 +4783,37 @@ void spu_hle_note_get(spu_context* spu, uint32_t ea, uint32_t lsa, uint32_t size
+@@ -4733,4 +4786,37 @@ void spu_hle_note_get(spu_context* spu, uint32_t ea, uint32_t lsa, uint32_t size
  
  #ifdef __cplusplus
  }
@@ -4025,6 +5093,46 @@ index d854662c..7c7a0670 100644
      _mm_setcsr(csr); g_spu_rz = rz;
      if (rc == 0) { s_t_pro += (double)l->q_pro * 1e9 / (double)fq.QuadPart; s_t_111 += (double)l->q_111 * 1e9 / (double)fq.QuadPart; { uint32_t e = l->n_entries; __atomic_fetch_add(&s_ent_hist[e == 0 ? 0 : e <= 2 ? 1 : e <= 4 ? 2 : e <= 8 ? 3 : e <= 16 ? 4 : e <= 32 ? 5 : e <= 64 ? 6 : 7], 1, __ATOMIC_RELAXED); } s_nw_sum += l->nw; s_t_get += (double)l->q_get * 1e9 / (double)fq.QuadPart; s_n_get += l->n_get; s_b_get += l->b_get; s_n_lsget += l->n_ls_get; }
      if (rc == 0) { s_ns_native += (double)(q1.QuadPart - q0.QuadPart) * 1e9 / (double)fq.QuadPart; __atomic_fetch_add(&s_ns_n, 1, __ATOMIC_RELAXED); }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 418439e3..41702571 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -765,6 +765,8 @@ static inline int mfc_do_transfer_slow(spu_context* spu, uint32_t lsa, uint64_t
+          * find the pushbuffer; NULL for every title that does not. */
+         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
++        { extern void (*g_audio_put_hook)(uint32_t ea, uint32_t lsa, uint32_t size);   /* cellAudio: finished port blocks */
++          if (g_audio_put_hook) g_audio_put_hook((uint32_t)ea, lsa, size); }
+         /* Bink sync-area watch (armed by the PPU barrier probe): log SPU PUTs
+          * that touch the per-SPU lane counters. */
+         { extern uint32_t g_barrier_sync_watch;
+@@ -941,6 +943,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t
+               if (mfc_coh_reserved(a)) { spu_lockline_lock(); spu_coh_notify_write_except(a, spu); spu_lockline_unlock(); }
+               if (a == a1) break; }
+           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
++        { extern void (*g_audio_put_hook)(uint32_t ea, uint32_t lsa, uint32_t size);   /* cellAudio: finished port blocks */
++          if (g_audio_put_hook) g_audio_put_hook((uint32_t)ea, lsa, size); }
+         return 0;
+     }
+     if (is_get) {
+@@ -989,6 +993,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t
+         }
+         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
++        { extern void (*g_audio_put_hook)(uint32_t ea, uint32_t lsa, uint32_t size);   /* cellAudio: finished port blocks */
++          if (g_audio_put_hook) g_audio_put_hook((uint32_t)ea, lsa, size); }
+     } else if (is_put) {
+         extern int  spu_coh_is_reserved(uint32_t);
+         extern void spu_coh_notify_write_except(uint32_t, const void*);
+@@ -1022,6 +1028,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t
+         }
+         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
++        { extern void (*g_audio_put_hook)(uint32_t ea, uint32_t lsa, uint32_t size);   /* cellAudio: finished port blocks */
++          if (g_audio_put_hook) g_audio_put_hook((uint32_t)ea, lsa, size); }
+     } else {
+         return MFC_FAST_NA;   /* neither GET nor PUT family */
+     }
 diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
 index 2a79de1a..3dc46e5b 100644
 --- a/runtime/spu/spu_raw.c

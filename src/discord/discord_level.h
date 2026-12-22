@@ -1,11 +1,6 @@
-/* What the Discord status says right now, derived from the running game (guest memory). */
+/* What the Discord status says right now, derived from the running game. */
 #pragma once
-
-struct TodPresence {
-    const char* details;    /* "Metropolis, Kerwan"; nullptr when the level is not known */
-    const char* state;      /* "Playing", "In the menu"; nullptr when not known */
-    bool operator==(const TodPresence& o) const;
-};
+#include "racit_presence.h"
 
 /* Called from the Discord thread only. Static strings; never blocks, never takes a game lock. */
-TodPresence tod_discord_presence();
+presence::Status tod_discord_status();

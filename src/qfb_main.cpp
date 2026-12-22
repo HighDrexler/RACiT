@@ -30,7 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include "settings.h"                    /* qfb.ini (the shared .ini loader of the ToD port) */
-#define QFB_VERSION "0.1.8"
+#define QFB_VERSION "0.1.10"
 
 #ifdef _WIN32
 #include <timeapi.h>                     /* timeBeginPeriod */
@@ -63,6 +63,7 @@ void     ppu_recomp_register(void);           /* generated: lifted table -> addr
 void     ppu_hle_init(void);                  /* firmware import NID -> HLE handler */
 void     cellGame_init_from_paramsfo(const char* sfo_path);   /* libs/system/cellGame.c */
 void     tod_input_init(void);                /* src/input/host_input.cpp */
+void     tod_prompts_init(void);              /* src/patches/prompts.cpp */
 void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initialize_tls, ...) */
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
 void     lv2_init_syscalls(void);             /* the lv2 syscall table */
@@ -1478,6 +1479,7 @@ int main(int argc, char** argv)
 
     { extern void ps3_sampler_start(void); ps3_sampler_start(); }   /* PS3_SAMPLE=<ms> guest sampling profiler (no-op unless set) */
     tod_input_init();        /* keyboard + TOD_INPUT_SCRIPT into port 0 (src/input/host_input.cpp) */
+    tod_prompts_init();      /* 2026-12-20: button prompts in the pad's glyphs, R1/R2 swapped with DualSense Plus "Fire on R2" */
     g_ps3_guest_caller = harness_guest_caller;
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
 

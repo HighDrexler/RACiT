@@ -170,7 +170,8 @@ if(PORT_ENABLE_SPU)
                     continue()
                 endif()
                 set(_out "${CMAKE_BINARY_DIR}/gen/rz109/${_img}/spu_recomp.c")
-                if(NOT EXISTS "${_out}" OR "${_src}" IS_NEWER_THAN "${_out}" OR "${CMAKE_CURRENT_SOURCE_DIR}/tools/rz109_apply.py" IS_NEWER_THAN "${_out}")
+                if(NOT EXISTS "${_out}" OR "${_src}" IS_NEWER_THAN "${_out}" OR "${CMAKE_CURRENT_SOURCE_DIR}/tools/rz109_apply.py" IS_NEWER_THAN "${_out}"
+                   OR "${CMAKE_CURRENT_SOURCE_DIR}/tools/anim_fast_apply.py" IS_NEWER_THAN "${_out}")
                     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/gen/rz109/${_img}")
                     execute_process(COMMAND "${TOD_PYTHON}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/rz109_apply.py" "${_src}" "${_out}"
                                     RESULT_VARIABLE _rz_rc OUTPUT_QUIET ERROR_QUIET)
@@ -178,6 +179,14 @@ if(PORT_ENABLE_SPU)
                         message(WARNING "rz109: ${_img} failed (${_rz_rc}); the exact path is used")
                         file(REMOVE "${_out}")
                         continue()
+                    endif()
+                    # the animation job's 16-bit copy / blend loops, native (ANIM_FAST=0 at run time = the lifted loops)
+                    if(EXISTS "${_out}")
+                        execute_process(COMMAND "${TOD_PYTHON}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/anim_fast_apply.py" "${_out}"
+                                        RESULT_VARIABLE _rz_rc OUTPUT_QUIET)
+                        if(NOT _rz_rc EQUAL 0)
+                            message(FATAL_ERROR "anim_fast: ${_img} failed (${_rz_rc})")
+                        endif()
                     endif()
                 endif()
                 if(NOT EXISTS "${_out}")   # nothing to bracket in this module: the original is used
@@ -228,6 +237,8 @@ set(PORT_SOURCES
     src/ui/qfb_ui.cpp                # RACiT's Settings menu (ACiT's rsx_host_ui) on the D3D12 window
     src/ui/racit/rsx_host_ui.c       # QfB's copy of ACiT's menu
     src/ui/racit/rsx_photo.c         # QfB's copy of ACiT's photo mode
+    src/patches/prompts.cpp          # button prompts in the pad's own glyphs + the R1/R2 swap of "Fire on R2" (ToD's; QfB's
+                                     # button atlas font1/font.tp record 5 and the HUD tabs are byte-identical to ToD's)
 )
 
 add_executable(${PROJECT_NAME}
@@ -324,6 +335,23 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# Button-prompt atlases (src/res/prompts) as arrays in gen/prompts_data.h, for src/patches/prompts.cpp (as rac-tod).
+set(_prompt_h "/* Generated from src/res/prompts by CMakeLists.txt. */\n")
+foreach(_set IN ITEMS ps4 ps5 xbox switch keyboard)
+    set(_png "${CMAKE_CURRENT_SOURCE_DIR}/src/res/prompts/${_set}.png")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_png}")
+    file(READ "${_png}" _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    string(APPEND _prompt_h "static const unsigned char kPromptPng_${_set}[] = {${_bytes}};\n")
+endforeach()
+foreach(_set IN ITEMS ps4 ps5 xbox switch)   # RACiT 12/20: the HUD's pad pictures (tools/pad_pictures.py)
+    set(_png "${CMAKE_CURRENT_SOURCE_DIR}/src/res/prompts/pads_${_set}.png")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_png}")
+    file(READ "${_png}" _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    string(APPEND _prompt_h "static const unsigned char kPadsPng_${_set}[] = {${_bytes}};\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gen/prompts_data.h" CONTENT "${_prompt_h}" @ONLY)
 # zlib (vcpkg zlib:x64-windows, already a runtime dependency) decodes the PNGs.
 find_package(ZLIB REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE ZLIB::ZLIB)
