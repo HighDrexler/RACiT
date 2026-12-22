@@ -130,6 +130,20 @@ to A Crack in Time's addresses and must never run on this lift.
    nexus_photo_lens / nexus_photo_view run just before each build, so photo
    mode's free camera replaces the game's for that frame and the game's own
    cameras keep running underneath. Both do nothing while photo mode is off.
+13. spin-hint (2026-12-19): the Cell's "or r31,r31,r31"
+   (lower this hardware thread's priority, inside a busy-wait) lifts to the no-op
+   rg_31 = rg_31 | rg_31; the job-sync module's flag polls (func_0058F424 ..
+   func_00594A18, 16-96 hints a pass) spun with nothing given back: ~6.5% of the
+   main thread on six slowed cores. Each run of the hint becomes one
+   ppu_spin_hint() (runtime ppu_loader.cpp: a pause, a yield every 256th call).
+   Every file, not keyed by function. PPU_SPIN_HINT=0 makes the call a no-op.
+
+14. zp-late (2026-12-21): the main thread stood ~5 ms a frame in heavy scenes in
+   func_00611568, polling (usleep 30) for the last of the previous frame's
+   visibility reports. The game's own time-out exit (after 1 s) leaves the ready
+   bit clear, and its three users then take the last known answer; the patch
+   takes that exit after a short wait, one frame in a row at most.
+   nexus_zp_late (stubs.cpp); NEXUS_ZP_LATE=0 turns it off.
 """
 import re
 import glob
@@ -631,6 +645,82 @@ def photo_patch(files):
     return done
 
 
+# 13. spin-hint: see the docstring. A run of the hint, one line each, becomes one call.
+SH_MARK = "/* NEXUS-PATCH spin-hint */"
+SH_DECL = 'extern "C" void ppu_spin_hint(void); ' + SH_MARK
+SH_LINES = ("rg_31 = rg_31 | rg_31;", "ctx->gpr[31] = ctx->gpr[31] | ctx->gpr[31];")   # after / before the locals pass
+
+
+def spin_hint_patch(files):
+    done = []
+    for path in files:
+        s = io.open(path, encoding="utf-8", errors="surrogateescape", newline="").read()
+        if not any(x in s for x in SH_LINES):
+            if SH_DECL in s:
+                done.append("%s (spin-hint, already patched)" % os.path.basename(path))
+            continue
+        nl = "\r\n" if "\r\n" in s else "\n"
+        lines = s.split(nl)
+        out, runs, k = [], 0, 0
+        while k < len(lines):
+            if lines[k].strip() in SH_LINES:
+                indent = lines[k][:len(lines[k]) - len(lines[k].lstrip())]
+                n = 0
+                while k < len(lines) and lines[k].strip() in SH_LINES:
+                    n += 1
+                    k += 1
+                out.append("%sppu_spin_hint(); /* NEXUS-PATCH spin-hint x%d */" % (indent, n))
+                runs += 1
+                continue
+            out.append(lines[k])
+            k += 1
+        s = nl.join(out)
+        if SH_DECL not in s:
+            at = s.index(nl, s.index('#include "ppu_recomp.h"')) + len(nl)
+            s = s[:at] + SH_DECL + nl + s[at:]
+        io.open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(s)
+        done.append("%s (spin-hint x%d)" % (os.path.basename(path), runs))
+    return done
+
+
+# 14. zp-late: see the docstring. At the head of the report poll's sleep loop; the
+#     exit is the loop's own time-out (loc_006116E4: the ready bit stays clear).
+ZL_MARK = "/* NEXUS-PATCH zp-late */"
+ZL_DECL = 'extern "C" int nexus_zp_late(uint32_t view, uint32_t report); ' + ZL_MARK
+
+
+def zp_late_patch(files):
+    done = []
+    for path in files:
+        s = io.open(path, encoding="utf-8", errors="surrogateescape", newline="").read()
+        nl = "\r\n" if "\r\n" in s else "\n"
+        lab = nl + "loc_00611630:" + nl
+        if lab not in s:
+            continue
+        name = os.path.basename(path)
+        if ZL_MARK in s:
+            done.append("%s (zp-late, already patched)" % name)
+            continue
+        n = 0
+        at = s.find(lab)
+        while at >= 0:
+            body = s[s.rindex(nl + "void func_", 0, at):s.index(nl + "}" + nl, at)]
+            if "loc_006116E4:" not in body or "0x4C1 << 16" not in body:
+                sys.exit("patch_lift_nexus: %s: the report poll at loc_00611630 has another shape" % path)
+            reg = "(uint32_t)rg_%d" if "uint64_t rg_1 = ctx->gpr[1]" in body[:4000] else "(uint32_t)ctx->gpr[%d]"
+            line = "        if (nexus_zp_late(%s, %s)) goto loc_006116E4; %s" % (reg % 29, reg % 27, ZL_MARK)
+            s = s[:at + len(lab)] + line + nl + s[at + len(lab):]
+            n += 1
+            at = s.find(lab, at + len(lab))
+        inc = s.index(nl, s.index('#include "ppu_recomp.h"')) + len(nl)
+        s = s[:inc] + ZL_DECL + nl + s[inc:]
+        io.open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(s)
+        done.append("%s (zp-late x%d)" % (name, n))
+    if not done:
+        sys.exit("patch_lift_nexus: zp-late: loc_00611630 not found")
+    return done
+
+
 def main():
     recomp = sys.argv[1]
     files = sorted(glob.glob(os.path.join(recomp, "ppu_recomp_*.cpp")))
@@ -667,6 +757,8 @@ def main():
     done += install_diag_patch(files)
     done += gpu_idle_patch(files)
     done += photo_patch(files)
+    done += spin_hint_patch(files)
+    done += zp_late_patch(files)
     print("patch_lift_nexus: " + ", ".join(done))
 
 

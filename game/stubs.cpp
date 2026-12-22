@@ -11,7 +11,7 @@
  * Lua hooks, movie/cutscene skips, the camera sliders, the collision-record
  * coherence hooks, frame-wait hooks, skins, bonuses, cheats, level fixes and the
  * bolt-trophy rule. Each comes back from RACiT once its Nexus function is found
- * (docs/dev/HANDOFF.md). Never copy an ACiT func_ address in here: in this
+ * Never copy an ACiT func_ address in here: in this
  * executable it is some other function.
  */
 
@@ -430,4 +430,69 @@ extern "C" uint32_t nexus_gpu_idle_get(uint32_t ctrl, uint32_t snap)
         if (!(++spins & 255u)) std::this_thread::yield();
     }
     return get;
+}
+
+/* ---------------------------------------------------------------------------
+ * Visibility counts that are not in yet (patch_lift_nexus.py zp-late).
+ *
+ * At the start of a view's build the game reads the last frame's visibility
+ * tests, and func_00611568 polls the last one's timer until it is in (up to
+ * 1 s). On a PS3 it always is. Here the picture can still be on its way through
+ * the render threads: in heavy scenes the main thread stood here ~5 ms a frame.
+ * The game has its own answer for a read that failed: the group's "ready" bit
+ * stays clear, and all three users of the counts then fill them from what was
+ * last known (func_006E483C from each object's hidden bit, func_0068E8B8 from
+ * its visible bit, func_0062134C from the zones in view). So after a short wait
+ * this leaves through that door, at most NEXUS_ZP_LATE frames in a row (0 =
+ * always wait, as before): the next frame then waits for a real answer, and an
+ * object coming out from behind a wall is at most that many frames later.
+ * NEXUS_ZP_LATE_US = how long to wait first.
+ * OFF by default (2026-12-22): moving through Yerek on six slowed cores, 0 against
+ * 1 frame, ABBA: 18.4 -> 20.1 ms a frame in play, both runs slower. */
+extern "C" void ppu_gcm_pump(void) __attribute__((weak));
+extern "C" int nexus_zp_late(uint32_t view, uint32_t report)
+{
+    static int max_run = -1, cap_us;
+    if (max_run < 0) {
+        const char* e = getenv("NEXUS_ZP_LATE");
+        const char* u = getenv("NEXUS_ZP_LATE_US");
+        cap_us = u ? atoi(u) : 300;
+        max_run = e ? atoi(e) : 0;
+        if (max_run < 0) max_run = 0;
+    }
+    if (!max_run || view >= 4u) return 0;
+    static uint32_t last_late[4], run[4];
+    static unsigned long long n_late, n_slow, next_say;
+    const uint32_t frame = nx_rd32(0x00F745DCu);        /* the game's frame count, [0xF74540 + 0x9C] */
+    const uint32_t r = last_late[view] + 1u == frame ? run[view] : 0u;
+    const unsigned long long t0 = ps3_qpc_us();
+    static uint32_t slow_frame;
+    if (r >= (uint32_t)max_run) {                       /* the game's own wait */
+        if (slow_frame != frame) { slow_frame = frame; n_slow++; }
+        return 0;
+    }
+    for (unsigned long long pumped = t0;;) {
+        uint64_t stamp;
+        memcpy(&stamp, vm_base + report, 8);
+        if (stamp) return 0;
+        const unsigned long long now = ps3_qpc_us();
+        if (now - t0 >= (unsigned long long)cap_us) break;
+        if (now - pumped >= 20u) { pumped = now; if (ppu_gcm_pump) ppu_gcm_pump(); }
+        for (int i = 0; i < 16; i++) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+    }
+    last_late[view] = frame;
+    run[view] = r + 1u;
+    n_late++;
+    if (t0 >= next_say) {
+        if (next_say) fprintf(stderr, "[nexus] visibility counts late: %llu frames went on with the last answer, %llu waited\n", n_late, n_slow);
+        next_say = t0 + 10000000ull;
+        n_late = n_slow = 0;
+    }
+    return 1;
 }

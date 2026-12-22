@@ -209,8 +209,10 @@ static void photo_tick(ppu_context* ctx)
 }
 
 /* func_00758134 / func_00758138, before the projection is built from mgr+0x2B80. */
+extern "C" void nexus_cheats_tick(ppu_context* ctx);   /* cheats.cpp: same thread, every frame in a level */
 extern "C" void nexus_photo_lens(ppu_context* ctx)
 {
+    nexus_cheats_tick(ctx);
     if (!rsx_photo_enabled()) return;
     const uint32_t mgr = (uint32_t)ctx->gpr[31];
     {   const unsigned long long now = ps3_qpc_us(), last = s_lens_us.exchange(now, std::memory_order_relaxed);

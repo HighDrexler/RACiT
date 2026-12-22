@@ -57,7 +57,36 @@ set(PS3RECOMP_RSX_VULKAN   ON  CACHE BOOL "" FORCE)
 set(PS3RECOMP_WIN_USE_SDL2 ON  CACHE BOOL "" FORCE)
 set(PS3RECOMP_BUILD_TESTS  OFF CACHE BOOL "" FORCE)
 set(PS3RECOMP_DIR "${RACACIT_ROOT}/tools/ps3recomp")
-set(RECOMP_DIR "${RACACIT_ROOT}/game/src/recomp" CACHE PATH "" FORCE)
+# NEXUS_RECOMP_DIR: another lift for a test build (ppu_regs.py --poison).
+set(NEXUS_RECOMP_DIR "${RACACIT_ROOT}/game/src/recomp" CACHE PATH "Folder of the lifted PPU code")
+set(RECOMP_DIR "${NEXUS_RECOMP_DIR}" CACHE PATH "" FORCE)
 set(SPU_DIR    "${RACACIT_ROOT}/game/spu"        CACHE PATH "" FORCE)
 set(PS3RECOMP_VULKAN_INCLUDE_DIR "${NEXUS_VKHDR_DIR}/include" CACHE PATH "" FORCE)
+
+# ---- profile-guided build --------------------------
+# NEXUS_PGO_GEN=ON: a training build. It counts how often each block runs and writes the counts to
+# NEXUS_PGO_FILE (game/pgo_rt.c); scripts/dev/pgo_merge.py makes the profile from them.
+# NEXUS_PGO_PROFILE: the profile the normal build is laid out by. It holds function names, block
+# hashes and counts only. A function whose code changed since is built without it. pgso off: code the
+# training runs never reached is still built for speed.
+option(NEXUS_PGO_GEN "Training build: count the blocks that run" OFF)
+set(_prof "")
+if(EXISTS "${RACACIT_ROOT}/game/pgo/nexus.profdata")
+    set(_prof "${RACACIT_ROOT}/game/pgo/nexus.profdata")
+endif()
+set(NEXUS_PGO_PROFILE "${_prof}" CACHE FILEPATH "Profile for the build (empty: none)")
+if(NOT MSVC AND NEXUS_PGO_GEN)
+    add_compile_options(-fprofile-generate "SHELL:-mllvm -disable-vp=true")
+elseif(NOT MSVC AND NEXUS_PGO_PROFILE)
+    add_compile_options("-fprofile-use=${NEXUS_PGO_PROFILE}" "SHELL:-mllvm -pgso=false"
+        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+    # The profile is no file ninja knows of: its hash on the command line rebuilds what depends on it.
+    file(MD5 "${NEXUS_PGO_PROFILE}" _prof_id)
+    add_compile_definitions(NEXUS_PGO_ID=${_prof_id})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NEXUS_PGO_PROFILE}")
+endif()
 add_subdirectory("${RACACIT_ROOT}/game" "${CMAKE_BINARY_DIR}/game")
+if(NEXUS_PGO_GEN)
+    target_sources(NexusRecomp PRIVATE "${RACACIT_ROOT}/game/pgo_rt.c")
+    set_source_files_properties("${RACACIT_ROOT}/game/pgo_rt.c" TARGET_DIRECTORY NexusRecomp PROPERTIES COMPILE_OPTIONS "-fno-profile-generate")
+endif()

@@ -21,7 +21,7 @@
 #     NEXUS_SPU_SUB=0 skips the sub-module lift.
 #   - A re-lift moves chunk boundaries and forces a full rebuild. After a lifter
 #     fix, lift into a scratch folder and use scripts/dev/splice_relift.py to
-#     replace only the functions that changed, then run scripts/dev/ppu_locals.py
+#     replace only the functions that changed, then run scripts/dev/ppu_regs.py
 #     over the changed files (it converts only the spliced functions).
 #
 # Heavy: the PPU lift and the compile take a long time and a lot of RAM. The
@@ -77,13 +77,15 @@ PS3RECOMP_CHUNK_LINES=${PS3RECOMP_CHUNK_LINES:-100000} $PY "$PS3R/tools/ppu_lift
 # keyed to ACiT addresses and is never run on this lift.
 $PY "$ROOT/scripts/patch_lift_nexus.py" "$RECOMP"
 
-# Registers in locals (2026-12-09): each lifted function
-# keeps r0-r31, f0-f31, CR, XER and CTR in C locals, written back to ctx around
-# calls, syscalls, hand patches and returns. Slow-setup frame -3.5%. Runs after
-# the patches (they match the plain lift's text); a second pass changes
-# nothing, so run it again after splice_relift.py. PPU_LOCALS=0: the plain lift.
+# Registers in locals: ppu_regs.py reads the whole lift and keeps each function's
+# guest registers in C locals, handing over only what a callee or caller needs.
+# Runs after the patches (they match the plain lift's text). PPU_LOCALS=0: the
+# plain lift.
 if [ "${PPU_LOCALS:-1}" != 0 ]; then
-  for f in "$RECOMP"/ppu_recomp_*.cpp; do $PY "$ROOT/scripts/dev/ppu_locals.py" "$f" "$f" > /dev/null; done
+  rm -rf "$RECOMP.regs"
+  $PY "$ROOT/scripts/dev/ppu_regs.py" "$RECOMP" "$RECOMP.regs" --jobs "${JOBS:-4}"
+  cp "$RECOMP.regs"/* "$RECOMP"/
+  rm -rf "$RECOMP.regs"
 fi
 
 echo "== 4/4 SPU images"

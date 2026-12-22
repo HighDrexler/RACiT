@@ -229,6 +229,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     discord_rpc.cpp
     button_prompts.cpp
     photo_mode.cpp
+    cheats.cpp
     ${LIBSRE_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -420,6 +421,17 @@ set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_RE
 # ...without a per-access test for the GCM control page: main() sets
 # ppu_inl_clip_hole, so ppu_run's window already ends below it.
 set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_INL_NO_HOLE)
+# ...and with the short gate (PPU_FASTMEM, ppu_recomp.h): a constant window top and one byte-map
+# test per store. Windows only: it needs the whole guest space backed. OFF: the gate
+# with every diagnostic (read watches).
+option(NEXUS_FASTMEM "Short guest-memory gate in the lifted code (Windows)" ON)
+if(WIN32 AND NOT MSVC AND NEXUS_FASTMEM)
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_FASTMEM)
+    set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS NEXUS_FASTMEM)
+    if(NOT RACACIT_CPU_COMPAT)      # every CPU with AVX2 has MOVBE: the byte swap and the load in one
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-mmovbe")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Install

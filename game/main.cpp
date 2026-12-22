@@ -102,6 +102,7 @@ int      racit_mods_crash_note(char* buf, int cap);
 void     ps3_load_prx_modules(void);
 void     racacit_register_language(void);     /* stubs.cpp: RACACIT_LANGUAGE */
 void     racacit_register_trophies(void);     /* stubs.cpp: the bolt trophies' tiers */
+void     nexus_cheats_register(void);         /* cheats.cpp */
 
 extern const char* ppu_vfs_root;              /* host dir the PS3 mount points map into */
 
@@ -655,7 +656,7 @@ static DWORD WINAPI frame_clock(LPVOID)
         /* Stall watch: no guest flip request for 5 s once the game is up
          * (300 flips) logs every guest thread's stack -- where the title is
          * stuck, from the owner's own log. Seen: the idle title screen
-         * sometimes stops before its attract movie (HANDOFF, v35). At most
+         * sometimes stops before its attract movie. At most
          * 3 dumps a run, one per stall. RACACIT_STALL_DUMP=0 = off. */
         { static int s_on = -1; static ULONGLONG s_t; static unsigned s_last, s_dumps; static ULONGLONG s_since;
           static ULONGLONG s_boot_t0; static int s_boot_dumped;
@@ -848,6 +849,7 @@ static void derive_vfs_root(const char* eboot)
  * the same directories ppu_fs/sys_fs resolve to. */
 extern "C" void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path);
 extern "C" void vm_diag_refresh(void);   /* ppu_loader.cpp: guest-memory fast path gate */
+extern "C" int ppu_fastmem;                /* ppu_loader.cpp: the lifted code uses the store map */
 extern "C" int ppu_inl_clip_hole;          /* ppu_loader.cpp: window ends below the GCM page */
 static void map_cellfs_devices(void)
 {
@@ -1708,6 +1710,9 @@ int main(int argc, char** argv)
         /* The lifted code is built with PPU_INL_NO_HOLE (game/CMakeLists.txt):
          * ppu_run ends its inline memory window below that page instead. */
         ppu_inl_clip_hole = 1;
+#ifdef NEXUS_FASTMEM
+        ppu_fastmem = 1;
+#endif
     }
 
     uint32_t entry = ppu_load_elf(argv[1]);
@@ -1743,6 +1748,7 @@ int main(int argc, char** argv)
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     racacit_register_language();   /* RACACIT_LANGUAGE: over the runtime's system-language answer */
     racacit_register_trophies();   /* a higher bolt trophy brings the lower ones */
+    nexus_cheats_register();       /* cheats.cpp: RACACIT_CHEATS menu, NEXUS_GOD test switch */
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */
