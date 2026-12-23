@@ -260,6 +260,10 @@ target_sources(${PROJECT_NAME} PRIVATE
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+# LunaSDK mods (luna_compat.cpp): Windows code mods only.
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE luna_compat.cpp luna_sprx.cpp luna_prx.cpp luna_ppu.cpp)
+endif()
 # Every hook on the lift. The lift is generated once and patched by patch-lift
 # (rust/racit-lift), so a lift patched before a hook was added would build without
 # it. Before the game compiles, check-lift-hooks (rust/racit-lift, which reads the

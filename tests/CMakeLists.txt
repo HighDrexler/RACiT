@@ -11,3 +11,12 @@ add_test(NAME desktop_mouse COMMAND desktop_mouse_test)
 add_executable(game_data_check_test game_data_check_test.cpp ../game/game_data_check.cpp)
 target_compile_features(game_data_check_test PRIVATE cxx_std_17)
 add_test(NAME game_data_check COMMAND game_data_check_test)
+# LunaSDK's loader API; the interpreter takes ppu_vmx.h from the runtime (scripts/setup_windows.sh fetches it).
+set(RACIT_PPU_INC ${CMAKE_CURRENT_SOURCE_DIR}/../tools/ps3recomp/runtime/ppu)
+if(WIN32 AND EXISTS ${RACIT_PPU_INC}/ppu_vmx.h)
+    add_executable(luna_compat_test luna_compat_test.cpp ../game/luna_compat.cpp ../game/luna_sprx.cpp
+        ../game/luna_prx.cpp ../game/luna_ppu.cpp)
+    target_include_directories(luna_compat_test PRIVATE ../game ${RACIT_PPU_INC})
+    target_compile_features(luna_compat_test PRIVATE cxx_std_20)
+    add_test(NAME luna_compat COMMAND luna_compat_test)
+endif()

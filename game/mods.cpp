@@ -16,6 +16,10 @@
  * and the code after the entry's 2 bytes is the game's own function, which is
  * what the innermost hook calls as its original. Chains: the newest hook is
  * the target; it is handed the previous target as its original.
+ *
+ * LunaSDK mods (github.com/VELD-Dev/LunaSDK) are PS3 modules (.sprx), or DLLs
+ * that export module_start instead of racit_mod_init: luna_compat.cpp gives
+ * them LunaSDK's loader API on top of these hooks.
  */
 #ifdef _WIN32
 #include <windows.h>
@@ -31,9 +35,15 @@
 
 #include "ppu_recomp.h"
 #include "racit_mod.h"
+#include "luna_host.h"
 
 extern uint8_t* vm_base;
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);   /* ppu_loader.cpp: a tail call left for the caller */
 uint32_t racit_current_level();   /* discord_rpc.cpp */
+extern "C" void racit_luna_init(const racit_api* api, racit_mod* owner, const LunaEngine* engine);   /* luna_compat.cpp */
+extern "C" int racit_luna_load(racit_mod* rm, const char* id, const char* dll_dir, void* module_start);
+extern "C" int racit_luna_load_sprx(racit_mod* rm, const char* id, const char* dir, const char* path);
+extern "C" int racit_luna_crash_note(char* buf, int cap);
 
 static_assert(offsetof(racit_ppu, fpr) == offsetof(ppu_context, fpr), "racit_ppu layout");
 static_assert(offsetof(racit_ppu, vr)  == offsetof(ppu_context, vr),  "racit_ppu layout");
@@ -215,6 +225,44 @@ int api_on_level(racit_mod* self, void (*cb)(uint32_t, uint32_t, void*), void* u
 uint32_t api_current_level(void) { return racit_current_level(); }
 
 racit_api g_api;
+racit_mod g_luna_owner;   /* holds the RACiT hook of every function LunaSDK mods hook */
+
+/* A function's entry, through its hooks: how a mod calls a game function. */
+racit_func entry_of(uint32_t a)
+{
+    auto it = g_funcs.find(a);
+    return it == g_funcs.end() ? NULL : it->second;
+}
+
+/* What the LunaSDK layer needs of the game (luna_host.h). */
+void drain(racit_ppu* c)
+{
+    while (g_trampoline_fn) { void (*fn)(void*) = g_trampoline_fn; g_trampoline_fn = 0; fn(c); }
+}
+void luna_syscall(racit_ppu* c) { lv2_syscall((ppu_context*)c); }
+
+/* Guest memory for PS3 mods: a range nothing else uses, above the raw SPUs
+ * (0xE0000000) and the GCM window (main.cpp: 0xE0100000, 16 MB). */
+uint32_t luna_guest_alloc(uint32_t size)
+{
+    static uint32_t next = 0xE8000000u;
+    const uint32_t end = 0xEC000000u;
+    if (!size || size > end - next) return 0;
+    size = (size + 0xFFFFu) & ~0xFFFFu;
+    if (size > end - next || !VirtualAlloc(vm_base + next, size, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    const uint32_t a = next;
+    next += size;
+    return a;
+}
+
+bool is_ps3_module(const std::string& path)
+{
+    const size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string e = path.substr(dot);
+    for (char& ch : e) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    return e == ".sprx" || e == ".prx";
+}
 
 void drop_mod_locked(racit_mod* m)
 {
@@ -282,6 +330,9 @@ extern "C" void racit_mods_load(void)
     g_api.hook = api_hook; g_api.unhook = api_unhook; g_api.find_function = api_find_function;
     g_api.guest_base = vm_base; g_api.guest_valid = api_guest_valid;
     g_api.on_frame = api_on_frame; g_api.on_level = api_on_level; g_api.current_level = api_current_level;
+    g_luna_owner.id = "lunasdk";
+    const LunaEngine engine = { entry_of, drain, luna_guest_alloc, luna_syscall };
+    racit_luna_init(&g_api, &g_luna_owner, &engine);
 
     /* Highest priority first in the list; load the other way round. */
     std::vector<racit_mod*> order;
@@ -301,6 +352,19 @@ extern "C" void racit_mods_load(void)
     }
 
     for (racit_mod* m : order) {
+        if (is_ps3_module(m->dll)) {
+            { std::lock_guard<std::mutex> lk(g_mu); g_mods.push_back(m); }
+            /* The launcher looks for "(LunaSDK, PS3 module)" in this program (Store::runs_ps3_mods). */
+            glog("%s: loading %s (LunaSDK, PS3 module)", m->id.c_str(), m->dll.c_str());
+            if (racit_luna_load_sprx(m, m->id.c_str(), m->dir.c_str(), m->dll.c_str()) != 0) {
+                glog("%s: not loaded", m->id.c_str());
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_mods.pop_back();   /* m itself stays: the LunaSDK layer logs through it */
+                continue;
+            }
+            m->alive = true;
+            continue;
+        }
         /* The mod's folder is searched for its own dependencies. */
         m->h = LoadLibraryExW(widen(m->dll).c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (!m->h) { glog("%s: could not load %s (error %lu)", m->id.c_str(), m->dll.c_str(), GetLastError()); delete m; continue; }
@@ -308,8 +372,23 @@ extern "C" void racit_mods_load(void)
         typedef int (*InitFn)(const racit_api*, racit_mod*);
         VerFn ver = (VerFn)(void*)GetProcAddress(m->h, "racit_mod_api_version");
         InitFn init = (InitFn)(void*)GetProcAddress(m->h, "racit_mod_init");
+        void* luna_start = (void*)GetProcAddress(m->h, "module_start");
+        if ((!ver || !init) && luna_start) {
+            /* A LunaSDK mod: its hooks belong to g_luna_owner, its log lines to it. */
+            { std::lock_guard<std::mutex> lk(g_mu); g_mods.push_back(m); }
+            glog("%s: loading %s (LunaSDK)", m->id.c_str(), m->dll.c_str());
+            const int rc = racit_luna_load(m, m->id.c_str(), m->dir.c_str(), luna_start);
+            if (rc != 0) {
+                glog("%s: module_start returned %d -- unloaded", m->id.c_str(), rc);
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_mods.pop_back();
+                FreeLibrary(m->h); delete m; continue;
+            }
+            m->alive = true;
+            continue;
+        }
         if (!ver || !init) {
-            glog("%s: %s exports no racit_mod_api_version / racit_mod_init -- not a RACiT mod", m->id.c_str(), m->dll.c_str());
+            glog("%s: %s exports no racit_mod_api_version / racit_mod_init (or LunaSDK's module_start) -- not a code mod", m->id.c_str(), m->dll.c_str());
             FreeLibrary(m->h); delete m; continue;
         }
         const uint32_t want = ver();
@@ -370,6 +449,7 @@ extern "C" int racit_mods_crash_note(char* buf, int cap)
             if (h.mod == m && n < cap) n += snprintf(buf + n, cap - n, "%s0x%08X", k++ ? "," : " (hooks ", kv.first);
         if (k && n < cap) n += snprintf(buf + n, cap - n, ")");
     }
+    if (n < cap - 1) n += racit_luna_crash_note(buf + n, cap - n);
     return n < cap ? n : cap - 1;
 }
 #else
