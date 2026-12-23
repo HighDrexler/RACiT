@@ -685,7 +685,16 @@ double Json::num(const std::string& k, double def) const
 namespace {
 struct JP {
     const char* p; const char* e; std::string err;
-    void ws() { while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++; }
+    // Comments too, and below a comma before } or ]: people write mod.json by hand, and LunaSDK allows both.
+    void ws() {
+        for (;;) {
+            while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+            if (e - p < 2 || *p != '/') return;
+            if (p[1] == '/') { while (p < e && *p != '\n') p++; }
+            else if (p[1] == '*') { p += 2; while (e - p >= 2 && !(*p == '*' && p[1] == '/')) p++; p = e - p >= 2 ? p + 2 : e; }
+            else return;
+        }
+    }
     bool lit(const char* s) { size_t n = strlen(s); if ((size_t)(e - p) >= n && !memcmp(p, s, n)) { p += n; return true; } return false; }
     bool str(std::string& out) {
         if (p >= e || *p != '"') return false;
@@ -721,6 +730,7 @@ struct JP {
             if (p < e && *p == '}') { p++; return true; }
             for (;;) {
                 ws(); std::string k;
+                if (p < e && *p == '}' && !v.o.empty()) { p++; return true; }
                 if (!str(k)) { err = "expected a key"; return false; }
                 ws(); if (p >= e || *p != ':') { err = "expected ':'"; return false; } p++;
                 if (!val(v.o[k], depth + 1)) return false;
@@ -733,6 +743,8 @@ struct JP {
             p++; v.type = Json::Arr; ws();
             if (p < e && *p == ']') { p++; return true; }
             for (;;) {
+                ws();
+                if (p < e && *p == ']' && !v.a.empty()) { p++; return true; }
                 v.a.emplace_back();
                 if (!val(v.a.back(), depth + 1)) return false;
                 ws(); if (p < e && *p == ',') { p++; continue; }

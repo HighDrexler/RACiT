@@ -88,7 +88,11 @@ struct ModInfo {
     std::string id, name, version, author, description, problem;
     fs::path dir;
     bool has_files = false;                                       // a files\ folder to overlay
-    fs::path code;                                                // mod.json "code": its DLL (runs inside the game), or empty
+    fs::path code;                                                // the DLL or PS3 module that runs inside the game, or empty
+    bool ps3 = false;                                             // code is a PS3 module (.sprx): a LunaSDK mod
+    std::string guid;                                             // a LunaSDK mod's id, which "dependencies" name
+    std::vector<std::string> needs;                               // the guids it depends on
+    std::string note;                                             // works, except for this
     std::vector<std::pair<std::string, std::string>> settings;   // mod.json "settings"
 };
 
@@ -211,7 +215,11 @@ public:
     std::vector<ModInfo> mods() const;
     std::vector<std::string> enabled_mods() const;            // priority order, first wins
     void set_enabled_mods(const std::vector<std::string>& ids);
-    void set_mod_enabled(const std::string& id, bool on);
+    void set_mod_enabled(const std::string& id, bool on);     // on: the mods it needs too
+    // Enabled mods with code, in RACACIT_CODE_MODS order: a mod after those that need it (the game
+    // loads the list from its end). Left out: PS3 modules when !ps3, and mods whose needs are not in.
+    std::vector<ModInfo> code_mods_to_load(bool ps3) const;
+    bool runs_ps3_mods() const;       // the game program Play starts can run PS3 modules
     void move_mod(const std::string& id, int dir);
     std::string install_mod_zip(const fs::path& zip, std::string* id);
     std::string install_mod_folder(const fs::path& dir, std::string* id);

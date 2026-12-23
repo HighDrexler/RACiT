@@ -49,7 +49,7 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 #else
 const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank Future: A Crack in Time", "RATCHET & CLANK FUTURE", L"",
     { { "BCUS98124", "USA", L"RaCACiT.exe", L"RaCACiT_compat.exe", "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592" },
-      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.5" };
+      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.6" };
 const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank: Into the Nexus", "RATCHET & CLANK", L"nexus",
     { { "BCUS99245", "USA", L"RaCNexus.exe", nullptr, "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.3" };
 #endif
@@ -1807,15 +1807,35 @@ std::vector<ModInfo> Store::mods() const
                 m.name = js.str("name", n); m.version = js.str("version"); m.author = js.str("author");
                 m.description = js.str("description");
                 // "code": "my_mod.dll": a code mod (game/racit_mod.h), a DLL inside the mod's folder.
-                const std::string code = js.str("code");
-                if (!code.empty()) {
+                std::string code = js.str("code");
+                // A LunaSDK manifest names no "code": its module is "module",
+                // or <guid>.sprx, the PS3 file as on RPCS3 (a <guid>.dll built for Windows goes first).
+                m.guid = js.str("guid");
+                if (code.empty() && !m.guid.empty()) {
+                    const bool ui = js["ui"].type == Json::Obj;
+                    code = js.str("module");
+                    if (code.empty() && fs::is_regular_file(d.path() / widen(m.guid + ".dll"), ec)) code = m.guid + ".dll";
+                    if (code.empty() && !ui) code = m.guid + ".sprx";
+                    if (code.empty()) m.problem = "It only changes the game's menus (LunaSDK \"ui\"), which does not work here yet.";
+                    else if (ui) m.note = "Its changes to the game's menus (LunaSDK \"ui\") do not work here yet. Its code runs.";
+                    // Raw addresses fit one executable only; LunaSDK's own loader refuses the rest too.
+                    if (js["unsafe"].b && lower(js.str("eboot_sha1")) != "5953bee08ed282fe1ecd3a37bb2faad93c52c263")
+                        m.problem = "It uses fixed addresses of another version of the game (LunaSDK \"unsafe\"), so it cannot run here.";
+                    for (const Json& v : js["dependencies"].a) {   // "guid" or "guid:versions" (the versions are not checked)
+                        const std::string need = trim(v.s.substr(0, v.s.find(':')));
+                        if (!need.empty() && need != m.guid) m.needs.push_back(need);
+                    }
+                }
+                if (!code.empty() && m.problem.empty()) {
                     const fs::path cp = (d.path() / widen(code)).lexically_normal();
                     const std::wstring rel = cp.lexically_relative(d.path()).wstring();
-                    if (rel.empty() || rel.rfind(L"..", 0) == 0 || lower(u8(cp.extension())) != ".dll")
-                        m.problem = "mod.json \"code\" must name a .dll inside the mod's folder.";
+                    const std::string ext = lower(u8(cp.extension()));
+                    const bool ps3 = ext == ".sprx" || ext == ".prx";
+                    if (rel.empty() || rel.rfind(L"..", 0) == 0 || (ext != ".dll" && !ps3))
+                        m.problem = "mod.json must name a .dll or .sprx inside the mod's folder.";
                     else if (!fs::is_regular_file(cp, ec))
                         m.problem = "mod.json names " + code + ", which is not in the mod's folder.";
-                    else m.code = cp;
+                    else { m.code = cp; m.ps3 = ps3; }
                 }
                 // "settings": {"NAME": "value"}: game settings while the mod is on. Not the ones
                 // the launcher sets itself (paths, log) -- those stay the launcher's.
@@ -1831,6 +1851,10 @@ std::vector<ModInfo> Store::mods() const
         if (m.problem.empty() && !m.has_files && m.settings.empty() && m.code.empty()) m.problem = "No files\\ folder, code or settings: nothing to change.";
         out.push_back(m);
     }
+    for (auto& m : out)
+        for (auto& need : m.needs)
+            if (m.problem.empty() && std::none_of(out.begin(), out.end(), [&](const ModInfo& x) { return x.guid == need; }))
+                m.problem = "It needs the mod \"" + need + "\", which is not installed.";
     std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return lower(a.name) < lower(b.name); });
     return out;
 }
@@ -1861,8 +1885,43 @@ void Store::set_mod_enabled(const std::string& id, bool on)
 {
     auto l = enabled_mods();
     l.erase(std::remove(l.begin(), l.end(), id), l.end());
-    if (on) l.insert(l.begin(), id);   // the newest turned on wins (as on Android)
+    if (on) {
+        l.insert(l.begin(), id);   // the newest turned on wins (as on Android)
+        const auto all = mods();
+        std::vector<std::string> todo{ id };   // and the mods it needs, below it
+        for (size_t i = 0; i < todo.size(); i++)
+            for (auto& m : all)
+                if (m.id == todo[i])
+                    for (auto& need : m.needs)
+                        for (auto& x : all)
+                            if (x.guid == need && std::find(l.begin(), l.end(), x.id) == l.end()) {
+                                l.insert(std::find(l.begin(), l.end(), m.id) + 1, x.id);
+                                todo.push_back(x.id);
+                            }
+    }
     set_enabled_mods(l);
+}
+
+std::vector<ModInfo> Store::code_mods_to_load(bool ps3) const
+{
+    const auto all = mods();
+    std::vector<ModInfo> on, order;   // on: the lowest priority first, which is the game's load order
+    for (auto& id : enabled_mods())
+        for (auto& m : all)
+            if (m.id == id && m.problem.empty() && !m.code.empty() && (ps3 || !m.ps3)) on.insert(on.begin(), m);
+    // Take the first whose needs are all in, again and again; what is left has a need that is off, or a circle.
+    for (bool more = true; more; ) {
+        more = false;
+        for (auto it = on.begin(); it != on.end(); ++it) {
+            const bool ready = std::all_of(it->needs.begin(), it->needs.end(), [&](const std::string& n) {
+                return std::any_of(order.begin(), order.end(), [&](const ModInfo& x) { return x.guid == n; }); });
+            if (!ready) continue;
+            order.push_back(*it); on.erase(it); more = true;
+            break;
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    return order;
 }
 
 void Store::move_mod(const std::string& id, int dir)
@@ -1883,7 +1942,7 @@ std::string Store::install_mod_folder(const fs::path& dir, std::string* id_out)
     if (fs::exists(dir / L"mod.json", ec)) {
         Json js; std::string err;
         if (!json_parse(read_text(dir / L"mod.json", 1 << 16), &js, &err)) return "mod.json is not valid JSON (" + err + ").";
-        id = js.str("id", id);
+        id = js.str("id", js.str("guid", id));
     }
     id = sanitize_id(id);
     const fs::path dst = mods_dir() / widen(id);
@@ -1904,16 +1963,24 @@ std::string Store::install_mod_zip(const fs::path& zip, std::string* id_out)
     if (!r.empty()) { delete_tree(tmp); return r; }
     std::error_code ec;
     fs::path src = tmp;
-    if (!fs::exists(src / L"mod.json", ec) && !fs::is_directory(src / L"files", ec)) {
+    auto is_mod = [&](const fs::path& p) { return fs::exists(p / L"mod.json", ec) || fs::is_directory(p / L"files", ec); };
+    // The mod may sit in folders of its own: "name\\", or LunaSDK's USRDIR\\mods\\<guid>\\.
+    for (int depth = 0; depth < 6 && !is_mod(src); depth++) {
         std::vector<fs::path> kids;
-        for (auto& d : fs::directory_iterator(tmp, ec)) kids.push_back(d.path());
-        if (kids.size() == 1 && fs::is_directory(kids[0], ec)) src = kids[0];
+        for (auto& d : fs::directory_iterator(src, ec)) if (d.is_directory(ec)) kids.push_back(d.path());
+        if (kids.size() > 1) {
+            delete_tree(tmp);
+            return "The .zip holds more than one folder and no mod.json beside them. Unpack it and install each mod's folder.";
+        }
+        if (kids.empty()) break;
+        src = kids[0];
     }
+    if (!is_mod(src)) { delete_tree(tmp); return "There is no mod in this .zip (no mod.json and no files folder)."; }
     std::string id = src == tmp ? sanitize_id(u8(zip.stem())) : u8(src.filename());
     if (fs::exists(src / L"mod.json", ec)) {
         Json js; std::string err;
         if (!json_parse(read_text(src / L"mod.json", 1 << 16), &js, &err)) { delete_tree(tmp); return "mod.json is not valid JSON (" + err + ")."; }
-        id = js.str("id", id);
+        id = js.str("id", js.str("guid", id));
     }
     id = sanitize_id(id);
     const fs::path dst = mods_dir() / widen(id);
@@ -2245,6 +2312,26 @@ static bool program_has(const fs::path& exe, const std::string& marker)
     }
     return false;
 }
+
+// PS3 modules (LunaSDK .sprx, game/luna_sprx.cpp): the program writes this text to log.txt when it
+// loads one (game/mods.cpp racit_mods_load), and older programs do not hold it. The European
+// disc's program loads no code mods.
+bool Store::runs_ps3_mods() const
+{
+    const GameInfo g = game();
+    if (g.title_id != "BCUS98124") return false;
+    const std::string gb = lower(trim(settings.get("RACACIT_GAME_BUILD")));
+    const bool compat = gb == "compat" || (gb != "standard" && !cpu_has_avx2());
+    const BuildInfo b = build_for(plays_update(g.title_id), g.title_id);
+    if (!b.version) return false;
+    const fs::path exe = b.dir / game_program(g.title_id, compat);
+    std::error_code ec;
+    const auto when = fs::last_write_time(exe, ec);
+    if (ec) return false;
+    static fs::path seen; static fs::file_time_type seen_when; static bool has;   // 230 MB: read once
+    if (seen != exe || seen_when != when) { has = program_has(exe, "(LunaSDK, PS3 module)"); seen = exe; seen_when = when; }
+    return has;
+}
 static std::wstring fwd(const fs::path& p) { std::wstring s = p.wstring(); for (auto& c : s) if (c == L'\\') c = L'/'; return s; }
 
 std::string Store::launch(void** process, bool prepare, bool benchmark)
@@ -2323,12 +2410,10 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
         for (auto& m : all)
             if (m.id == id && m.problem.empty() && m.has_files) { if (!modlist.empty()) modlist += L";"; modlist += fwd(m.dir / L"files"); }
     if (!modlist.empty()) set[L"RACACIT_MODS"] = modlist;
-    // Code mods, highest priority first: id|dll;... (the game loads them the other way round,
+    // Code mods, highest priority first: id|dll or .sprx;... (the game loads them the other way round,
     // so the first one's hooks wrap the rest). RACACIT_CODE_MODS_OFF=1 (settings.txt) is safe mode.
     std::wstring codelist;
-    for (auto& id : enabled_mods())
-        for (auto& m : all)
-            if (m.id == id && m.problem.empty() && !m.code.empty()) { if (!codelist.empty()) codelist += L";"; codelist += widen(m.id) + L"|" + fwd(m.code); }
+    for (auto& m : code_mods_to_load(runs_ps3_mods())) { if (!codelist.empty()) codelist += L";"; codelist += widen(m.id) + L"|" + fwd(m.code); }
     if (!codelist.empty()) set[L"RACACIT_CODE_MODS"] = codelist;
 
 #ifdef __APPLE__

@@ -31,7 +31,7 @@
 #include "gfx.h"
 #include "store.h"
 
-static const char* kLauncherVersion = "1.5";
+static const char* kLauncherVersion = "1.6";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs
@@ -1258,14 +1258,30 @@ static void settings_screen()
 }
 
 static void mods_screen();
+static const char* const PS3_MOD_NO = "This is a LunaSDK mod (a PS3 .sprx). The installed game version cannot run it: it needs a newer build "
+                                      "of the USA disc's game.";
 // Turning on a mod that runs code asks first: it is a program like any other, with the game's rights.
 static void mod_turn(const ModInfo& m, bool on)
 {
     if (!on || m.code.empty()) { S->set_mod_enabled(m.id, on); refresh(); return; }
+    if (m.ps3 && !S->runs_ps3_mods()) { message("Mods", PS3_MOD_NO); return; }
+    std::string also;
+    {   // What set_mod_enabled turns on with it.
+        const auto all = S->mods(); const auto en = S->enabled_mods();
+        std::vector<ModInfo> todo{ m };
+        for (size_t i = 0; i < todo.size(); i++)
+            for (auto& need : std::vector<std::string>(todo[i].needs))
+                for (auto& x : all)
+                    if (x.guid == need && std::none_of(todo.begin(), todo.end(), [&](const ModInfo& t) { return t.id == x.id; })) {
+                        if (!x.problem.empty()) { message("Mods", m.name + " needs " + x.name + ", which has a problem: " + x.problem); return; }
+                        if (std::find(en.begin(), en.end(), x.id) == en.end()) also += (also.empty() ? "" : ", ") + x.name;
+                        todo.push_back(x);
+                    }
+    }
     const std::string id = m.id;
     confirm("Turn on " + m.name, "This mod runs its own code (" + u8(m.code.filename()) + ") inside the game, with the same access to "
             "your PC as any program you run. Only turn it on if you trust " + (m.author.empty() ? std::string("whoever made it") : m.author) +
-            ".\n\nIf the game stops starting, \"Safe mode\" on the Mods page plays without code mods.", "Turn on",
+            "." + (also.empty() ? std::string() : "\n\nIt needs, and turns on: " + also + ".") + "\n\nIf the game stops starting, \"Safe mode\" on the Mods page plays without code mods.", "Turn on",
             [id] { S->set_mod_enabled(id, true); refresh(); });
 }
 static void mod_detail(const std::string& id)
@@ -1284,6 +1300,14 @@ static void mod_detail(const std::string& id)
     if (!m.description.empty()) scr.info.push_back({ "About", m.description });
     if (!m.code.empty()) scr.info.push_back({ "Code", "Runs its own program inside the game (" + u8(m.code.filename()) +
                                               "). Only turn it on if you trust where it came from.", col::ORANGE });
+    if (!m.guid.empty() && m.ps3) scr.info.push_back({ "Kind", "LunaSDK mod: the PS3 file, as on RPCS3" });
+    if (!m.note.empty()) scr.info.push_back({ "Note", m.note });
+    if (m.problem.empty() && m.ps3 && !S->runs_ps3_mods()) scr.info.push_back({ "Problem", PS3_MOD_NO, col::TEXT_BAD });
+    if (m.problem.empty() && on)
+        for (auto& need : m.needs)
+            for (auto& x : S->mods())
+                if (x.guid == need && std::find(en.begin(), en.end(), x.id) == en.end())
+                    scr.info.push_back({ "Problem", "It needs " + x.name + ", which is off, so it is not loaded.", col::TEXT_BAD });
     if (!m.problem.empty()) scr.info.push_back({ "Problem", m.problem, col::TEXT_BAD });
     scr.info.push_back({ "Folder", u8(m.dir), col::TEXT_DIM });
     scr.items.push_back(button(on ? "Turn off" : "Turn on", on ? "" : "It goes first: it wins over mods already on", [id, on, m] { mod_turn(m, !on); }, m.problem.empty() || on));
@@ -1344,20 +1368,24 @@ static void mods_screen()
                                 "(files\\PS3_GAME\\USRDIR\\packed\\...). Whole files are replaced, e.g. a patched .psarc." });
     scr.info.push_back({ "Priority", "When two mods replace the same file, the one higher in the list wins. Turning a mod on puts it first." });
     scr.info.push_back({ "Code mods", "A mod.json with \"code\": \"name.dll\" also runs a program inside the game (docs\\MODDING.md). "
-                                     "Those are marked \"runs code\"." });
+                                     "Those are marked \"runs code\". LunaSDK mods for RPCS3 (mod.json and a .sprx) install here as they are." });
     scr.info.push_back({ "Folder", u8(S->mods_dir()), col::TEXT_DIM });
     scr.items.push_back(header(all.empty() ? "No mods yet" : "Installed"));
     const bool safe = S->settings.get("RACACIT_CODE_MODS_OFF") == "1";
     std::vector<ModInfo> ordered;
     for (auto& id : en) for (auto& m : all) if (m.id == id) ordered.push_back(m);
     for (auto& m : all) if (std::find(en.begin(), en.end(), m.id) == en.end()) ordered.push_back(m);
+    const auto loads = S->code_mods_to_load(std::none_of(all.begin(), all.end(), [](const ModInfo& m) { return m.ps3; }) || S->runs_ps3_mods());
     for (auto& m : ordered) {
         const auto pos = std::find(en.begin(), en.end(), m.id);
         const bool on = pos != en.end();
         Item it; it.kind = K_OPTION;
         it.label = m.name + (m.version.empty() ? "" : "  v" + m.version);
         it.sub = !m.problem.empty() && !on ? "Problem" : on ? "On (" + std::to_string(pos - en.begin() + 1) + ")" : "Off";
-        if (!m.code.empty()) it.sub += safe ? " - runs code (safe mode: not loaded)" : " - runs code";
+        const bool left_out = on && !m.code.empty() && std::none_of(loads.begin(), loads.end(), [&](const ModInfo& x) { return x.id == m.id; });
+        if (!m.problem.empty() && !on) {}
+        else if (left_out && !safe) it.sub += " - not loaded";
+        else if (!m.code.empty()) it.sub += safe ? " - runs code (safe mode: not loaded)" : " - runs code";
         const std::string id = m.id;
         const bool ok = m.problem.empty();
         it.change = [m, on, ok](int) { if (ok || on) mod_turn(m, !on); };
@@ -1365,15 +1393,15 @@ static void mods_screen()
         scr.items.push_back(it);
     }
     scr.items.push_back(header("Add"));
-    scr.items.push_back(button("Install a mod", "From a .zip with mod.json", [] {
+    scr.items.push_back(button("Install a mod", "From a .zip, RACiT or LunaSDK", [] {
         const fs::path z = pick_open_file(g_hwnd, L"Pick a mod (.zip)", L"Mod (.zip)", L"*.zip");
         if (z.empty()) return;
         std::string* id = new std::string();
         run_task("Installing the mod", [z, id](Progress*) { return S->install_mod_zip(z, id); },
                  [id](const std::string& r) { done_or_error("Mods", "Installed \"" + *id + "\". Turn it on in the list.", r); delete id; });
     }));
-    scr.items.push_back(button("Install a mod folder", "A folder with mod.json and files\\", [] {
-        const fs::path d = pick_folder(g_hwnd, L"Pick the mod's folder (it holds mod.json and files)");
+    scr.items.push_back(button("Install a mod folder", "The folder that holds its mod.json", [] {
+        const fs::path d = pick_folder(g_hwnd, L"Pick the mod's folder (it holds mod.json)");
         if (d.empty()) return;
         std::string* id = new std::string();
         run_task("Installing the mod", [d, id](Progress*) { return S->install_mod_folder(d, id); },
@@ -1477,7 +1505,7 @@ static void updates_screen();
  * The 0.9 launchers' installer did not know Into the Nexus at all: a 0.9 install updated to 1.x
  * has no Into the Nexus build, and until 1.3.1 nothing offered one (players: "the updater only
  * works for A Crack in Time"). nexus_missing() offers the release again for that too. */
-static const int kNexusBuild = 110;
+static const int kNexusBuild = 112;
 #ifdef __APPLE__
 static const bool kReleaseHasNexus = false;   // macOS releases have no Into the Nexus build yet
 #else
@@ -1510,7 +1538,7 @@ static bool nexus_missing()
  * releases carry it from 1.4 (Store::install_release takes tod\builds). A 1.3 launcher's installer does
  * not, so an install updated from 1.3 has the Tools of Destruction tab but no build: tod_missing()
  * offers the same release once more, as nexus_missing() does (games_missing below). */
-static const int kTodBuild = 7;
+static const int kTodBuild = 9;
 #ifdef __APPLE__
 static const bool kReleaseHasTod = false;
 #else
@@ -1529,7 +1557,7 @@ static bool tod_missing()
  * it and the 1.4 launcher's installer does not know it, so an install updated from 1.4 has the Quest for Booty tab but
  * no build: the same release is offered once more, as for the other two. Only for releases after 1.4 (release_has_qfb):
  * offering 1.4 again would never put it in. */
-static const int kQfbBuild = 2;
+static const int kQfbBuild = 4;
 static bool release_has_qfb(const std::string& tag)
 {
 #ifdef __APPLE__
