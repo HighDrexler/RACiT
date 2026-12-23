@@ -1,21 +1,26 @@
 # RACiT for Android
 
-Ratchet & Clank Future: A Crack in Time, recompiled for 64-bit ARM Android (arm64-v8a, Vulkan).
+Four Ratchet & Clank games, recompiled for 64-bit ARM Android (arm64-v8a, Vulkan), in one app:
+
+| Game | Your copy | Source |
+|---|---|---|
+| A Crack in Time | USA disc `BCUS98124` | this folder |
+| Into the Nexus | USA disc `BCUS99245` | `nexus/` |
+| Tools of Destruction | USA disc `BCUS98127` | `tod/` |
+| Quest for Booty | USA PlayStation Store `NPUA80145` | `qfb/` |
+
 This branch is source only. No game data is included, and none ever will be: you need your own
-legally dumped copy of the USA disc (`BCUS98124`).
+legally dumped copies. The app has only been tried on an AYN Thor. Into the Nexus is new in 0.5 and
+the slowest of the four: expect frame-rate dips in busy scenes.
 
 ## Install
 
-1. Download `RACiT-<version>-arm64.apk` from an Android release on the Releases page (tagged
-   `android-v<version>`), and
-   install it. Android asks you to allow installs from the app you opened it with.
-2. Put your own game folder (the one holding `PS3_GAME`) or its `.iso` on the device's storage
-   (about 25 GB).
-3. Open RACiT, then **Import game**, and **Add EBOOT.elf**: the game's `EBOOT.BIN` decrypted with
-   RPCS3 (Utilities > Decrypt PS3 Binaries).
-4. Pick a graphics preset, run **Shaders > Prepare shaders** once, and play.
-
-Newer releases install over older ones, and the app checks GitHub for them when it opens.
+1. Download `RACiT-<version>-arm64.apk` from the Releases page and install it. Android asks you to
+   allow installs from the app you opened it with. It installs over an older RACiT and keeps saves.
+2. Put your own game folder (the one holding `PS3_GAME`) or its `.iso` on the device's storage.
+3. Open RACiT, pick the game in the bar at the top, then **Game files**: import the game and
+   **Add EBOOT.elf**, the game's `EBOOT.BIN` decrypted with RPCS3 (Utilities > Decrypt PS3 Binaries).
+4. Pick a graphics preset, run **Shaders > Prepare shaders** once where the game has it, and play.
 
 ## Graphics startup
 
@@ -24,11 +29,21 @@ RACiT requires a working Vulkan driver and the Vulkan features reported in the g
 ## Build
 
 On Windows, with Git Bash, Python 3.12, and one folder holding `android-ndk-r29`,
-`android-sdk`, `gradle-8.13` and `jdk-17.0.20.1+1`. Put your decrypted `input/EBOOT.ELF` and
-`input/libsre.prx` in place first.
+`android-sdk`, `gradle-8.13` and `jdk-17.0.20.1+1`.
 
 ```bash
-bash scripts/setup_android.sh
+bash scripts/setup_android.sh nexus tod qfb
+```
+
+fetches the pinned sources and applies the Android changes for the games you name (A Crack in Time
+always). Each game is lifted from your own decrypted program and built into its own library; the app
+loads the one you play.
+
+### A Crack in Time (`libmain.so`) and the app
+
+Put `input/EBOOT.ELF` and `input/libsre.prx` in place first.
+
+```bash
 RACACIT_SPU_FXBLOCKS=0 RACACIT_SPU_STFUSE=0 PY="$PWD/tools/venv/Scripts/python -I" SKIP_DESKTOP=1 bash scripts/pipeline.sh
 tools/venv/Scripts/python -I scripts/android_spu_fast.py
 tools/venv/Scripts/python -I scripts/android_spu_fast2.py
@@ -37,6 +52,33 @@ tools/venv/Scripts/python -I scripts/ppu_nan_first.py
 tools/venv/Scripts/python -I scripts/android_native_cull.py
 powershell -File scripts/build-android.ps1 -ToolchainsRoot <toolchains folder> -PythonExecutable "$PWD/tools/venv/Scripts/python.exe"
 ```
+
+This builds `libmain.so` and packages the app with every library that is in
+`android/app/src/main/jniLibs/arm64-v8a`. Put the other games' stripped libraries there and run it
+again with `-PackageOnly`.
+
+### Into the Nexus (`libnexus.so`)
+
+Lift it in `nexus/` with `scripts/pipeline.sh` (as on the `main-nexus` branch; your program in
+`nexus/input/EBOOT.ELF`), move `game/src/recomp` to `out/lift_src`, then convert it to ARM and build:
+
+```bash
+python -I scripts/android/arm64_lift.py out/lift_src game/src/recomp
+NEXUS_TOOLCHAINS=<toolchains folder> NEXUS_HOSTTOOLS=<folder with cmake/ and ninja.exe> python -I scripts/android/build_native.py --state <build folder>
+```
+
+Copy `<build folder>/native/game/libmain.so`, stripped, to `libnexus.so`. The releases also use the
+speed passes in `nexus/scripts/android` (`spu_*.py`, `ppu_*.py`; each says at its top how to run it)
+and a recorded profile, which comes from the game and is not here.
+
+### Tools of Destruction (`libtod.so`) and Quest for Booty (`libqfb.so`)
+
+Lift with `tools/lift_ppu.ps1` and `tools/lift_spu.ps1` in `tod/` or `qfb/`, then run
+`android/build-tod-android.ps1` or `android/build-qfb-android.ps1`; their first lines list the
+folders they need. Both are based on TeRo17's
+[Tools of Destruction Recompiled](https://github.com/Re-TeRo17/ratchet-tod-recomp) (MIT).
+
+### Notes
 
 The two `RACACIT_SPU_*=0` switches lift the SPU code in the form the Android runtime is written for
 (the Windows lift's float blocks and store fusing are left out). `android_spu_fast.py`,

@@ -1,5 +1,8 @@
 # Game data -- never commit
-input/
+/input/
+/nexus/input/
+*.psarc
+*.pkg
 *.ELF
 *.elf
 *.BIN
@@ -16,5 +19,13 @@ game/src/recomp/
 game/spu/
 game/build*/
 launcher/build/
-tools/
+/tools/
+/nexus/tools/
+/tod/ps3recomp/
+/qfb/ps3recomp/
+/tod/recompiled*/
+/qfb/recompiled*/
+*.profdata
+/toolchains/
+/work/
 __pycache__/

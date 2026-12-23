@@ -22,6 +22,10 @@ final class CompanionTelemetry {
         final int flags, levelId, inputPhase, inputStatus, wheelPage, wheelSlot;
         final long generation, snapshotAgeUs, transactionFrames;
         final int[] quickSlots = new int[NativeBridge.QUICK_SLOT_COUNT];   /* weapon ids, -1 empty or unknown */
+        /* the player (NativeBridge.HERO): found, x, y (up), z, and the facing's (A Crack in Time) or the world matrix row
+         * 0's (Tools of Destruction) x and z */
+        final boolean heroKnown;
+        final float heroX, heroY, heroZ, heroAx, heroAz;
         final List<PerfProbe.Busy> top;
         private final FrameTelemetry.Snapshot frames;
         Snapshot(FrameTelemetry.Snapshot frames, PerfProbe.Snapshot facts, long now, boolean requested, long[] nativeState,
@@ -42,6 +46,13 @@ final class CompanionTelemetry {
             guestReady = (flags & 64) != 0; snapshotFresh = (flags & 2) != 0;
             boolean slots = nativeState != null && nativeState.length >= NativeBridge.QUICK_SLOTS + quickSlots.length;
             for (int i = 0; i < quickSlots.length; i++) quickSlots[i] = slots ? (int) nativeState[NativeBridge.QUICK_SLOTS + i] : -1;
+            boolean hero = nativeState != null && nativeState.length > NativeBridge.HERO + 5;
+            heroKnown = hero && nativeState[NativeBridge.HERO] == 1;
+            heroX = hero ? Float.intBitsToFloat((int) nativeState[NativeBridge.HERO + 1]) : 0;
+            heroY = hero ? Float.intBitsToFloat((int) nativeState[NativeBridge.HERO + 2]) : 0;
+            heroZ = hero ? Float.intBitsToFloat((int) nativeState[NativeBridge.HERO + 3]) : 0;
+            heroAx = hero ? Float.intBitsToFloat((int) nativeState[NativeBridge.HERO + 4]) : 0;
+            heroAz = hero ? Float.intBitsToFloat((int) nativeState[NativeBridge.HERO + 5]) : 0;
         }
         int historySize() { return frames.historySize(); }
         float historyAt(int index) { return frames.historyAt(index); }

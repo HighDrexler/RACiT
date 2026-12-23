@@ -22,7 +22,13 @@ final class GameIsoImport {
     }
 
     static long importInto(IsoImage image, File base, Progress progress, Validator validator) throws IOException {
-        inspect(image);
+        return importInto(image, base, progress, validator, "BCUS98124", "A Crack in Time USA", true);
+    }
+
+    /** Into base/PS3_GAME, for the game titleId (Tools of Destruction: BCUS98127, which has no built/ folder). */
+    static long importInto(IsoImage image, File base, Progress progress, Validator validator,
+                           String titleId, String name, boolean needBuilt) throws IOException {
+        inspect(image, titleId, name, needBuilt);
         recover(base);
         File previous = new File(base, ".iso-previous-game"), current = new File(base, "PS3_GAME");
         if (previous.exists()) {
@@ -70,13 +76,15 @@ final class GameIsoImport {
         } finally { Store.deleteTree(stage); }
     }
 
-    static void inspect(IsoImage image) throws IOException {
+    static void inspect(IsoImage image) throws IOException { inspect(image, "BCUS98124", "A Crack in Time USA", true); }
+
+    static void inspect(IsoImage image, String titleId, String name, boolean needBuilt) throws IOException {
         IsoImage.Entry sfo = image.find("PS3_GAME/PARAM.SFO");
         if (sfo == null) throw new IOException("This ISO has no PS3_GAME/PARAM.SFO.");
         byte[] sfoBytes = image.read(sfo, 65536);
         if (sfoBytes.length < 4 || sfoBytes[0] != 0 || sfoBytes[1] != 'P' || sfoBytes[2] != 'S' || sfoBytes[3] != 'F') encryptedOrInvalid(image);
         String title = titleId(sfoBytes);
-        if (!"BCUS98124".equals(title)) throw new IOException("This ISO is " + (title == null ? "missing a valid title ID" : title) + "; this build requires A Crack in Time USA (BCUS98124).");
+        if (!titleId.equals(title)) throw new IOException("This ISO is " + (title == null ? "missing a valid title ID" : title) + "; this needs " + name + " (" + titleId + ").");
         IsoImage.Entry program = image.find("PS3_GAME/USRDIR/EBOOT.BIN");
         if (program == null) program = image.find("PS3_GAME/USRDIR/EBOOT.elf");
         if (program == null) throw new IOException("The ISO has no EBOOT.BIN or EBOOT.elf.");
@@ -88,7 +96,7 @@ final class GameIsoImport {
             if (archive == null && entry.path.startsWith("PS3_GAME/USRDIR/packed/") && entry.path.endsWith(".psarc")) archive = entry;
             if (entry.path.startsWith("PS3_GAME/USRDIR/built/")) built = true;
         }
-        if (archive == null || !built) throw new IOException("The ISO is missing the game's packed archives or built files.");
+        if (archive == null || (needBuilt && !built)) throw new IOException("The ISO is missing the game's packed archives" + (needBuilt ? " or built files." : "."));
         byte[] magic = image.read(archive, 4);
         if (!(magic.length == 4 && magic[0] == 'P' && magic[1] == 'S' && magic[2] == 'A' && magic[3] == 'R')) encryptedOrInvalid(image);
     }

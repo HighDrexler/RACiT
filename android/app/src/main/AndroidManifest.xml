@@ -56,5 +56,45 @@
             android:launchMode="singleTask"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:preferMinimalPostProcessing="true" />
+
+        <!-- Tools of Destruction (libtod.so), in a process and task of its own as A Crack in Time's game is:
+             the two never share a process, and only one runs at a time (the launcher closes the other first). -->
+        <activity android:name=".TodActivity"
+            android:exported="false"
+            android:process=":tod"
+            android:taskAffinity="${applicationId}.tod"
+            android:label="Tools of Destruction"
+            android:screenOrientation="sensorLandscape"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleTask"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:preferMinimalPostProcessing="true" />
+
+        <!-- Quest for Booty (libqfb.so): Tools of Destruction's engine, so ToD's activity with its own library, process and task. -->
+        <activity android:name=".QfbActivity"
+            android:exported="false"
+            android:process=":qfb"
+            android:taskAffinity="${applicationId}.qfb"
+            android:label="Quest for Booty"
+            android:screenOrientation="sensorLandscape"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleTask"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:preferMinimalPostProcessing="true" />
+        <!-- Into the Nexus (libnexus.so, com.racacit.nexus: scripts/import_nexus.py): its own launcher pages, process and task. -->
+        <activity android:name="com.racacit.nexus.LauncherActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" />
+        <activity android:name="com.racacit.nexus.RecompActivity"
+            android:exported="false"
+            android:process=":nexus"
+            android:taskAffinity="${applicationId}.nexus"
+            android:label="Into the Nexus"
+            android:screenOrientation="sensorLandscape"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleTask"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:preferMinimalPostProcessing="true" />
     </application>
 </manifest>

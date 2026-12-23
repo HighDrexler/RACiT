@@ -271,6 +271,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     button_prompts.cpp
     photo_mode.cpp
     menu_archive.cpp
+    game_data_check.cpp
     desktop_mouse.cpp
     discord_rpc.cpp
     frame_times.cpp

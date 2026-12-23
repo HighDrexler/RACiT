@@ -1,7 +1,7 @@
 /* racacit_native_coll.h -- Android 0.2.0.45/0.2.0.46 (2026-12-06): the plain form of job_B8A980's (CollNarrow's) 0x380
  * routine. Included by game/spu/job_B8A980/spu_recomp.c through scripts/android_native_cull.py (idempotent; run it
  * again after the lifter or the android_spu_fast passes rewrite that file). Generated from
- * D:/racab_dual/port130_20261204/nativecull/native_coll_template.h + gen_380.py (body); edit those, not this file.
+ * native_coll_template.h + gen_380.py (body); edit those, not this file.
  *
  * 0x380 is the narrow phase's triangle gather: for each group of 4 triangles (packed vertex offsets at r4, 16 bytes a
  * group, r5 triangles) it reads the three vertices (at r6, offsets under 0x2000) and a per-triangle flag word (at

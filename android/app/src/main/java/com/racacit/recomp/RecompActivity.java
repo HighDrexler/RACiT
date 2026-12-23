@@ -25,6 +25,9 @@ public class RecompActivity extends SDLActivity {
         return new String[] { "c++_shared", "SDL2", "main" };
     }
 
+    /** The lower screen's page for this game (TodActivity: Tools of Destruction's). */
+    protected Companion makeCompanion() { return new Companion(this); }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         Store store = new Store(this);
@@ -37,7 +40,7 @@ public class RecompActivity extends SDLActivity {
         watchRefresh(fastest && !getIntent().getBooleanExtra(EXTRA_PREPARE, false));
         if (getIntent().getBooleanExtra(EXTRA_PREPARE, false)) prepareOverlay();
         else if (store.companionEnabled()) {
-            companion = new Companion(this);
+            companion = makeCompanion();
         }
         /* Touch play: a swipe in from the side over the stick or the face
          * buttons is a thumb, not Android's back gesture (the system allows

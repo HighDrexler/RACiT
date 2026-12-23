@@ -508,6 +508,7 @@ final class Store {
         s.append("RACACIT_MODS=").append(mods).append('\n');
         s.append("RACACIT_EBOOT=").append(eboot().getAbsolutePath()).append('\n');
         s.append("PS3_VFS_ROOT=").append(gameRoot().getAbsolutePath()).append('\n');
+        s.append(GpuDrivers.envLines());   // custom GPU driver, "" = the system one
         writeText(new File(base, "launch.env"), s.toString());
     }
 

@@ -51,13 +51,18 @@ import java.util.Map;
  */
 public final class LauncherActivity extends Activity {
     private static final int REQ_COPY = 1, REQ_PLACE = 2, REQ_MOD = 3, REQ_SAVE_OUT = 4, REQ_SAVE_IN = 5, REQ_REPAIR = 6, REQ_EBOOT = 7,
-            REQ_ISO = 8, REQ_DKEY = 9, REQ_MIGRATION = 10, REQ_UPDATE = 11, REQ_INSTALL_PERMISSION = 12;
+            REQ_ISO = 8, REQ_DKEY = 9, REQ_MIGRATION = 10, REQ_UPDATE = 11, REQ_INSTALL_PERMISSION = 12,
+            REQ_TOD_COPY = 20, REQ_TOD_PLACE = 21, REQ_TOD_ISO = 22, REQ_TOD_EBOOT = 23, REQ_TOD_SAVE_OUT = 24, REQ_TOD_SAVE_IN = 25,
+            REQ_GPU_DRIVER = 30;
 
     private LauncherMigration.Preview pendingMigration;
     private OfflineUpdate.Candidate pendingUpdate;
     private Companion companionPreview;
 
     private Store store;
+    private TodStore todStore, qfbStore;   /* the two games on Tools of Destruction's engine */
+    private TodStore tod;                  /* the one of them the game bar has selected (its pages serve both) */
+    private boolean todGame;               /* the game bar: tod's screens, Tools of Destruction's or Quest for Booty's (else A Crack in Time's) */
     private FrameLayout root;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean cancel;
@@ -106,12 +111,16 @@ public final class LauncherActivity extends Activity {
                 values[i] = choices[i].substring(0, c); labels[i] = choices[i].substring(c + 1);
             }
         }
+        Def(String cat, String key, String label, String def, String help, String[] values, String[] labels) {
+            this.cat = cat; this.key = key; this.label = label; this.def = def; this.help = help;
+            this.values = values; this.labels = labels;
+        }
         String labelOf(String v) { for (int i = 0; i < values.length; i++) if (values[i].equals(v)) return labels[i]; return v; }
         int indexOf(String v) { for (int i = 0; i < values.length; i++) if (values[i].equals(v)) return i; return Math.max(0, indexOfDef()); }
         private int indexOfDef() { for (int i = 0; i < values.length; i++) if (values[i].equals(def)) return i; return 0; }
     }
 
-    static final String[] CATS = { "Graphics", "Display", "Performance", "Audio", "Memory", "Controls", "DualSense", "Gameplay", "Dual screen" };
+    static final String[] CATS = { "Graphics", "Display", "Performance", "Audio", "Memory", "Controls", "DualSense", "Gameplay", "Updates", "Dual screen" };
 
     /** The categories this device shows: Dual screen only with a second display (the AYN Thor's lower screen). */
     private String[] cats() {
@@ -421,38 +430,33 @@ public final class LauncherActivity extends Activity {
         super.onCreate(b);
         if (b != null && b.getString("pendingIso") != null) pendingIso = Uri.parse(b.getString("pendingIso"));
         store = new Store(this);
+        todStore = new TodStore(store, TodStore.TOD);
+        qfbStore = new TodStore(store, TodStore.QFB);
+        tod = todStore;
+        GpuDrivers.init(this);
+        loadGameChoice();
         new Thread(store::repairFolderModes).start();   /* a save import before .52 left savedata private */
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root = new FrameLayout(this);
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        final int side = Math.max(dm.widthPixels, dm.heightPixels);
-        bg = new Acit.Background(Art.cachedKeyArt());
+        bg = new Acit.Background(todGame ? tod.cachedKeyArt() : Art.cachedKeyArt());
         root.setBackground(bg);
         root.setOnApplyWindowInsetsListener((v, ins) -> { applySafeInsets(v, ins); return ins; });
         setContentView(root);
         immersive();
-        new Thread(() -> {
-            // Decode from slow storage after the first interactive frame. A
-            // recreated Activity can immediately use the existing cached art.
-            if (!Art.present(store) && store.gameStatus().equals("ok")) Art.refresh(store);
-            Bitmap a = Art.keyArt(store, side);
-            Bitmap icon = Art.icon(store);
-            ui.post(() -> {
-                if (isDestroyed()) return;
-                bg.setArt(a);
-                if (homeIcon != null) {
-                    homeIcon.setImageBitmap(icon);
-                    homeIcon.setVisibility(icon == null ? View.GONE : View.VISIBLE);
-                }
-            });
-        }, "launcher-art").start();
+        // Decoded from slow storage after the first interactive frame; a recreated launcher uses the cached art at once.
+        loadArt();
         if (!setupDone()) {
             // A new install starts on what suits the device; the guide then offers the rest.
             if (store.settings().isEmpty()) applyPreset(PRESETS[recommendedPreset()]);
             showGuide(0);
         } else showHome();
-        if (!busy) new Thread(() -> Importer.cleanupInterruptedCopy(store.base, () -> busy),
-                "launcher-import-cleanup").start();
+        if (b == null) takeRelaunch(getIntent());
+        if (b == null && "nexus".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GAME, null))) openNexus();
+        if (!busy) new Thread(() -> {
+            Importer.cleanupInterruptedCopy(store.base, () -> busy);
+            Importer.cleanupInterruptedCopy(todStore.gameDir(), () -> busy);
+            Importer.cleanupInterruptedCopy(qfbStore.gameDir(), () -> busy);
+        }, "launcher-import-cleanup").start();
     }
 
     /**
@@ -687,7 +691,7 @@ public final class LauncherActivity extends Activity {
         hintBar = bar; infoHint = false;
         hint(bar, GlyphCore.CROSS, "A", "Select");
         if (canBack) hint(bar, GlyphCore.CIRCLE, "B", "Back");
-        hint(bar, GlyphCore.L1, "L1", null); hint(bar, GlyphCore.R1, "R1", "Category");
+        hint(bar, GlyphCore.L1, "L1", null); hint(bar, GlyphCore.R1, "R1", back == null && guideStep < 0 ? "Game" : "Category");
         hint(bar, GlyphCore.START, "Start", back == null ? "Play" : null);
         hint(bar, GlyphCore.SELECT, "Select", "Help");
         return bar;
@@ -781,7 +785,7 @@ public final class LauncherActivity extends Activity {
         android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
         List<android.app.ActivityManager.RunningAppProcessInfo> processes = manager == null ? null : manager.getRunningAppProcesses();
         if (processes != null) for (android.app.ActivityManager.RunningAppProcessInfo process : processes) {
-            if ((getPackageName() + ":game").equals(process.processName)) {
+            if ((getPackageName() + (todGame ? tod.spec.process() : ":game")).equals(process.processName)) {
                 toast("Close the game first", "Quit the running game before importing files, changing its program, or transferring saves.");
                 return false;
             }
@@ -909,9 +913,11 @@ public final class LauncherActivity extends Activity {
         return "Custom";
     }
 
-    /** Medium with the memory and the cores to carry it, Low otherwise. Android says nothing useful
-     *  about the GPU, so that is left to the player. */
+    /** Medium with the memory, the cores and the GPU to carry it, Low otherwise (DeviceTier: an Adreno 6xx or a
+     *  Mali before G715 has a fraction of the fill and texture rate). Looked up once: it opens a GL context. */
+    private static int recommended = -1;
     private int recommendedPreset() {
+        if (recommended >= 0) return recommended;
         android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
         android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
         if (am != null) am.getMemoryInfo(mi);
@@ -924,7 +930,8 @@ public final class LauncherActivity extends Activity {
             } catch (Exception e) { break; }
         }
         for (long v : cap) if (v * 2 >= top && v > 0) fast++;
-        return mi.totalMem >= 5500L << 20 && (top == 0 || fast >= 4) ? 1 : 0;
+        boolean carries = mi.totalMem >= 5500L << 20 && (top == 0 || fast >= 4);
+        return recommended = carries && DeviceTier.tierOf(DeviceTier.gpuRenderer()) > DeviceTier.LOW ? 1 : 0;
     }
 
     private static Def def(String key) { for (Def d : SETTINGS) if (d.key.equals(key)) return d; return null; }
@@ -962,6 +969,7 @@ public final class LauncherActivity extends Activity {
      * and everything else as large tiles -- beside it when wide(), below it otherwise.
      */
     private void showHome() {
+        if (todGame) { showTodHome(); return; }
         guideStep = -1;
         String st = store.gameStatus();
         boolean ok = st.equals("ok");
@@ -970,7 +978,10 @@ public final class LauncherActivity extends Activity {
                 "A Crack in Time", null);
         redraw = this::showHome;   /* rebuilt as it is when the window changes size */
         padScreen = this::showHome;
+        prevTab = () -> switchGame(GAMES[(GAMES.length + gameIndex() - 1) % GAMES.length]);   /* L1 / R1: the next game in the bar */
+        nextTab = () -> switchGame(GAMES[(gameIndex() + 1) % GAMES.length]);
         LinearLayout info = s[0], col = s[1];
+        col.addView(gameBar());
         List<String> pads = controllers();
         boolean touch = !"0".equals(store.setting("RACACIT_TOUCH", "1"));
 
@@ -1048,7 +1059,8 @@ public final class LauncherActivity extends Activity {
                 ok ? tile("Diagnostics", store.debugFlag().exists() ? "Logging on" : "Logs", this::showLogs)
                    : tile("Setup guide", "Step by step", () -> showGuide(0)),
                 tile("Update app", "Check, install", this::showUpdate),
-                tile("Migrate data", "Saves, settings", this::showMigration)));
+                tile("Migrate data", "Saves, settings", this::showMigration),
+                gpuTile()));
         focusFirst(col);
     }
 
@@ -1080,6 +1092,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void play() {
+        if (todGame) { todPlay(); return; }
         String st = store.gameStatus();
         if (!st.equals("ok")) { toast("Game not ready", st + "\n\nUse Import game first."); return; }
         long now = System.currentTimeMillis();
@@ -1153,8 +1166,60 @@ public final class LauncherActivity extends Activity {
         }).start();
     }
 
+    /* ---- GPU driver (both games): the system driver, or a custom one such as Turnip --------------- */
+
+    private Acit.Button gpuTile() {
+        GpuDrivers.Driver d = GpuDrivers.selected();
+        return tile("GPU driver", d == null ? "System" : d.name, this::showGpuDrivers);
+    }
+
+    private void showGpuDrivers() {
+        LinearLayout[] s = screen("Both games", "GPU driver", this::showHome);
+        redraw = this::showGpuDrivers;
+        LinearLayout info = s[0], col = s[1];
+        GpuDrivers.Driver cur = GpuDrivers.selected();
+        List<GpuDrivers.Driver> all = GpuDrivers.list();
+        infoLine(info, "Now", cur == null ? "The system driver (this device's own)." : cur.name + (cur.line().isEmpty() ? "" : "\n" + cur.line()),
+                cur == null ? Acit.TEXT : Acit.TEXT_GOOD);
+        infoLine(info, "What it does", "A custom Vulkan driver, such as Turnip (Mesa) for Adreno GPUs, can run faster or draw more correctly than "
+                + "the device's own. Install one from the .zip packages the Android emulators use (meta.json + the driver library). "
+                + "Both games use the driver chosen here from their next start.", DIM);
+        infoLine(info, "If it goes wrong", "A driver that does not load is skipped: the game starts on the system driver and its log says so. "
+                + "If a game crashes or draws wrongly with a driver, come back here and pick the system driver. Changing the driver "
+                + "means preparing shaders again.", DIM);
+        if (!GpuDrivers.supported())
+            infoLine(info, "This device", "Custom drivers need a 64-bit ARM device; this one keeps the system driver.", Acit.ORANGE);
+        col.addView(button(cur == null ? "System driver  (in use)" : "Use the system driver", "This device's own Vulkan driver", () -> gpuSelect(null)));
+        for (GpuDrivers.Driver d : all) {
+            final GpuDrivers.Driver dd = d;
+            boolean on = cur != null && cur.id.equals(d.id);
+            col.addView(button(d.name + (on ? "  (in use)" : ""), d.line().isEmpty() ? d.library : d.line(), () ->
+                    dialog(dd.name, (dd.description.isEmpty() ? "" : dd.description + "\n\n") + "Library: " + dd.library
+                                    + (dd.minApi > 0 ? "\nNeeds Android API " + dd.minApi : ""),
+                            new String[] { "Use it", "Remove", "Cancel" },
+                            new Runnable[] { () -> gpuSelect(dd.id), () -> gpuRemove(dd), null })));
+        }
+        col.addView(button("Install a driver (.zip)", "Turnip or another Adreno driver package", () -> chooseDocument("application/zip", REQ_GPU_DRIVER)));
+        col.addView(button("libadrenotools license", "Billy Laws, BSD-2-Clause: loads the custom drivers",
+                () -> showAssetText("libadrenotools license", "gpu_LICENSE_libadrenotools.txt", "GPU driver", this::showGpuDrivers)));
+        col.addView(button("Back", null, this::showHome));
+        focusFirst(col);
+    }
+
+    private void gpuSelect(String id) {
+        try { GpuDrivers.select(id); } catch (Exception e) { toast("GPU driver", "Could not save the choice: " + e.getMessage()); return; }
+        showGpuDrivers();
+    }
+
+    private void gpuRemove(GpuDrivers.Driver d) {
+        try { GpuDrivers.remove(d.id); } catch (Exception e) { toast("GPU driver", "Could not remove it: " + e.getMessage()); return; }
+        showGpuDrivers();
+        toast("GPU driver", d.name + " removed.");
+    }
+
     private void launch() {
         if (busy) return;
+        if (otherGameStops("acit", this::launch)) return;
         busy = true;
         new Thread(() -> {
             try {
@@ -1199,6 +1264,14 @@ public final class LauncherActivity extends Activity {
                 infoLine(info, "Controller or touch", "Everything here works with a controller (D-pad, A to select, B to go back) or by touch.", DIM);
                 col.addView(button("Start setup", null, () -> showGuide(1)));
                 if (ok) col.addView(button("Skip to the home screen", "The game is already imported", () -> finishGuide(false)));
+                col.addView(button("Tools of Destruction", "Set up and play Ratchet & Clank Future: Tools of Destruction instead", () -> {
+                    try { setupFlag().createNewFile(); } catch (Exception ignored) { }
+                    switchGame("tod");
+                }));
+                col.addView(button("Quest for Booty", "Set up and play Ratchet & Clank Future: Quest for Booty instead", () -> {
+                    try { setupFlag().createNewFile(); } catch (Exception ignored) { }
+                    switchGame("qfb");
+                }));
                 break;
             case 1:
                 infoLine(info, "Now", ok ? "Ready: " + store.gameRoot().getPath() : st, ok ? Acit.TEXT_GOOD : Acit.TEXT_BAD);
@@ -1286,31 +1359,37 @@ public final class LauncherActivity extends Activity {
         focusFirst(col);
     }
 
-    private void useInPlace() {
+    private void useInPlace() { useInPlace(REQ_PLACE); }
+
+    private void useInPlace(int req) {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             toast("All files access", "Allow \"All files access\" for this app on the next screen, then come back and pick the folder again.");
             try { startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()))); }
             catch (Exception e) { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
             return;
         }
-        pickTree(REQ_PLACE);
+        pickTree(req);
     }
 
-    private void pickEboot() {
+    private void pickEboot() { pickEboot(REQ_EBOOT); }
+
+    private void pickEboot(int req) {
         if (busy || !canChangeGameFiles()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivityForResult(i, REQ_EBOOT);
+        startActivityForResult(i, req);
     }
 
-    private void pickIso() {
+    private void pickIso() { pickIso(REQ_ISO); }
+
+    private void pickIso(int req) {
         if (busy || !canChangeGameFiles()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE); i.setType("*/*");
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(i, REQ_ISO);
+        startActivityForResult(i, req);
     }
 
     private void pickDiscKey() {
@@ -1346,7 +1425,7 @@ public final class LauncherActivity extends Activity {
 
     private void runIso(Uri uri, Uri discKey) {
         if (busy) return;
-        pendingIso = uri; busy = true; cancel = false;
+        pendingIso = uri; isoForTod = false; busy = true; cancel = false;
         final int gs = guideStep;
         LinearLayout[] screen = screen("Import", "Importing your ISO", null);
         guideStep = gs;
@@ -1643,22 +1722,25 @@ public final class LauncherActivity extends Activity {
             setLayoutParams(rowParams(60));
             addInfoHint();
         }
-        void refresh() { value = d.labelOf(value(d)); invalidate(); }
+        /** The value now, and where a change goes: settings.txt here, tod.ini in TodRow. */
+        String cur() { return value(d); }
+        void write(String v) throws Exception { store.putSetting(d.key, v); }
+        void refresh() { value = d.labelOf(cur()); invalidate(); }
         /** After a change: the row, the help, and whatever else the screen shows from it. */
         void changed() { }
         void set(String v) {
-            try { store.putSetting(d.key, v); } catch (Exception e) { toast("Settings", e.getMessage()); return; }
+            try { write(v); } catch (Exception e) { toast("Settings", e.getMessage()); return; }
             refresh();
             showHelpFor();
             changed();
         }
         void step(int dir) {
-            int i = d.indexOf(value(d)), n = d.values.length;
+            int i = d.indexOf(cur()), n = d.values.length;
             set(d.values[((i + dir) % n + n) % n]);
         }
         void choose() {
             if (d.values.length == 2) { step(1); return; }
-            final String cur = value(d);
+            final String cur = cur();
             final int at = d.indexOf(cur);
             String[] labels = new String[d.values.length];
             Runnable[] acts = new Runnable[d.values.length];
@@ -1670,11 +1752,11 @@ public final class LauncherActivity extends Activity {
             dialog(d.label, d.help, labels, acts, at);
         }
         void explain() {
-            dialog(d.label, d.help + "\n\nNow: " + d.labelOf(value(d)) + "      Default: " + d.labelOf(d.def),
+            dialog(d.label, d.help + "\n\nNow: " + d.labelOf(cur()) + "      Default: " + d.labelOf(d.def),
                     new String[] { "OK" }, new Runnable[] { () -> requestFocus() });
         }
         void showHelpFor() {
-            if (help != null) help.setText(d.label.toUpperCase(Locale.US) + "\n" + d.help + "\n\nNow: " + d.labelOf(value(d))
+            if (help != null) help.setText(d.label.toUpperCase(Locale.US) + "\n" + d.help + "\n\nNow: " + d.labelOf(cur())
                     + "      Default: " + d.labelOf(d.def));
         }
         @Override public boolean onKeyDown(int code, KeyEvent e) {
@@ -1766,8 +1848,10 @@ public final class LauncherActivity extends Activity {
      * (controller). Not focusable, so the D-pad stays in the list. Scrolls sideways when narrow, with
      * the current tab in view.
      */
-    private View categoryStrip(int cur) {
-        final String[] cats = cats();
+    private View categoryStrip(int cur) { return tabStrip(cats(), cur, this::showSettings); }
+
+    /** Tabs over a settings list (either game's), this one lit; go(k) shows tab k. */
+    private View tabStrip(final String[] cats, int cur, java.util.function.IntConsumer go) {
         LinearLayout strip = new LinearLayout(this);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         strip.setGravity(Gravity.CENTER_VERTICAL);
@@ -1776,7 +1860,7 @@ public final class LauncherActivity extends Activity {
         View lit = null;
         for (int i = 0; i < cats.length; i++) {
             final int k = i;
-            Acit.Button t = new Acit.Button(this, cats[i], null, () -> showSettings(k));
+            Acit.Button t = new Acit.Button(this, cats[i], null, () -> go.accept(k));
             t.accent = i == cur;
             t.setFocusable(false);
             int w = (int) (measure.measureText(cats[i]) + dp(62));
@@ -2264,6 +2348,831 @@ public final class LauncherActivity extends Activity {
         dialog("Restore which backup?", "Your saves now are backed up first, so a restore can be undone.", names, acts);
     }
 
+    /* ---- Tools of Destruction and Quest for Booty (TodStore, TodActivity, QfbActivity) ----------------------
+     * The other games in this app, as in the Windows launcher: a game bar at the top of the home screen
+     * (Tools of Destruction first, as there), L1 / R1 on the home screen switch. Their files are under tod/ and
+     * qfb/ (TodStore); each runs in its own process (":tod", TodActivity: libtod.so; ":qfb", QfbActivity:
+     * libqfb.so) with its own lower-screen page. Quest for Booty is Tools of Destruction's engine, so the same
+     * pages serve both (tod is the selected one). Their settings are the game's tod.ini / qfb.ini, read and
+     * written by the game's own rules. Only one game runs at a time: starting one while another runs asks to
+     * close the other first. */
+
+    private static final String PREFS = "launcher", PREF_GAME = "game";
+    /** The game bar, left to right: the launcher's choice keys (TodStore.Spec.key, "acit"). */
+    private static final String[] GAMES = { "tod", "qfb", "acit", "nexus" };
+    private static final String[] GAME_NAMES = { "Tools of Destruction", "Quest for Booty", "A Crack in Time", "Into the Nexus" };
+
+    private String gameKey() { return todGame ? tod.spec.key : "acit"; }
+    private int gameIndex() { return java.util.Arrays.asList(GAMES).indexOf(gameKey()); }
+    private TodStore sideStore(String key) { return TodStore.QFB.key.equals(key) ? qfbStore : todStore; }
+
+    /** The game bar's choice from the last session; a new install opens on whichever game is set up. */
+    private void loadGameChoice() {
+        String g = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GAME, null);
+        if ("nexus".equals(g)) return;   /* onCreate opens its pages */
+        if (g != null) { todGame = !g.equals("acit"); tod = sideStore(g); return; }
+        boolean todOk = todStore.gameDataStatus().equals("ok"), qfbOk = qfbStore.gameDataStatus().equals("ok");
+        todGame = !store.gameStatus().equals("ok") && (todOk || qfbOk);
+        tod = !todOk && qfbOk ? qfbStore : todStore;
+    }
+
+    /** Into the Nexus has its own pages (com.racacit.nexus, scripts/import_nexus.py) over this launcher. */
+    private void openNexus() {
+        startActivity(new Intent(this, com.racacit.nexus.LauncherActivity.class));
+        overridePendingTransition(0, 0);
+    }
+
+    private void switchGame(String g) {
+        if (busy) return;
+        if (g.equals("nexus")) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GAME, g).apply();
+            openNexus();
+            return;
+        }
+        todGame = !g.equals("acit");
+        if (todGame) tod = sideStore(g);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GAME, g).apply();
+        bg.setArt(todGame ? tod.cachedKeyArt() : Art.cachedKeyArt());
+        loadArt();
+        showHome();
+    }
+
+    /** The selected game's key art behind the launcher, and its tile on the home screen (decoded off the UI thread). */
+    private void loadArt() {
+        final boolean t = todGame;
+        final TodStore game = tod;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        final int side = Math.max(dm.widthPixels, dm.heightPixels);
+        new Thread(() -> {
+            Bitmap a, icon;
+            if (t) {
+                if (!game.artPresent() && game.gameDataStatus().equals("ok")) game.refreshArt();
+                a = game.keyArt(side); icon = game.icon();
+            } else {
+                if (!Art.present(store) && store.gameStatus().equals("ok")) Art.refresh(store);
+                a = Art.keyArt(store, side); icon = Art.icon(store);
+            }
+            ui.post(() -> {
+                if (isDestroyed() || todGame != t || (t && tod != game)) return;
+                bg.setArt(a);
+                if (homeIcon != null) {
+                    homeIcon.setImageBitmap(icon);
+                    homeIcon.setVisibility(icon == null ? View.GONE : View.VISIBLE);
+                }
+            });
+        }, "launcher-art").start();
+    }
+
+    /** The games as tabs over the home screen, this one lit: tap one, or L1 / R1. Not focusable: the D-pad stays in the list. */
+    private View gameBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setPadding(0, 0, 0, dp(6));
+        final int lit = gameIndex();
+        for (int i = 0; i < GAMES.length; i++) {
+            final String g = GAMES[i];
+            final boolean on = i == lit;
+            Acit.Button b = new Acit.Button(this, GAME_NAMES[i], null, () -> { if (!on) switchGame(g); });
+            b.accent = on;
+            b.setFocusable(false);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, rowH(50), 1);
+            if (i > 0) lp.leftMargin = dp(4);
+            if (i < GAMES.length - 1) lp.rightMargin = dp(4);
+            bar.addView(b, lp);
+        }
+        return bar;
+    }
+
+    /** The app process a game runs in, or -1: ":game" A Crack in Time, ":tod" Tools of Destruction, ":qfb" Quest for Booty. */
+    private int gamePid(String suffix) {
+        android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        List<android.app.ActivityManager.RunningAppProcessInfo> processes = manager == null ? null : manager.getRunningAppProcesses();
+        if (processes != null) for (android.app.ActivityManager.RunningAppProcessInfo p : processes)
+            if ((getPackageName() + suffix).equals(p.processName)) return p.pid;
+        return -1;
+    }
+
+    /** Runs then once the process is gone (polled; a game ends its process within a second of quitting). */
+    private void waitGone(String suffix, Runnable then) {
+        final long until = System.currentTimeMillis() + 8000;
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (gone()) return;
+                if (gamePid(suffix) < 0) { then.run(); return; }
+                if (System.currentTimeMillis() > until) { toast("Still closing", "The other game has not closed yet. Try Play again in a moment."); return; }
+                ui.postDelayed(this, 150);
+            }
+        });
+    }
+
+    /** True when another game runs: then a dialog offers to close it and start this one (self: "acit", "tod", "qfb"; retry). */
+    private boolean otherGameStops(String self, Runnable retry) {
+        String suffix = null, other = null;
+        int pid = -1;
+        for (int i = 0; i < GAMES.length && pid < 0; i++) {
+            if (GAMES[i].equals(self)) continue;
+            suffix = GAMES[i].equals("acit") ? ":game" : ":" + GAMES[i];
+            other = GAME_NAMES[i];
+            pid = gamePid(suffix);
+        }
+        if (pid < 0) return false;
+        final String otherSuffix = suffix;
+        final int otherPid = pid;
+        String me = GAME_NAMES[Math.max(0, java.util.Arrays.asList(GAMES).indexOf(self))];
+        dialog(other + " is running", "One game at a time. Close " + other + " (anything not saved there is lost) and start " + me + "?",
+                new String[] { "Close it and play", "Cancel" },
+                new Runnable[] { () -> { android.os.Process.killProcess(otherPid); waitGone(otherSuffix, retry); }, null });
+        return true;
+    }
+
+    /** "Restart" in Tools of Destruction (TodActivity.leave): start it again once its process has ended. */
+    private void takeRelaunch(Intent i) {
+        if (i == null || !i.getBooleanExtra(TodActivity.EXTRA_TOD_RELAUNCH, false)) return;
+        i.removeExtra(TodActivity.EXTRA_TOD_RELAUNCH);
+        if (!todGame || tod != todStore) switchGame("tod");
+        waitGone(":tod", this::todLaunch);
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        setIntent(i);
+        String g = i.getStringExtra("game");   /* back from Into the Nexus's pages: that game, or "" = the one shown here */
+        if (g != null) { i.removeExtra("game"); switchGame(g.isEmpty() ? gameKey() : g); return; }
+        takeRelaunch(i);
+    }
+
+    private void showTodHome() {
+        guideStep = -1;
+        String st = tod.gameStatus();
+        boolean ok = st.equals("ok");
+        long last = tod.lastPlay().lastModified();
+        LinearLayout[] s = screen(ok ? (last > 0 ? "Last played " + ago(last) : "Ready to play") : "Set up your game to play",
+                tod.spec.name, null);
+        redraw = this::showTodHome;
+        padScreen = this::showTodHome;
+        prevTab = () -> switchGame(GAMES[(GAMES.length + gameIndex() - 1) % GAMES.length]);
+        nextTab = () -> switchGame(GAMES[(gameIndex() + 1) % GAMES.length]);
+        LinearLayout info = s[0], col = s[1];
+        col.addView(gameBar());
+        List<String> pads = controllers();
+
+        Bitmap icon = tod.cachedIcon();
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(2), 0, 0, dp(8));
+        homeIcon = new ImageView(this);
+        homeIcon.setImageBitmap(icon);
+        homeIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        homeIcon.setVisibility(icon == null ? View.GONE : View.VISIBLE);
+        /* ToD: the title logo cut from the boot movie (~2.7:1, TodStore.icon), wider than an ICON0 tile */
+        LinearLayout.LayoutParams iconLayout = tod.spec == TodStore.TOD
+                ? new LinearLayout.LayoutParams(dp(196), dp(76)) : new LinearLayout.LayoutParams(dp(132), dp(132 * 176 / 320));
+        iconLayout.rightMargin = dp(14);
+        top.addView(homeIcon, iconLayout);
+        LinearLayout what = new LinearLayout(this);
+        what.setOrientation(LinearLayout.VERTICAL);
+        what.addView(text("Ratchet & Clank Future", 13, DIM, true));
+        what.addView(text(tod.spec.name, 22, Acit.TEXT, true));
+        what.addView(text(tod.spec.release + " (" + tod.spec.titleId + ")  ·  RACiT " + version(), 13, DIM, false));
+        top.addView(what);
+        col.addView(top);
+
+        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Set up your game first", this::todPlay);
+        play.accent = ok;
+        play.glyph = glyph(GlyphCore.START);
+        play.setLayoutParams(rowParams(84));
+        col.addView(play);
+        if (!ok) { Acit.Button g = button("Set up the game", "Your copy of " + tod.spec.name + " and its EBOOT.elf", this::showTodImport); g.accent = true; col.addView(g); }
+
+        LinearLayout stat = new LinearLayout(this);
+        stat.setOrientation(LinearLayout.VERTICAL);
+        stat.setPadding(dp(8), dp(10), dp(8), 0);
+        statusLine(stat, ok ? 1 : -1, "Game", ok ? "Ready" : st, ok ? Acit.TEXT_GOOD : Acit.TEXT_BAD);
+        boolean todTouch = !"0".equals(store.setting("RACACIT_TOUCH", "1"));
+        statusLine(stat, !pads.isEmpty() || todTouch ? 1 : -1, "Controls", !pads.isEmpty() ? TextUtils.join(", ", pads)
+                : todTouch ? "Touch controls (no controller connected)" : "No controller, and touch controls are off",
+                !pads.isEmpty() || todTouch ? Acit.TEXT : Acit.TEXT_BAD);
+        String scale = tod.iniGet("RSX_SCALE"), fps = tod.spec == TodStore.QFB ? null : tod.iniGet("TOD_FPS");
+        statusLine(stat, 1, "Graphics", (scale.isEmpty() ? "720p" : todDef("RSX_SCALE").labelOf(scale)) + "  ·  "
+                + (fps == null ? "The game's own frame rate" : fps.isEmpty() ? "Original frame rate (30)" : fps + " fps target"), Acit.TEXT);
+        boolean comp = store.companionEnabled(), two = secondDisplay();
+        if (two) statusLine(stat, comp ? 1 : 0, "Dual screen", comp ? "Companion on the lower screen" : "Companion is off",
+                comp ? Acit.TEXT_GOOD : DIM);
+        List<File> slots = tod.saveSlots();
+        long newest = tod.lastSaved();
+        statusLine(stat, 0, "Progress", slots.isEmpty() ? "No saves yet" : slots.size() + (slots.size() == 1 ? " save" : " saves")
+                + (newest > 0 ? ", saved " + ago(newest) : ""), DIM);
+        col.addView(stat);
+
+        heading(info, "Set up");
+        info.addView(tiles(
+                tile("Settings", "Graphics, controls, game", () -> showTodSettings(0)),
+                tile("Controls", pads.isEmpty() ? (todTouch ? "Touch controls" : "Controllers") : "Connected", this::showControls),
+                tile("Saves", slots.isEmpty() ? "Import, restore" : "Back up, restore", this::showTodSaves),
+                tile("Game files", ok ? "Re-import, EBOOT.elf" : "Start here", this::showTodImport)));
+        heading(info, "More");
+        info.addView(tiles(
+                tile("Diagnostics", store.debugFlag().exists() ? "Logging on" : "Logs", this::showTodLogs),
+                tile("Credits", "Who made this port", this::showTodCredits),
+                tile("Update app", "Check, install", this::showUpdate),
+                tile("Help", "Tips, problems", () -> showHelp(0)),
+                gpuTile()));
+        focusFirst(col);
+    }
+
+    private void todPlay() {
+        String st = tod.gameStatus();
+        if (!st.equals("ok")) { toast("Game not ready", st + "\n\nUse Game files first."); return; }
+        long now = System.currentTimeMillis();
+        if (busy || now - lastPlay < 3000) return;
+        lastPlay = now;
+        todLaunch();
+    }
+
+    private void todLaunch() {
+        if (busy || gone()) return;
+        if (otherGameStops(tod.spec.key, this::todLaunch)) return;
+        busy = true;
+        new Thread(() -> {
+            try {
+                tod.backupSaves("launch");
+                tod.writeLaunchEnv(this);
+            } catch (Exception e) {
+                ui.post(() -> { busy = false; if (!gone()) toast("Could not start", "Your saves or launch settings could not be prepared. " + e.getMessage()); });
+                return;
+            }
+            try { Store.writeText(tod.lastPlay(), Long.toString(System.currentTimeMillis())); } catch (Exception ignored) { }
+            ui.post(() -> {
+                busy = false;
+                if (gone()) return;
+                /* on the main screen (the Thor's top one), its own task: the companion gets the other screen */
+                startActivity(new Intent(this, tod.spec == TodStore.QFB ? QfbActivity.class : TodActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+            });
+        }).start();
+    }
+
+    /* ---- Tools of Destruction: its game files ------------------------------------------------------- */
+
+    private boolean isoForTod;   /* the .dkey asked for belongs to a Tools of Destruction .iso */
+
+    private void showTodImport() {
+        LinearLayout[] s = screen(tod.spec.name, "Game files", this::showHome);
+        redraw = this::showTodImport;
+        LinearLayout info = s[0], col = s[1];
+        String st = tod.gameDataStatus();
+        infoLine(info, "Game", st.equals("ok") ? "Ready: " + tod.gameRoot().getPath() : st, st.equals("ok") ? Acit.TEXT_GOOD : Acit.TEXT_BAD);
+        File e = tod.eboot();
+        String prog;
+        if (!e.isFile()) prog = "No EBOOT.elf yet: Add EBOOT.elf below, or keep it in " + (tod.spec.psn ? "USRDIR." : "PS3_GAME/USRDIR.");
+        else { try { EbootFile.validate(e); prog = e.getPath(); } catch (Exception problem) { prog = e.getPath() + ": " + problem.getMessage(); } }
+        infoLine(info, "Program", prog, e.isFile() ? Acit.TEXT : Acit.TEXT_BAD);
+        if (tod.spec.psn) infoLine(info, "What to pick", "Your own decrypted copy of " + tod.spec.fullName + ", " + tod.spec.release + " release ("
+                + tod.spec.titleId + "): its folder, the one with PARAM.SFO and USRDIR (or a folder that contains PS3_GAME). Then its "
+                + "decrypted EBOOT.elf, unless it is in USRDIR already; either can come first. Nothing from the game is included in this app.", Acit.TEXT);
+        else infoLine(info, "What to pick", "Your own decrypted dump of " + tod.spec.fullName + ", " + tod.spec.release + " ("
+                + tod.spec.titleId + "): the folder that contains PS3_GAME, or a .iso. Then its decrypted EBOOT.elf (version 1.00), "
+                + "unless it is in PS3_GAME/USRDIR already; either can come first. Nothing from the game is included in this app.", Acit.TEXT);
+        infoLine(info, "Copy into the app", "Safest; needs as much free space as the game takes, and a few minutes.", DIM);
+        infoLine(info, "Use where it is", "No copy, but needs \"All files access\" for this app.", DIM);
+        col.addView(button("Copy into the app", "Pick the folder", () -> pickTree(REQ_TOD_COPY)));
+        if (!tod.spec.psn)   /* a Store release has no disc image */
+            col.addView(button("Import a .iso", "Read without changes; checked and staged before replacing the app's copy", () -> pickIso(REQ_TOD_ISO)));
+        col.addView(button("Use where it is", "Pick the folder", () -> useInPlace(REQ_TOD_PLACE)));
+        col.addView(button("Add EBOOT.elf", "Copies your decrypted program into this app", () -> pickEboot(REQ_TOD_EBOOT)));
+        col.addView(button("Refresh key art", "The game's picture and icon for the launcher", () -> new Thread(() -> {
+            String m = tod.refreshArt();
+            ui.post(() -> { loadArt(); if (!gone()) { showTodImport(); toast("Key art", m); } });
+        }).start()));
+        col.addView(button("Back", null, this::showHome));
+        focusFirst(col);
+    }
+
+    private void afterTodImport(String result) {
+        loadArt();
+        if (gone()) return;
+        showTodImport();
+        toast("Game files", result);
+    }
+
+    private String todReadyLine() {
+        String st = tod.gameStatus();
+        return st.equals("ok") ? "Ready to play." : st;
+    }
+
+    private void runTodCopy(Uri tree) {
+        cancel = false; busy = true;
+        LinearLayout[] s = screen(tod.spec.name, "Copying your game", null);
+        CopyProgress pr = new CopyProgress(s[0], "Your game is copied into this app's own folder. Keep the launcher open; "
+                + "the device may get warm. Cancel removes what was copied so far.");
+        s[1].addView(button("Cancel", null, () -> cancel = true));
+        focusFirst(s[1]);
+        new Thread(() -> {
+            String result;
+            try {
+                long n = new Importer(this, tree).copyInto(tod.gameDir(), pr);
+                tod.putLauncherSetting("GAME", null);
+                result = "Copied " + Store.size(n) + ".\n\n" + todReadyLine();
+                String data = tod.gameDataStatus();
+                if (data.equals("ok")) result += "\n" + tod.refreshArt();
+            } catch (Exception e) { result = cancel ? "Cancelled. Nothing was changed." : "The copy failed: " + e.getMessage(); }
+            final String r = result;
+            busy = false;
+            ui.post(() -> afterTodImport(r));
+        }).start();
+    }
+
+    private void todUsePlace(Uri tree) {
+        new Thread(() -> {
+            String result;
+            try {
+                String path = new Importer(this, tree).folderPath();
+                if (path == null) throw new Exception("That folder is not on this device's storage. Copy it into the app instead.");
+                String previous = tod.launcherSetting("GAME");
+                tod.putLauncherSetting("GAME", path);
+                String data = tod.gameDataStatus();
+                if (!data.equals("ok")) { tod.putLauncherSetting("GAME", previous); throw new Exception(data); }
+                result = "Using the game at\n" + path + "\n\n" + todReadyLine() + "\n" + tod.refreshArt();
+            } catch (Exception e) { result = e.getMessage(); }
+            final String r = result;
+            ui.post(() -> afterTodImport(r));
+        }).start();
+    }
+
+    private void runTodIso(Uri uri, Uri discKey) {
+        if (busy) return;
+        pendingIso = uri; isoForTod = true; busy = true; cancel = false;
+        LinearLayout[] screen = screen(tod.spec.name, "Importing your ISO", null);
+        CopyProgress progress = new CopyProgress(screen[0], "The image is read without changes. Files are checked and staged before replacing this app's game. "
+                + "Your existing game stays if the import fails or is cancelled. Keep the app open.");
+        screen[1].addView(button("Cancel", null, () -> cancel = true));
+        focusFirst(screen[1]);
+        new Thread(() -> {
+            try (IsoImage image = openIso(uri)) {
+                if (discKey != null) {
+                    try (InputStream key = getContentResolver().openInputStream(discKey)) {
+                        if (key == null) throw new java.io.IOException("Could not read the selected .dkey.");
+                        image.setDiscKey(new String(Store.readAll(key, 256), java.nio.charset.StandardCharsets.US_ASCII));
+                    }
+                }
+                long copied = GameIsoImport.importInto(image, tod.gameDir(), new GameIsoImport.Progress() {
+                    @Override public boolean cancelled() { return cancel; }
+                    @Override public void update(String path, long done, long total) { progress.update(path, done, total); }
+                }, staged -> {
+                    File elf = tod.programEboot().isFile() ? tod.programEboot() : new File(staged, "PS3_GAME/USRDIR/EBOOT.elf");
+                    if (elf.isFile()) EbootFile.validate(elf);
+                    if (!new File(staged, "PS3_GAME/USRDIR/packed").isDirectory()) throw new java.io.IOException("The ISO has no PS3_GAME/USRDIR/packed.");
+                }, tod.spec.titleId, tod.spec.name + " (USA)", false);
+                tod.putLauncherSetting("GAME", null);
+                final String message = "Imported " + Store.size(copied) + ". " + todReadyLine() + "\n" + tod.refreshArt();
+                ui.post(() -> { busy = false; pendingIso = null; isoForTod = false; afterTodImport(message); });
+            } catch (GameIsoImport.KeyRequired needsKey) {
+                ui.post(() -> {
+                    busy = false;
+                    if (gone()) return;
+                    showTodImport();
+                    dialog("Disc key needed", "This ISO needs the 32-digit disc key from your own dump. Select its .dkey file. "
+                            + "The key is used for this import and is not saved by the app.", new String[] { "Select .dkey", "Cancel" },
+                            new Runnable[] { this::pickDiscKey, () -> { pendingIso = null; isoForTod = false; } });
+                });
+            } catch (Exception failure) {
+                final String message = cancel ? "Import cancelled. Your existing game was kept." : "ISO import failed: " + failure.getMessage();
+                ui.post(() -> { busy = false; pendingIso = null; isoForTod = false; afterTodImport(message); });
+            }
+        }).start();
+    }
+
+    private void importTodEboot(Uri uri) {
+        if (busy) return;
+        discardEboot(); busy = true;
+        new Thread(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                EbootFile.Candidate candidate = EbootFile.stage(in, tod.programEboot().getParentFile());
+                ui.post(() -> {
+                    busy = false;
+                    if (gone()) { candidate.close(); return; }
+                    pendingEboot = candidate;
+                    if (tod.spec.elfSha256.equals(candidate.sha256)) installTodEboot(candidate);
+                    else {
+                        dialog("Check this EBOOT.elf", "This is a PS3 program, but not the decrypted " + tod.spec.release + " " + tod.spec.titleId
+                                + (tod.spec.psn ? "" : " version 1.00") + " EBOOT.elf this port was made from. Another region or an updated program will not run.\n\nSHA-256: " + candidate.sha256,
+                                new String[] { "Cancel", "Use this file" }, new Runnable[] { this::discardEboot, () -> installTodEboot(candidate) });
+                        back = () -> { closeDialog(); discardEboot(); };
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> { busy = false; if (!gone()) toast("Could not add EBOOT.elf", e.getMessage()); });
+            }
+        }).start();
+    }
+
+    private void installTodEboot(EbootFile.Candidate candidate) {
+        busy = true;
+        new Thread(() -> {
+            String result;
+            try { candidate.install(tod.programEboot()); result = "EBOOT.elf added. " + todReadyLine(); }
+            catch (Exception e) { result = "Could not install EBOOT.elf: " + e.getMessage(); }
+            finally { candidate.close(); }
+            final String message = result;
+            ui.post(() -> { pendingEboot = null; busy = false; afterTodImport(message); });
+        }).start();
+    }
+
+    /* ---- Tools of Destruction: settings (tod.ini) ------------------------------------------------------
+     * The Windows launcher's list (app.cpp tod_opts) without what Android has no use for: window mode and size,
+     * VSync, ray tracing, reflections, Intel P-cores, Discord, the mouse, DualSense, Xbox triggers, the debug
+     * teleport menu, the combat log, the Direct3D shader prewarm, the Windows audio device. A row's default is
+     * what the game does with the key unset; Reset puts the Android template's values back. "Device" holds the
+     * app's own settings both games use (screen refresh, sustained performance, the companion). */
+
+    private static Def todRow(String cat, String key, String label, String def, String help, String[] values, String[] labels) {
+        return new Def(cat, key, label, def, help, values, labels);
+    }
+
+    static final Def[] TOD_SETTINGS = {
+        todRow("Display", "TOD_FPS", "Frame rate limit", "",
+                "The game's frame-rate target. Original is the PS3's own pace (30 in many places). 60 is smoother and takes more power "
+                + "and heat; 120 suits a 120 Hz screen on a fast device. The game's Options menu changes it too, at once.",
+                new String[] { "", "30", "60", "120" }, new String[] { "Original (30)", "30 fps", "60 fps", "120 fps" }),
+        todRow("Display", "TOD_ASPECT", "Aspect ratio (experimental)", "",
+                "Wider screens: the 3D view widens (you see more at the sides) and fills the screen; the HUD and menus stay 16:9 in the "
+                + "middle. Auto takes the screen's own shape (a phone's 20:9). Applies at the next start.",
+                new String[] { "", "auto", "21:9", "32:9" }, new String[] { "16:9 (original)", "Auto (the screen's)", "21:9", "32:9" }),
+        todRow("Display", "RSX_CROP_BARS", "Crop black bars", "",
+                "The game draws its picture 704 lines high in a 720-line frame, which leaves thin black bars at the top and bottom (the PS3 "
+                + "shows them too). On cuts them and stretches the picture 2.3% taller.",
+                new String[] { "", "8" }, new String[] { "Off", "On" }),
+        todRow("Image", "RSX_SCALE", "Internal resolution", "1",
+                "The resolution the game renders at, a multiple of the PS3's 1280 x 720. Higher is sharper and costs GPU time; the "
+                + "screen's own resolution does not change. 720p suits most phones and handhelds.",
+                new String[] { "0.75", "1", "1.5", "2" }, new String[] { "540p (faster, softer)", "720p (native)", "1080p", "1440p" }),
+        todRow("Image", "RSX_AA", "Anti-aliasing", "off",
+                "Smooths jagged edges. FXAA is cheap and slightly soft; MSAA is cleaner but costs a lot of GPU time and memory on a phone.",
+                new String[] { "off", "fxaa", "msaa2", "msaa4" }, new String[] { "Off", "FXAA", "MSAA x2", "MSAA x4" }),
+        todRow("Image", "RSX_ANISO", "Anisotropic filtering", "16",
+                "Sharper textures on ground and walls seen at an angle. 4x costs little; 16x is the game's default on Windows.",
+                new String[] { "1", "2", "4", "8", "16" }, new String[] { "Trilinear (off)", "2x", "4x", "8x", "16x" }),
+        todRow("Image", "RSX_TEX_LOD_BIAS", "Texture sharpness", "0",
+                "Sharper picks finer texture detail levels (more shimmer on fine patterns). Applies at the next start.",
+                new String[] { "0", "-0.5", "-1" }, new String[] { "Default", "Sharper", "Sharpest" }),
+        todRow("Image", "RSX_SHADOW_SCALE", "Shadow resolution", "1",
+                "Resolution of the per-object shadow maps, on top of the internal resolution. Higher costs GPU memory and time. Applies at the next start.",
+                new String[] { "1", "2", "4" }, new String[] { "Standard", "High", "Very high" }),
+        todRow("Image", "RSX_BLOOM_SCALE", "Bloom resolution", "1",
+                "Resolution of the glow (bloom) blur. Applies at the next start.",
+                new String[] { "1", "2", "4" }, new String[] { "Standard", "High", "Very high" }),
+        todRow("Image", "TOD_FPS_COUNTER", "FPS counter", "0",
+                "A frame-rate readout over the game. Detailed adds the frame time and the 1% low of the last 5 seconds.",
+                new String[] { "0", "1", "2" }, new String[] { "Off", "FPS", "Detailed" }),
+        todRow("Performance", "TOD_DECRYPT_FPS", "Decrypter at 60 fps", "1",
+                "The decrypter minigame runs at 60 fps when the frame rate limit is above 60 (its ball would move too fast otherwise).",
+                new String[] { "1", "0" }, new String[] { "On", "Off" }),
+        todRow("Performance", "RSX_DRAW_SPLIT", "Draw thread", "",
+                "Two threads: the game's GPU commands are turned into Vulkan work on a thread of their own, as on Windows (faster). "
+                + "One thread is the fallback if a scene shows drawing errors or freezes. Applies at the next start.",
+                new String[] { "", "0" }, new String[] { "Two threads (faster)", "One thread" }),
+        todRow("Performance", "TOD_PERF_DEFAULTS", "Renderer speed-ups", "",
+                "Release 1.3's set of renderer and SPU speed-ups (each one tested on Windows). Off is the 1.1 behaviour: a fallback "
+                + "to try if something draws wrongly. Applies at the next start.",
+                new String[] { "", "0" }, new String[] { "On", "Off (1.1 behaviour)" }),
+        todRow("Controls", "TOD_PAD_SWAP_R1R2", "Swap R1 / R2", "",
+                "Fire with the trigger: R1 and R2 trade places, for any controller.",
+                new String[] { "", "1" }, new String[] { "Off", "On (fire with the trigger)" }),
+        todRow("Controls", "TOD_PAD_SWAP_L1L2", "Swap L1 / L2", "",
+                "L1 and L2 trade places, for any controller.",
+                new String[] { "", "1" }, new String[] { "Off", "On" }),
+        todRow("Controls", "TOD_PROMPTS", "Button prompts", "",
+                "The button pictures in the game's text and menus. Auto follows the controller.",
+                new String[] { "", "ps3", "ps4", "ps5", "xbox", "switch" },
+                new String[] { "Auto", "PlayStation 3", "PlayStation 4", "PlayStation 5", "Xbox", "Nintendo Switch" }),
+        todRow("Game", "PS3_LANG", "Language", "english",
+                "The console language the game sees: text, voices and subtitles. Applies at the next start.",
+                new String[] { "english", "english_gb", "italian", "french", "german", "spanish", "dutch", "portuguese", "finnish",
+                               "swedish", "danish", "norwegian", "korean", "chinese_t", "japanese" },
+                new String[] { "English", "English (UK)", "Italiano", "Français", "Deutsch", "Español", "Nederlands", "Português", "Suomi",
+                               "Svenska", "Dansk", "Norsk", "Korean", "Chinese (Traditional)", "Japanese" }),
+        todRow("Game", "TOD_DIFFICULTY", "Difficulty", "",
+                "How hard the fights are. Medium is the game's own.",
+                new String[] { "story", "easy", "", "hard", "extreme" }, new String[] { "Story", "Easy", "Medium (the game's)", "Hard", "Extreme" }),
+        todRow("Game", "TOD_DIFF_LOCK", "Hold the difficulty", "",
+                "On keeps the difficulty you chose. Off lets the game adjust it as you play (its dynamic difficulty).",
+                new String[] { "", "0" }, new String[] { "On", "Off (dynamic)" }),
+        todRow("Game", "PS3_NO_FMV", "Movies", "",
+                "Skip leaves out the game's pre-rendered movies.",
+                new String[] { "", "1" }, new String[] { "Play", "Skip" }),
+        todRow("Game", "TOD_ARMOR_LOOK", "Armor look", "",
+                "Hidden shows Ratchet in his normal suit whatever armor he wears (the armor still protects him).",
+                new String[] { "", "hidden" }, new String[] { "Shown", "Hidden (normal suit)" }),
+        todRow("Game", "TOD_REMOVE_HELMET", "Remove helmet", "",
+                "Ratchet without his helmet.",
+                new String[] { "", "1" }, new String[] { "Off", "On" }),
+        todRow("Game", "TOD_BAREFOOT", "Barefoot", "",
+                "Ratchet without his boots.",
+                new String[] { "", "1" }, new String[] { "Off", "On" }),
+        todRow("Game", "TOD_SHOP_ALL_WEAPONS", "All weapons in shops", "",
+                "Every weapon for sale from the start (with or without the RYNO).",
+                new String[] { "", "1", "2" }, new String[] { "Off", "On", "On, with the RYNO" }),
+        todRow("Game", "TOD_SAVE_PICKER", "Save list", "",
+                "On: Continue and Load show a list of your saves (a dialog over the game). Off: the game's own save screens.",
+                new String[] { "", "0" }, new String[] { "On", "Off (the game's own)" }),
+        todRow("Sound", "PPU_AUDIO_BOOST", "Sound boost", "",
+                "Runs the game's sound threads at a higher priority, so heavy scenes do not crackle.",
+                new String[] { "", "0" }, new String[] { "On", "Off" }),
+        todRow("Sound", "AUDIO_LATENCY_MS", "Audio delay", "32",
+                "Sound held in reserve before it plays. More is steadier on a busy device; less keeps movies in sync. The game adds "
+                + "more by itself if it runs dry.",
+                new String[] { "16", "32", "48", "64", "100" }, new String[] { "16 ms", "32 ms", "48 ms", "64 ms", "100 ms" }),
+    };
+
+    /* Quest for Booty's rows: only what libqfb.so reads on Android (A Crack in Time's renderer through acitr_bridge.c,
+     * ToD's pad, prompts, audio and file code). No frame-rate target yet (the game paces itself), no language list
+     * (the USA Store release's languages are not checked yet). */
+    static final Def[] QFB_SETTINGS = {
+        todRow("Image", "RSX_SCALE", "Internal resolution", "1",
+                "The resolution the game renders at, a multiple of the PS3's 1280 x 720. Higher is sharper and costs GPU time; the "
+                + "screen's own resolution does not change. 720p suits most phones and handhelds. Applies at the next start.",
+                new String[] { "0.75", "1", "1.5", "2" }, new String[] { "540p (faster, softer)", "720p (native)", "1080p", "1440p" }),
+        todRow("Image", "RSX_ANISO", "Anisotropic filtering", "4",
+                "Sharper textures on ground and walls seen at an angle. 4x costs little on a phone GPU.",
+                new String[] { "1", "2", "4", "8", "16" }, new String[] { "Trilinear (off)", "2x", "4x", "8x", "16x" }),
+        todRow("Performance", "RSX_DRAW_SPLIT", "Draw thread", "",
+                "Two threads: the game's GPU commands are turned into Vulkan work on a thread of their own (faster). One thread is "
+                + "the fallback if a scene shows drawing errors or freezes. Applies at the next start.",
+                new String[] { "", "0" }, new String[] { "Two threads (faster)", "One thread" }),
+        todRow("Performance", "QFB_PERF_DEFAULTS", "Speed-ups", "",
+                "The Windows release's renderer and SPU speed-ups. Off is a fallback to try if something draws or behaves wrongly. "
+                + "Applies at the next start.",
+                new String[] { "", "0" }, new String[] { "On", "Off" }),
+        todRow("Controls", "TOD_PAD_SWAP_R1R2", "Swap R1 / R2", "",
+                "Fire with the trigger: R1 and R2 trade places, for any controller.",
+                new String[] { "", "1" }, new String[] { "Off", "On (fire with the trigger)" }),
+        todRow("Controls", "TOD_PAD_SWAP_L1L2", "Swap L1 / L2", "",
+                "L1 and L2 trade places, for any controller.",
+                new String[] { "", "1" }, new String[] { "Off", "On" }),
+        todRow("Controls", "TOD_PROMPTS", "Button prompts", "",
+                "The button pictures in the game's text and menus. Auto follows the controller.",
+                new String[] { "", "ps3", "ps4", "ps5", "xbox", "switch" },
+                new String[] { "Auto", "PlayStation 3", "PlayStation 4", "PlayStation 5", "Xbox", "Nintendo Switch" }),
+        todRow("Game", "PS3_NO_FMV", "Movies", "",
+                "Skip leaves out the game's pre-rendered movies.",
+                new String[] { "", "1" }, new String[] { "Play", "Skip" }),
+        todRow("Sound", "PPU_AUDIO_BOOST", "Sound boost", "",
+                "Runs the game's sound threads at a higher priority, so heavy scenes do not crackle.",
+                new String[] { "", "0" }, new String[] { "On", "Off" }),
+        todRow("Sound", "AUDIO_LATENCY_MS", "Audio delay", "32",
+                "Sound held in reserve before it plays. More is steadier on a busy device; less keeps movies in sync. The game adds "
+                + "more by itself if it runs dry.",
+                new String[] { "16", "32", "48", "64", "100" }, new String[] { "16 ms", "32 ms", "48 ms", "64 ms", "100 ms" }),
+    };
+
+    /** The selected game's rows (Tools of Destruction's or Quest for Booty's). */
+    private Def[] sideSettings() { return tod.spec == TodStore.QFB ? QFB_SETTINGS : TOD_SETTINGS; }
+
+    private Def todDef(String key) { for (Def d : sideSettings()) if (d.key.equals(key)) return d; return null; }
+
+    /** The app's own settings both games use (settings.txt; RecompActivity reads them for either game). */
+    private static final String[] DEVICE_KEYS = { "RACACIT_REFRESH", "RACACIT_SUSTAINED", "RACACIT_COMPANION" };
+
+    private String[] todCats() {
+        if (tod.spec == TodStore.QFB) return new String[] { "Image", "Performance", "Controls", "Game", "Sound", "Device" };
+        return new String[] { "Display", "Image", "Performance", "Controls", "Game", "Sound", "Device" };
+    }
+
+    /** A Tools of Destruction (Quest for Booty) setting: its line in tod.ini (qfb.ini); with none there, the game's default. */
+    private final class TodRow extends SettingRow {
+        TodRow(Def d, TextView help) { super(d, help); }
+        @Override String cur() { String v = tod.iniGet(d.key); return v.isEmpty() ? d.def : v; }
+        @Override void write(String v) throws Exception { tod.iniPut(LauncherActivity.this, d.key, v); }
+    }
+
+    private void showTodSettings(int cat) {
+        final String[] cats = todCats();
+        final int c = (cat + cats.length) % cats.length;
+        LinearLayout[] s = screen(tod.spec.name + "  ·  Settings  ·  " + (c + 1) + " of " + cats.length, cats[c], this::showHome);
+        redraw = () -> showTodSettings(c);
+        prevTab = () -> showTodSettings(c - 1); nextTab = () -> showTodSettings(c + 1);
+        LinearLayout info = s[0], col = s[1];
+        col.addView(tabStrip(cats, c, this::showTodSettings));
+        TextView help = null;
+        if (wide()) {
+            help = text("", 17, Acit.TEXT, false);
+            help.setLineSpacing(0, 1.12f);
+            info.addView(help);
+        }
+        TextView where = text((help == null ? "" : "\n") + (cats[c].equals("Device")
+                ? "These belong to the app, not to one game: the other games use the same ones."
+                : tod.spec == TodStore.QFB ? "Kept in the game's qfb.ini, which it reads when it starts."
+                : "Kept in the game's tod.ini, which it reads when it starts. Also in the game: its Options menu on the pause screen, "
+                + "or hold Select for 2 seconds.") + " On a controller: left and right change a setting, Triangle tells what it does, "
+                + "L1 / R1 change the category.", 14, DIM, false);
+        where.setLineSpacing(0, 1.08f);
+        info.addView(where);
+        SettingRow first = null;
+        int firstAt = -1;
+        if (cats[c].equals("Device")) {
+            for (String k : DEVICE_KEYS) {
+                Def d = def(k);
+                if (d == null || (k.equals("RACACIT_COMPANION") && !secondDisplay())) continue;
+                SettingRow r = new SettingRow(d, help);
+                if (first == null) { first = r; firstAt = col.getChildCount(); }
+                col.addView(r);
+            }
+        } else for (Def d : sideSettings()) {
+            if (!d.cat.equals(cats[c])) continue;
+            TodRow r = new TodRow(d, help);
+            if (first == null) { first = r; firstAt = col.getChildCount(); }
+            col.addView(r);
+        }
+        if (first != null) first.showHelpFor();
+        if (!cats[c].equals("Device")) {
+            heading(col, "This category");
+            col.addView(button("Reset " + cats[c], "Every setting here back to this app's starting values", () -> dialog("Reset " + cats[c] + "?",
+                    "Every " + cats[c] + " setting goes back to the value it starts with on Android.", new String[] { "Reset", "Cancel" }, new Runnable[] { () -> {
+                        try { for (Def d : sideSettings()) if (d.cat.equals(cats[c])) tod.iniPut(this, d.key, tod.templateGet(this, d.key)); }
+                        catch (Exception e) { toast("Settings", e.getMessage()); }
+                        showTodSettings(c);
+                    }, null })));
+        }
+        if (keepFocus < 0 && firstAt >= 0) keepFocus = firstAt;
+        focusFirst(col);
+    }
+
+    /* ---- Tools of Destruction: saves, diagnostics, credits -------------------------------------------- */
+
+    private void showTodSaves() {
+        LinearLayout[] s = screen(tod.spec.name, "Saves", this::showHome);
+        redraw = this::showTodSaves;
+        LinearLayout info = s[0], col = s[1];
+        DateFormat df = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
+        List<File> slots = tod.saveSlots();
+        if (slots.isEmpty()) infoLine(info, "Saves", "None yet. To carry on from Windows, zip its savedata folder (the "
+                + tod.spec.titleId + " folders in " + tod.spec.key + "\\dev_hdd0\\home\\00000001\\savedata) and use Import saves.", DIM);
+        for (File f : slots) {
+            long t = 0;
+            File[] k = f.listFiles();
+            if (k != null) for (File x : k) t = Math.max(t, x.lastModified());
+            infoLine(info, f.getName(), t > 0 ? "Saved " + df.format(new Date(t)) : "", Acit.TEXT);
+        }
+        File[] bk = tod.backupList();
+        infoLine(info, "Backups", bk.length == 0 ? "None yet (one is made each time you press Play)" : bk.length + ", newest " + bk[bk.length - 1].getName(), DIM);
+        infoLine(info, "Folder", tod.saves().getPath(), DIM);
+        col.addView(button("Export saves", "To a .zip you choose", () -> {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT); i.addCategory(Intent.CATEGORY_OPENABLE); i.setType("application/zip");
+            i.putExtra(Intent.EXTRA_TITLE, tod.spec.key + "-saves.zip");
+            startActivityForResult(i, REQ_TOD_SAVE_OUT);
+        }));
+        col.addView(button("Import saves", "From a .zip (your saves are backed up first)", () -> chooseDocument("application/zip", REQ_TOD_SAVE_IN)));
+        col.addView(button("Back up now", "Keep a backup on this device", () -> {
+            if (busy || !canChangeGameFiles()) return;
+            busy = true;
+            new Thread(() -> {
+                String result;
+                try { File made = tod.backupSaves("manual"); result = made == null ? "No saves to back up." : "Backed up to " + made.getName(); }
+                catch (Exception e) { result = "Backup failed: " + e.getMessage(); }
+                final String message = result;
+                ui.post(() -> { busy = false; if (!gone()) { showTodSaves(); toast("Saves", message); } });
+            }).start();
+        }));
+        if (bk.length > 0) col.addView(button("Restore a backup", "Choose one", this::chooseTodBackup));
+        col.addView(button("Back", null, this::showHome));
+        focusFirst(col);
+    }
+
+    private void chooseTodBackup() {
+        if (busy || !canChangeGameFiles()) return;
+        File[] bk = tod.backupList();
+        String[] names = new String[bk.length + 1];
+        Runnable[] acts = new Runnable[bk.length + 1];
+        DateFormat df = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
+        for (int i = 0; i < bk.length; i++) {   /* newest first */
+            final File f = bk[i];
+            names[bk.length - 1 - i] = df.format(new Date(f.lastModified())) + "  ·  " + f.getName();
+            acts[bk.length - 1 - i] = () -> new Thread(() -> {
+                String r;
+                try { tod.restoreBackup(f); r = "Restored " + f.getName() + ". Your previous saves were backed up first."; }
+                catch (Exception e) { r = "Restore failed: " + e.getMessage(); }
+                final String m = r;
+                ui.post(() -> { if (!gone()) { showTodSaves(); toast("Saves", m); } });
+            }).start();
+        }
+        names[bk.length] = "Cancel";
+        dialog("Restore which backup?", "Your saves now are backed up first, so a restore can be undone.", names, acts);
+    }
+
+    private void todSavesIo(Uri u, boolean export) {
+        new Thread(() -> {
+            String r;
+            if (export) {
+                try (OutputStream o = getContentResolver().openOutputStream(u)) { tod.exportSaves(o); r = "Saves exported."; }
+                catch (Exception e) { r = "Export failed: " + e.getMessage(); }
+            } else {
+                try (InputStream in = getContentResolver().openInputStream(u)) { tod.importSaves(in); r = "Saves imported. Your previous saves were backed up first."; }
+                catch (Exception e) { r = "Import failed: " + e.getMessage(); }
+            }
+            final String m = r;
+            ui.post(() -> { if (!gone()) { showTodSaves(); toast("Saves", m); } });
+        }).start();
+    }
+
+    private void showTodLogs() {
+        LinearLayout[] s = screen(tod.spec.name, "Diagnostics", this::showHome);
+        redraw = this::showTodLogs;
+        LinearLayout info = s[0], col = s[1];
+        boolean on = store.debugFlag().exists();
+        File log = tod.log();
+        infoLine(info, "Logging", on ? "On: the game writes log.txt (a little slower)" : "Off: the game logs to logcat only (all games share this switch)",
+                on ? Acit.ORANGE : Acit.TEXT);
+        infoLine(info, "Log file", log.getPath() + (log.exists() ? "  (" + Store.size(log.length()) + ")" : "  (none yet)"), DIM);
+        TextView t = text(log.exists() ? "Reading the log..." : "", 11, Acit.TEXT, false);
+        t.setTypeface(android.graphics.Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        info.addView(t);
+        final String[] share = { "" };
+        if (log.exists()) col.addView(button("Share the log", "As text: a message, a note, an email", () -> {
+            if (share[0].isEmpty()) return;
+            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_SUBJECT, tod.spec.name + " (Android) -- game log")
+                    .putExtra(Intent.EXTRA_TEXT, share[0]);
+            startActivity(Intent.createChooser(send, "Share the game log"));
+        }));
+        col.addView(button(on ? "Turn logging off" : "Turn logging on", null, () -> {
+            if (store.debugFlag().exists()) Store.deleteTree(store.debugFlag()); else store.debugFlag().mkdirs();
+            showTodLogs();
+        }));
+        col.addView(button("Back", null, this::showHome));
+        focusFirst(col);
+        if (!log.exists()) return;
+        new Thread(() -> {
+            String all;
+            try {
+                long n = log.length(), from = Math.max(0, n - 400000);
+                try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(log, "r")) {
+                    byte[] b = new byte[(int) (n - from)];
+                    f.seek(from); f.readFully(b);
+                    all = new String(b, java.nio.charset.StandardCharsets.UTF_8);
+                }
+            } catch (Exception e) { all = "Could not read the log: " + e.getMessage(); }
+            StringBuilder sum = new StringBuilder();
+            int found = 0;
+            for (String line : all.split("\n")) {
+                String l = line.toLowerCase(Locale.US);
+                if ((l.contains("error") || l.contains("fail") || l.contains("fatal") || l.startsWith("[android]")) && found++ < 40)
+                    sum.append(line).append('\n');
+            }
+            String[] lines = all.split("\n");
+            StringBuilder tail = new StringBuilder();
+            for (int i = Math.max(0, lines.length - 60); i < lines.length; i++) tail.append(lines[i]).append('\n');
+            final String shown = (sum.length() > 0 ? "---- notable lines ----\n" + sum + "\n" : "") + "---- the log's end ----\n" + tail;
+            share[0] = shown;
+            ui.post(() -> t.setText(shown));
+        }).start();
+    }
+
+    private void showTodCredits() {
+        LinearLayout[] s = screen(tod.spec.name, "Credits", this::showHome);
+        redraw = this::showTodCredits;
+        LinearLayout info = s[0], col = s[1];
+        if (tod.spec == TodStore.QFB) infoLine(info, "Quest for Booty", "RACiT's Quest for Booty port (github.com/HighDrexler/RACiT, MIT), made from "
+                + "Tools of Destruction Recompiled, whose engine the game shares. Made for the USA PlayStation Store release ("
+                + tod.spec.titleId + "), brought to Android for this app with Tools of Destruction's Android work.", Acit.TEXT);
+        infoLine(info, "Tools of Destruction", "Tools of Destruction Recompiled by TeRo17: https://github.com/Re-TeRo17/ratchet-tod-recomp\n"
+                + "From HighDrexler's fork of it: https://github.com/HighDrexler/ratchet-tod-recomp\n"
+                + "Made for the USA disc (" + TodStore.TOD.titleId + "), brought to Android for this app. MIT License, Copyright (c) 2026 the "
+                + "Tools of Destruction Recompiled contributors. It builds on ps3recomp (sp00nznet; soyjxck's fork) and includes Dear ImGui "
+                + "and an LGPL-2.1+ ATRAC3 decoder: see its third-party notices.", Acit.TEXT);
+        infoLine(info, "A Crack in Time", "RACiT: github.com/HighDrexler/RACiT (MIT).", Acit.TEXT);
+        infoLine(info, "The games", "Ratchet & Clank and all of the games' assets belong to Sony Interactive Entertainment and "
+                + "Insomniac Games. None are included; the ports play only from a copy of the game you own.", DIM);
+        col.addView(button("TeRo17's Tools of Destruction Recompiled", "Its page on GitHub", () -> openUrl("https://github.com/Re-TeRo17/ratchet-tod-recomp")));
+        col.addView(button("HighDrexler's fork", "Its page on GitHub", () -> openUrl("https://github.com/HighDrexler/ratchet-tod-recomp")));
+        col.addView(button("Tools of Destruction's license", "MIT", () -> showAssetText("License", "tod_LICENSE.txt")));
+        col.addView(button("Third-party notices", "What it includes, and their licenses", () -> showAssetText("Third-party notices", "tod_THIRD_PARTY_NOTICES.md")));
+        col.addView(button("Back", null, this::showHome));
+        focusFirst(col);
+    }
+
+    private void openUrl(String url) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+        catch (Exception e) { toast("No browser", url); }
+    }
+
+    private void showAssetText(String title, String asset) { showAssetText(title, asset, "Tools of Destruction  ·  Credits", this::showTodCredits); }
+
+    private void showAssetText(String title, String asset, String sub, Runnable back) {
+        LinearLayout[] s = screen(sub, title, back);
+        redraw = () -> showAssetText(title, asset, sub, back);
+        LinearLayout info = s[0], col = s[1];
+        String body;
+        try (InputStream in = getAssets().open(asset)) { body = new String(Store.readAll(in, 1 << 20), java.nio.charset.StandardCharsets.UTF_8); }
+        catch (Exception e) { body = "Not in this build: " + e.getMessage(); }
+        TextView t = text(body, 12, Acit.TEXT, false);
+        t.setTextIsSelectable(true);
+        info.addView(t);
+        col.addView(button("Back", null, back));
+        focusFirst(col);
+    }
+
     /* ---- diagnostics -------------------------------------------------------- */
 
     private void showLogs() {
@@ -2610,7 +3519,26 @@ public final class LauncherActivity extends Activity {
                 runIso(u, null); break;
             case REQ_DKEY:
                 if (pendingIso == null) toast("Select the ISO again", "The previous ISO selection is no longer available.");
+                else if (isoForTod) runTodIso(pendingIso, u);
                 else runIso(pendingIso, u);
+                break;
+            case REQ_TOD_COPY: runTodCopy(u); break;
+            case REQ_TOD_PLACE: todUsePlace(u); break;
+            case REQ_TOD_EBOOT: importTodEboot(u); break;
+            case REQ_TOD_ISO:
+                try { getContentResolver().takePersistableUriPermission(u, data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) { }
+                runTodIso(u, null); break;
+            case REQ_TOD_SAVE_OUT: todSavesIo(u, true); break;
+            case REQ_TOD_SAVE_IN: todSavesIo(u, false); break;
+            case REQ_GPU_DRIVER:
+                new Thread(() -> {
+                    String r;
+                    try (InputStream in = getContentResolver().openInputStream(u)) {
+                        r = "Installed " + GpuDrivers.install(in) + ". Pick it in the list to use it.";
+                    } catch (Exception e) { r = "Could not install the driver: " + e.getMessage(); }
+                    final String m = r;
+                    ui.post(() -> { if (gone()) return; showGpuDrivers(); toast("GPU driver", m); });
+                }).start();
                 break;
             case REQ_MOD:
                 new Thread(() -> {
@@ -2704,6 +3632,7 @@ public final class LauncherActivity extends Activity {
         }
         if (back == null && guideStep < 0 && !busy) showHome();
         else if (onShaders && !busy) showShaders();
+        if (todGame) loadArt();   /* the game may have cut the ToD title logo on this start (TodStore.icon) */
         if (!updateChecked) { updateChecked = true; checkOnlineUpdate(false); }
     }
 

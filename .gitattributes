@@ -6,3 +6,5 @@
 *.svg text
 *.jpg binary
 *.png binary
+*-android.patch -text
+*.ico binary

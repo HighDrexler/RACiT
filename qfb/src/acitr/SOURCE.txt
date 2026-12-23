@@ -1,0 +1,67 @@
+A Crack in Time's Android renderer, copied 2026-12-13 for Tools of Destruction on Android
+=====================================================================
+
+From: rac-acit-android-dual/tools/ps3recomp (branch dual-v102, HEAD dd7e5c4 plus its uncommitted
+Android 0.3 working tree, the RACiT Android 0.3 renderer), same folder layout so its relative includes
+work. Every file below is byte-identical to its source (md5). Nothing here is edited: what ToD needs
+of it is written beside it:
+
+  acitr_names.h    force-included into every file here: each global name gets the prefix acitr_, so
+                   these files link beside the runtime's own renderer (same names, other code)
+  acitr_engine.c   builds libs/video/rsx_draw_engine.c and adds rsx_draw_engine_seed_state (replays)
+  acitr_bridge.c   RSX_RENDERER switch, ToD's routes (ps3recomp/libs/video/rsx_acitr_route.h), ToD's
+                   settings as its host options, the runtime names it imports
+
+Updating: copy the files again from the newest RACiT Android tree, check they still compile with
+acitr_names.h (a new global name needs a line there: llvm-nm --defined-only / --undefined-only on
+the objects, as describes), and refresh the list below.
+
+md5                               file
+a01df7d0026847d387dfffd0c5271db6  include/ps3emu/endian.h
+a9e22a588a585b20336b0c4f698b8f26  include/ps3emu/error_codes.h
+3256f5170f319570973a6ed71b7c479c  include/ps3emu/log_first.h
+b4083cd11b83efe84cb9cfe5fdbc54cf  include/ps3emu/milestone.h
+d41ee43a906cc78ff3bd28176fe10391  include/ps3emu/ps3types.h
+9045737b2fdb9f45d07eb2922688aace  libs/input/cellPad.h          (2026-12-19, for touch_controls.c)
+16c9cc7f0963df59f8985732e9ab058f  libs/input/touch_controls.c   (2026-12-19)
+abcecad365bff05bd6ab5aeb1da4c7c9  libs/input/touch_controls.h
+376603fb5d129fcecb61eb26f38ca8ff  libs/video/rsx_be_proxy.c
+fe72b5bd9577629a81e3b688fb9c3c18  libs/video/rsx_commands.c
+f785e1809a8a297ffb7897dfcf6c363f  libs/video/rsx_commands.h
+211ff41f76be642ea963a6529cde5cb7  libs/video/rsx_dispatch.c
+511f6f3e735ca7f02c13bf48122a16a2  libs/video/rsx_dispatch.h
+3600a68729e6ca1ea80742aa68f60564  libs/video/rsx_draw_engine.c   (ToD changes: 2026-12-13 eng_present_surface prefers the newest drawn target; 2026-12-15 2D copies out of the 2x scene count samples, RACACIT_BLIT_SAMPLES; was 8a568906...)
+033ebca2805c378f38a1b64c8e44944b  libs/video/rsx_draw_engine.h
+5d23fc3b35b886f314c9b8e50d5c048c  libs/video/rsx_fp_decompiler.c
+7747aec9aefec412a6b3e82c7de0ebcd  libs/video/rsx_fp_decompiler.h
+28d36797c7f6995cd221bb341a4551bd  libs/video/rsx_host_ui.h
+1c60362c7240833651ad75e4802286c8  libs/video/rsx_photo.h
+fcc93b151aa11775042c5f5c6d18465d  libs/video/rsx_primitives.h
+01d752560c2c52ee074d66b8a7e64a5c  libs/video/rsx_restart_cuts.h
+d162b9035b8c9d3aea258661bdd137f9  libs/video/rsx_shader_msl.h
+7c5bc4d885f4420116c9fe5e7c0f03f0  libs/video/rsx_shader_scalar.h
+01621d6085133837b9557a20f0352244  libs/video/rsx_shader_spirv.cpp
+2921392a27944c8798702d0992dd600c  libs/video/rsx_shader_spirv.h
+9d06ac01c9f240ab28a534e3562fbe00  libs/video/rsx_texture_layout.c
+6a830d1ca5e609d29a3169f25335be9e  libs/video/rsx_texture_layout.h
+5febf9283722704781acdbeafa246461  libs/video/rsx_tiling.c
+d3276e01b631ca9fb94228f3d227f1ab  libs/video/rsx_tiling.h
+ccd90f515d6f40200e5c0b40ec55e63d  libs/video/rsx_vertex_compact.c
+508a2dfb855dad5323f3380d0eafc87b  libs/video/rsx_vertex_compact.h
+9861751f7fc84140b17c6af94bf5024a  libs/video/rsx_vertex_fetch.c
+74e4456be38e023f99c7b0b9087d95b5  libs/video/rsx_vertex_fetch.h
+943a5b60eab9a13391a7a0999758bca5  libs/video/rsx_vertex_formats.h
+f6b2c4c93bddadade77b4fa65d70a413  libs/video/rsx_vk_cache_file.h
+1e07e2fa647b2ae02d5fb4413dd13ddd  libs/video/rsx_vp_decompiler.c
+420e4342479e4697344e8a93f5c0c199  libs/video/rsx_vp_decompiler.h
+850e1c805f40d1ee05b4dd71125b5176  libs/video/rsx_vulkan_backend.c   (2026-12-13: custom GPU driver loading, was 14c04ea7...; 2026-12-19: RACACIT_DYN_CULL dynamic cull mode / front face with shared pipelines, was 711d9228...; 2026-12-20: Turnip IR3_SHADER_DEBUG=nopreamble + TU_DEBUG=sysmem defaults, was dac3d87c...; the dual tree has the same file)
+4e0e72d9101aa142ebf22e18380ae625  libs/video/rsx_vulkan_backend.h
+4e35601bc1d7dd47238ea2e190ac2114  libs/video/rsx_writewatch.c
+26ca96b9b9da40edbe3bfe324e343510  libs/video/rsx_writewatch.h
+de266de82c7d32318a5b937294037f34  libs/video/vulkan/rsx_vk_d24.spv.h
+62f171fbfb670abb1c32404516db6ea6  libs/video/vulkan/rsx_vk_fallback_frag.spv.h
+5730ae03fb5f4c86c3daaaed6c9b0dff  libs/video/vulkan/rsx_vk_fallback_vert.spv.h
+e9a0c9c4d2651e299e3134c517c79653  libs/video/vulkan/rsx_vk_overlay_frag.spv.h
+b55d48372e042588b42062b5af9c55c4  libs/video/vulkan/rsx_vk_overlay_vert.spv.h
+d475522a1a1e70672d07923110dccd8b  runtime/memory/vm.h
+6ba0bbd3b89ae83fcf0ab300fc069d64  runtime/platform/win32_compat.h

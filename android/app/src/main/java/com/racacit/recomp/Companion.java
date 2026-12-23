@@ -35,6 +35,9 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.lang.ref.WeakReference;
 
 /**
@@ -52,6 +55,12 @@ import java.lang.ref.WeakReference;
  *   STATUS        frame rate and its low over 10 s, a 60 s graph, the busiest
  *                 threads, clocks, GPU, heat
  *   CLOCK         the Great Clock, the date, the session time: a calm page
+ *
+ * Tools of Destruction (TodActivity) shows the same five pages over its own key art (libtod.so's
+ * tod_companion.cpp): SELECT holds the weapons the player owns, three pages of eight in the game's order, by the game's own pictures
+ * (a tap equips one); the MAP draws the level from above out of its own collision mesh (CollisionMap: this game
+ * keeps no navigation polygons), the ground around Ratchet below his head, or the whole level; the fifth gameplay
+ * button is the plain R2. Quest for Booty (QfbActivity, libqfb.so) is the same engine and shows the same pages.
  *
  * It runs in the game's process, so it costs as little as it can: everything
  * that does not change is drawn once into a bitmap (the "chrome", rebuilt on
@@ -71,11 +80,20 @@ final class Companion implements DisplayManager.DisplayListener {
     private View view;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    private final boolean tod;
+    private final TodStore.Spec side;   /* TodStore.TOD or QFB on a ToD-engine game's page, else null */
+
     Companion(Activity a) { this(a, false); }
 
-    Companion(Activity a, boolean preview) {
+    Companion(Activity a, boolean preview) { this(a, preview, false); }
+
+    /** tod: Tools of Destruction's page (TodActivity, the launcher's ToD preview). */
+    Companion(Activity a, boolean preview, boolean tod) { this(a, preview, tod ? TodStore.TOD : null); }
+
+    /** side: the ToD-engine game whose page this is (TodStore.TOD, TodStore.QFB: QfbActivity); null A Crack in Time. */
+    Companion(Activity a, boolean preview, TodStore.Spec side) {
         act = a; store = new Store(a);
-        this.preview = preview;
+        this.preview = preview; this.tod = side != null; this.side = side;
         dm = (DisplayManager) a.getSystemService(Context.DISPLAY_SERVICE);
     }
 
@@ -125,7 +143,7 @@ final class Companion implements DisplayManager.DisplayListener {
             final Presentation next = new Presentation(act, d, android.R.style.Theme_Material_NoActionBar_Fullscreen) {
                 @Override protected void onCreate(Bundle b) {
                     super.onCreate(b);
-                    view = new Page(getContext(), store, preview, sessionStarted);
+                    view = new Page(getContext(), store, preview, sessionStarted, side);
                     setContentView(view);
                 }
             };
@@ -181,14 +199,22 @@ final class Companion implements DisplayManager.DisplayListener {
             new Thread(() -> {
                 Bitmap art = null;
                 Bitmap[] icons = new Bitmap[Page.glyphCodes.length];
+                final boolean tod = page.tod;
+                final TodStore.Spec side = page.side;
                 try {
-                    art = Art.keyArt(source, 1280);
+                    art = tod ? new TodStore(source, side).keyArt(1280) : Art.keyArt(source, 1280);
                     File glyphs = source.glyphs();
                     for (int i = 0; i < icons.length; i++) icons[i] = Glyphs.get(glyphs, Page.glyphCodes[i]);
                 } catch (RuntimeException | OutOfMemoryError unavailable) { /* Draw the vector/text fallback. */ }
                 Bitmap[] loadedWeapons = null;
-                try { loadedWeapons = WeaponIcons.load(source.gameRoot()); }
-                catch (IOException | RuntimeException | OutOfMemoryError unavailable) { /* The ring shows names instead. */ }
+                try {
+                    loadedWeapons = side == TodStore.QFB
+                        ? WeaponIcons.loadQfb(new File(new TodStore(source, side).sfoDir(), "USRDIR/packed/game/global_cached.psarc"))
+                        : tod ? WeaponIcons.loadTod(new TodStore(source).gameRoot()) : WeaponIcons.load(source.gameRoot());
+                }
+                catch (IOException | RuntimeException | OutOfMemoryError unavailable) {   /* The ring shows names instead. */
+                    android.util.Log.w("RACiT", "no weapon icons: " + unavailable);
+                }
                 final Bitmap loadedArt = art;
                 final Bitmap[] weapons = loadedWeapons;
                 main.post(() -> {
@@ -211,14 +237,33 @@ final class Companion implements DisplayManager.DisplayListener {
     static final class Page extends View {
         private static final String[] TABS = { "SELECT", "MAP", "ACTIONS", "STATUS", "CLOCK" };
         private static final int T_QUICK = 0, T_MAP = 1, T_ACTIONS = 2, T_STATUS = 3, T_CLOCK = 4;
-        private static final String[][] ACTIONS = { { "MAP", "The map" }, { "PAUSE", "The pause menu" }, { "CONFIRM", "Cross" },
+        private static final String[][] ACIT_ACTIONS = { { "MAP", "The map" }, { "PAUSE", "The pause menu" }, { "CONFIRM", "Cross" },
                                                     { "BACK", "Circle" }, { "PREVIOUS", "L1" }, { "NEXT", "R1" },
                                                     { "GRAPHICS", "The game's Settings menu: resolution, filtering, controls" } };
         /* mask 0: not a pad button -- GRAPHICS opens the in-game Settings menu */
-        private static final int[] ACTION_MASK = { NativeBridge.SELECT, NativeBridge.START, NativeBridge.CROSS,
+        private static final int[] ACIT_ACTION_MASK = { NativeBridge.SELECT, NativeBridge.START, NativeBridge.CROSS,
                                                    NativeBridge.CIRCLE, NativeBridge.L1, NativeBridge.R1, 0 };
-        private static final int[] ACTION_GLYPH = { GlyphCore.SELECT, GlyphCore.START, GlyphCore.CROSS,
+        private static final int[] ACIT_ACTION_GLYPH = { GlyphCore.SELECT, GlyphCore.START, GlyphCore.CROSS,
                                                     GlyphCore.CIRCLE, GlyphCore.L1, GlyphCore.R1, 0 };
+        /* Tools of Destruction: the same buttons (its menus go back with Circle too), and Triangle, its weapon ring,
+         * where A Crack in Time has its Settings menu (ToD's settings are on the pause menu's Options page). */
+        private static final String[][] TOD_ACTIONS = { { "MAP", "The map" }, { "PAUSE", "The pause menu, Options" }, { "CONFIRM", "Cross" },
+                                                    { "BACK", "Circle" }, { "PREVIOUS", "L1" }, { "NEXT", "R1" },
+                                                    { "QUICK SELECT", "Triangle: the weapon ring" } };
+        private static final int[] TOD_ACTION_MASK = { NativeBridge.SELECT, NativeBridge.START, NativeBridge.CROSS,
+                                                   NativeBridge.CIRCLE, NativeBridge.L1, NativeBridge.R1, NativeBridge.TRIANGLE };
+        private static final int[] TOD_ACTION_GLYPH = { GlyphCore.SELECT, GlyphCore.START, GlyphCore.CROSS,
+                                                    GlyphCore.CIRCLE, GlyphCore.L1, GlyphCore.R1, GlyphCore.TRIANGLE };
+        /* this page's (both games have seven: actRect is sized from either) */
+        private final String[][] ACTIONS;
+        private final int[] ACTION_MASK, ACTION_GLYPH;
+        /* the tabs this page shows, by T_* (all five for A Crack in Time) */
+        private static final int[] ACIT_TABS = { 0, 1, 2, 3, 4 }, TOD_TABS = { 0, 1, 2, 3, 4 };
+        private final int[] shown;
+        final boolean tod;
+        final TodStore.Spec side;
+        private final boolean qfb;                /* Quest for Booty: its levels and weapons */
+        private String todScale = "1";
         private static final int NONE = -1, TAB = 100, ACTION = 200, DIRECTION = 300, PAGE_LEFT = 400, PAGE_RIGHT = 401, MAP_VIEW = 402;
         private static final int RINGS = NativeBridge.QUICK_SLOT_COUNT / 8;
         private static final String[] DIRECTIONS = { "up", "upper right", "right", "lower right", "down", "lower left", "left", "upper left" };
@@ -228,8 +273,12 @@ final class Companion implements DisplayManager.DisplayListener {
          * throw (the game's R2) below the ring. */
         private static final int GAME = 600, GAME_N = 5, G_WRENCH = 4;
         private static final int[] GAME_MASK = { NativeBridge.UP, NativeBridge.RIGHT, NativeBridge.DOWN, NativeBridge.LEFT, NativeBridge.R2 };
-        private static final String[] GAME_LABEL = { "UP", "RIGHT", "DOWN", "LEFT", "WRENCH THROW" };
-        private static final String[] GAME_SPOKEN = { "D-pad up", "D-pad right", "D-pad down", "D-pad left", "Wrench throw, R2" };
+        private static final String[] ACIT_GAME_LABEL = { "UP", "RIGHT", "DOWN", "LEFT", "WRENCH THROW" };
+        private static final String[] ACIT_GAME_SPOKEN = { "D-pad up", "D-pad right", "D-pad down", "D-pad left", "Wrench throw, R2" };
+        /* Tools of Destruction: the same d-pad; R2 plainly (its own use there is not the wrench throw) */
+        private static final String[] TOD_GAME_LABEL = { "UP", "RIGHT", "DOWN", "LEFT", "R2" };
+        private static final String[] TOD_GAME_SPOKEN = { "D-pad up", "D-pad right", "D-pad down", "D-pad left", "R2" };
+        private final String[] GAME_LABEL, GAME_SPOKEN;
 
         private final Store store;
         private final boolean preview;
@@ -253,7 +302,7 @@ final class Companion implements DisplayManager.DisplayListener {
         private final Paint radialLine = Acit.stroke(Acit.EDGE_DIM, 1), radialAccent = Acit.stroke(Acit.ORANGE, 2);
         private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF bitmapRect = new RectF();
-        private static final int[] glyphCodes = { GlyphCore.SELECT, GlyphCore.START, GlyphCore.CROSS, GlyphCore.CIRCLE, GlyphCore.L1, GlyphCore.R1, GlyphCore.R2 };
+        private static final int[] glyphCodes = { GlyphCore.SELECT, GlyphCore.START, GlyphCore.CROSS, GlyphCore.CIRCLE, GlyphCore.L1, GlyphCore.R1, GlyphCore.R2, GlyphCore.TRIANGLE };
         private Bitmap[] glyphImages = new Bitmap[glyphCodes.length];
         private Bitmap[] weaponIcons;             /* by weapon id; null if the game's copy could not be read */
 
@@ -263,7 +312,7 @@ final class Companion implements DisplayManager.DisplayListener {
         private final RectF body = new RectF(), strip = new RectF();
         private final float[][] slot = new float[8][2];
         private float ringR, slotR;
-        private final RectF[] actRect = new RectF[ACTIONS.length];
+        private final RectF[] actRect = new RectF[ACIT_ACTIONS.length];
         private final RectF fpsBox = new RectF(), graph = new RectF(), threads = new RectF(), facts = new RectF();
 
         private Bitmap art, chrome;
@@ -286,9 +335,24 @@ final class Companion implements DisplayManager.DisplayListener {
         private long lastTouch = SystemClock.uptimeMillis();
         private float dim;                         /* 0 awake .. 1 dimmed */
 
-        Page(Context c, Store store, boolean preview, long started) {
+        Page(Context c, Store store, boolean preview, long started, TodStore.Spec side) {
             super(c);
+            final boolean tod = side != null;
+            this.side = side;
             this.preview = preview;
+            this.tod = tod;
+            qfb = side == TodStore.QFB;
+            shown = tod ? TOD_TABS : ACIT_TABS;
+            ACTIONS = tod ? TOD_ACTIONS : ACIT_ACTIONS;
+            ACTION_MASK = tod ? TOD_ACTION_MASK : ACIT_ACTION_MASK;
+            ACTION_GLYPH = tod ? TOD_ACTION_GLYPH : ACIT_ACTION_GLYPH;
+            GAME_LABEL = tod ? TOD_GAME_LABEL : ACIT_GAME_LABEL;
+            GAME_SPOKEN = tod ? TOD_GAME_SPOKEN : ACIT_GAME_SPOKEN;
+            if (tod) {
+                TodStore ts = new TodStore(store, side);
+                String s = ts.iniGet("RSX_SCALE"); todScale = s.isEmpty() ? "1" : s;   /* read once: not on each redraw */
+                trailDir = new File(ts.data(), "companion_map");
+            }
             accessibility = (AccessibilityManager)c.getSystemService(Context.ACCESSIBILITY_SERVICE);
             this.started = started;
             this.store = store;
@@ -331,6 +395,7 @@ final class Companion implements DisplayManager.DisplayListener {
                 if (ticks % 20 == 0) battery();
                 ticks++;
                 updateDim();
+                if (tod && !preview) trailSample(status.heroKnown, status.levelId, status.heroX, status.heroY, status.heroZ, status.heroAx, status.heroAz);
                 int wheel = Arrays.hashCode(status.quickSlots) * 31 + (int) status.weapon;
                 if (tab == T_STATUS || (ticks & 1) == 0 || (tab == T_QUICK && wheel != wheelSeen)) invalidate();
                 wheelSeen = wheel;
@@ -381,8 +446,8 @@ final class Companion implements DisplayManager.DisplayListener {
             u = Math.min(w, h) / 100f;
             float pad = 2.6f * u, gap = 1.4f * u;
             float tabH = Math.max(8.5f * u, Math.min(Acit.dp(getContext(), 48), h * 0.15f)), stripH = 6.5f * u;
-            float tw = (w - pad * 2 - gap * (TABS.length - 1)) / TABS.length;
-            for (int i = 0; i < TABS.length; i++) tabRect[i] = new RectF(pad + i * (tw + gap), pad * 0.7f, pad + i * (tw + gap) + tw, pad * 0.7f + tabH);
+            float tw = (w - pad * 2 - gap * (shown.length - 1)) / shown.length;
+            for (int i = 0; i < shown.length; i++) tabRect[i] = new RectF(pad + i * (tw + gap), pad * 0.7f, pad + i * (tw + gap) + tw, pad * 0.7f + tabH);
             strip.set(pad, h - pad * 0.6f - stripH, w - pad, h - pad * 0.6f);
             body.set(pad, pad * 0.7f + tabH + gap * 1.6f, w - pad, strip.top - gap * 1.6f);
             title.setTextSize(3.0f * u); label.setTextSize(2.9f * u); small.setTextSize(2.2f * u); smallL.setTextSize(2.2f * u);
@@ -456,13 +521,13 @@ final class Companion implements DisplayManager.DisplayListener {
         }
 
         private void drawChrome(Canvas c) {
-            for (int i = 0; i < TABS.length; i++) {
+            for (int i = 0; i < shown.length; i++) {
                 RectF r = tabRect[i];
                 Path p = Acit.chamfer(r, r.height() * 0.3f);
-                boolean on = i == tab;
+                boolean on = shown[i] == tab;
                 c.drawPath(p, on ? glowHot : glow); c.drawPath(p, on ? panelHot : panel); c.drawPath(p, on ? edgeHot : edge);
                 title.setColor(on ? Acit.ORANGE : Acit.TEXT_DIM);
-                Acit.fitText(c, TABS[i], r.centerX(), Acit.mid(title, r.centerY()), r.width() - 2 * u, title);
+                Acit.fitText(c, TABS[shown[i]], r.centerX(), Acit.mid(title, r.centerY()), r.width() - 2 * u, title);
             }
             title.setColor(Acit.TEXT);
             Path sp = Acit.chamfer(strip, strip.height() * 0.3f);
@@ -503,8 +568,8 @@ final class Companion implements DisplayManager.DisplayListener {
 
         private void quickChrome(Canvas c) {
             for (int i = 0; i < 8; i++) { c.drawPath(hexes[i], hexFill[i]); c.drawPath(hexes[i], radialLine); }
-            sideZone(c, pageLeft, GlyphCore.L1, "PREV RING", false);
-            sideZone(c, pageRight, GlyphCore.R1, "NEXT RING", false);
+            sideZone(c, pageLeft, tod ? 0 : GlyphCore.L1, tod ? "PREV PAGE" : "PREV RING", false);
+            sideZone(c, pageRight, tod ? 0 : GlyphCore.R1, tod ? "NEXT PAGE" : "NEXT RING", false);
             for (int i = 0; i < GAME_N; i++) { Path p = gamePath(i); c.drawPath(p, glow); gameButton(c, i, false); }
         }
 
@@ -577,16 +642,40 @@ final class Companion implements DisplayManager.DisplayListener {
 
         /** Index into the game's table for a direction, clockwise from the top. Its ring
          *  puts a slot at angle (hexIndex + 3) / 4 pi, hexIndex = 7 - slot: slot 2 is on top. */
-        private int ringSlot(int direction) { return ringPage * 8 + ((direction + 2) & 7); }
+        private int ringSlot(int direction) { return ringPage * 8 + (tod ? direction : (direction + 2) & 7); }   /* ToD: its list, clockwise from the top */
         private int ringWeapon(int direction) { return status.quickSlots[ringSlot(direction)]; }
         /** A hex's size: the diagonals are the game's odd slots, shown at 75% (oddScale). */
         private float hexR(int direction) { return slotR * ((direction & 1) != 0 ? 0.75f : 1f); }
+
+        /* Tools of Destruction's weapons by the Lua WPN_* id: the US names of the game's own text (core_text_tags.us) */
+        private static final String[] TOD_WEAPONS = { "OMNIWRENCH", "COMBUSTER", "FUSION GRENADE", "SHOCK RAVAGER",
+            "TORNADO LAUNCHER", "BUZZ BLADES", "PREDATOR LAUNCHER", "ALPHA DISRUPTOR", "PYRO BLASTER", "PLASMA BEASTS",
+            "SHARD REAPER", "NEGOTIATOR", "NANO-SWARMERS", "MAG-NET LAUNCHER", "RAZOR CLAWS", "RYNO IV", "MR. ZURKON",
+            "CONFUZZLER GAS", "SLINKONATOR", "GROOVITRON", "LEECH BOMB", "MEGA LEECH BOMB", "TRANSMORPHER", "VISI-COPTER",
+            "INFLATOPOD", "SWINGSHOT", "GEO-LASER", "GELANATOR", "ROBO-WINGS", "MAGCYCLE", "PIRATE DISGUISE", "DECRYPTOR" };
+
+        /* Quest for Booty's, by its WPN_* id (qfb_dualsense.cpp's order): the US names of its core_text_tags.us */
+        private static final String[] QFB_WEAPONS = { "OMNIWRENCH", "ALPHA DISRUPTOR", "COMBUSTER", "FUSION GRENADE",
+            "SHOCK RAVAGER", "TORNADO LAUNCHER", "PREDATOR LAUNCHER", "PYRO BLASTER", "ROCKET LAUNCHER", "ROBO HIVE",
+            "GROOVITRON", "SWINGSHOT", "GELANATOR", "HOLO-PIRATE DISGUISE", "DECRYPTOR" };
+
+        private String weaponName(int weapon) {
+            if (!tod) return WeaponIcons.name(weapon);
+            String[] names = qfb ? QFB_WEAPONS : TOD_WEAPONS;
+            return weapon >= 0 && weapon < names.length ? names[weapon] : "";
+        }
 
         private void drawWeapon(Canvas c, int weapon, float x, float y, float r, int color) {
             Bitmap icon = weaponIcons != null && weapon >= 0 && weapon < weaponIcons.length ? weaponIcons[weapon] : null;
             if (icon == null) {
                 small.setColor(color);
-                Acit.fitText(c, WeaponIcons.name(weapon), x, Acit.mid(small, y), r * 2, small);
+                String name = weaponName(weapon);
+                int cut = name.length() > 9 ? name.lastIndexOf(' ', name.length() / 2 + 3) : -1;
+                if (cut > 0) {   /* two lines: "PREDATOR / LAUNCHER" */
+                    float lh = small.getTextSize() * 0.55f;
+                    Acit.fitText(c, name.substring(0, cut), x, Acit.mid(small, y - lh), r * 2, small);
+                    Acit.fitText(c, name.substring(cut + 1), x, Acit.mid(small, y + lh), r * 2, small);
+                } else Acit.fitText(c, name, x, Acit.mid(small, y), r * 2, small);
                 return;
             }
             bitmapRect.set(x - r, y - r, x + r, y + r);
@@ -609,8 +698,8 @@ final class Companion implements DisplayManager.DisplayListener {
                 any = true;
                 drawWeapon(c, weapon, slot[i][0], slot[i][1], hexR(i) * 0.62f, active ? QS_ORANGE : 0xFFFFFFFF);
             }
-            if (pressed == PAGE_LEFT) sideZone(c, pageLeft, GlyphCore.L1, "PREV RING", true);
-            else if (pressed == PAGE_RIGHT) sideZone(c, pageRight, GlyphCore.R1, "NEXT RING", true);
+            if (pressed == PAGE_LEFT) sideZone(c, pageLeft, tod ? 0 : GlyphCore.L1, tod ? "PREV PAGE" : "PREV RING", true);
+            else if (pressed == PAGE_RIGHT) sideZone(c, pageRight, tod ? 0 : GlyphCore.R1, tod ? "NEXT PAGE" : "NEXT RING", true);
             for (int i = 0; i < GAME_N; i++) if (gamePointer[i] >= 0) gameButton(c, i, true);
             if (equipped >= 0) drawWeapon(c, equipped, cx, cy, ringR * 0.26f, 0xFFFFFFFF);
             /* above the ring, between the top corners: the ring, then what the last touch did */
@@ -619,19 +708,43 @@ final class Companion implements DisplayManager.DisplayListener {
                 : preview ? "PREVIEW · GAME INPUT DISABLED"
                 : any ? "Tap a weapon to equip it" : "Your weapons appear during Ratchet gameplay";
             small.setColor(Acit.ORANGE_SOFT);
-            Acit.fitText(c, "RING " + (ringPage + 1) + " OF " + RINGS + "  ·  " + hint, cx, lineY, lineW, small);
+            Acit.fitText(c, (tod ? "PAGE " : "RING ") + (ringPage + 1) + " OF " + RINGS + "  ·  " + hint, cx, lineY, lineW, small);
             small.setColor(Acit.TEXT_DIM);
         }
 
         /* ---- map ---------------------------------------------------------------- */
 
         /* The player, read from the bridge ten times a second while this page shows;
-         * the level's walkable ground from LevelMap, loaded when the level changes. */
+         * the level's walkable ground from LevelMap (A Crack in Time) or its collision mesh (CollisionMap: Tools of
+         * Destruction, Quest for Booty), loaded when the level changes. */
         private static final float MAP_RADIUS = 45;   /* world units from the player to the view's edge */
         private boolean heroKnown, mapFull, mapLoading;
-        private float heroX, heroZ, heroFx, heroFz;
+        private float heroX, heroY, heroZ, heroFx, heroFz;
         private int heroLevel = -1, mapWanted = -1;
         private LevelMap levelMap;
+        /* Tools of Destruction: the ground walked (TodTrail), its level, and the facing learned from the walk */
+        private File trailDir;
+        private TodTrail trail;
+        private int trailWanted = -1;
+        private boolean trailLoading;
+        private float walkX = Float.NaN, walkZ, offSin, offCos;
+        private int offN;
+        private long trailSavedAt;
+        /* Tools of Destruction engine: the level's collision mesh, its whole picture, and the ground near the player
+         * (drawn below his head on the map worker, NEAR_AHEAD units past the view each way, again when he nears its edge
+         * or climbs or drops NEAR_CLIMB) */
+        private static final float NEAR_AHEAD = 20, NEAR_CUT = 3.5f, NEAR_CLIMB = 1.5f;
+        private static final int NEAR_MAX_PX = 768;
+        private CollisionMap coll;
+        private int collWanted = -1;
+        private boolean collLoading, collFailed;
+        private Bitmap collFull, collNear;
+        private float collX0, collZ0, collS;                          /* the whole picture: top left, pixels a unit */
+        private float nearX0, nearZ0, nearS, nearW, nearH, nearY;     /* the near one: top left, pixels a unit, size in units */
+        private boolean nearBusy;
+        private long nearAt;
+        private ExecutorService mapWorker;
+        private int[] nearPx; private float[] nearHb;                 /* the worker's alone */
         private final RectF mapView = new RectF();
         private final Paint mapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final Paint arrowPaint = Acit.fill(QS_ORANGE), arrowEdge = Acit.stroke(0xFF101A30, 2);
@@ -643,10 +756,13 @@ final class Companion implements DisplayManager.DisplayListener {
                     long[] v = NativeBridge.stats();
                     if (v != null && v.length > NativeBridge.HERO + 5) {
                         heroKnown = v[NativeBridge.HERO] == 1; heroLevel = (int) v[NativeBridge.LEVEL_ID];
-                        heroX = heroBits(v, 1); heroZ = heroBits(v, 3); heroFx = heroBits(v, 4); heroFz = heroBits(v, 5);
+                        heroX = heroBits(v, 1); heroY = heroBits(v, 2); heroZ = heroBits(v, 3); heroFx = heroBits(v, 4); heroFz = heroBits(v, 5);
+                        if (tod) trailSample(heroKnown, heroLevel, heroX, heroY, heroZ, heroFx, heroFz);
                     }
                 } catch (UnsatisfiedLinkError unavailable) { heroKnown = false; }
-                if (heroLevel > 0 && heroLevel != mapWanted) loadMap(heroLevel);
+                if (!tod && heroLevel > 0 && heroLevel != mapWanted) loadMap(heroLevel);
+                if (tod && heroLevel > 0 && heroLevel != collWanted) loadColl(heroLevel);
+                if (tod) nearRender();
                 invalidate();
                 postDelayed(this, 100);
             }
@@ -668,40 +784,191 @@ final class Companion implements DisplayManager.DisplayListener {
             }, "companion map").start();
         }
 
+        /** The map's worker: one thread, the loads and the near pictures in turn. */
+        private ExecutorService worker() {
+            if (mapWorker == null) mapWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "companion map"));
+            return mapWorker;
+        }
+
+        /** Tools of Destruction engine: the level's collision mesh from the player's copy of the game (a second or two
+         *  on the worker), and its whole picture. */
+        private void loadColl(final int level) {
+            collWanted = level;
+            if (coll != null && coll.level == level) return;
+            coll = null; collFull = collNear = null; collFailed = false;
+            final String folder = CollisionMap.folder(qfb, level);
+            if (folder == null) { collLoading = false; collFailed = true; return; }
+            final File archive = new File(new TodStore(store, side).sfoDir(), "USRDIR/packed/levels/" + folder + "/level_cached.psarc");
+            collLoading = true;
+            try {
+                worker().execute(() -> {
+                    CollisionMap m = null; Bitmap full = null; final float[] geo = new float[5];
+                    try {
+                        long t0 = SystemClock.uptimeMillis();
+                        m = CollisionMap.load(archive, folder, level);
+                        int[] px = m.full(1024, geo);
+                        full = Bitmap.createBitmap(px, (int) geo[3], (int) geo[4], Bitmap.Config.ARGB_8888);
+                        android.util.Log.i("RACiT", "companion map: " + folder + " in " + (SystemClock.uptimeMillis() - t0) + " ms");
+                    } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
+                        android.util.Log.w("RACiT", "companion map: " + folder + ": " + unavailable);
+                        m = null; full = null;
+                    }
+                    final CollisionMap loaded = m; final Bitmap picture = full;
+                    post(() -> {
+                        if (collWanted != level) return;
+                        coll = loaded; collFull = picture; collLoading = false; collFailed = loaded == null;
+                        collX0 = geo[0]; collZ0 = geo[1]; collS = geo[2]; nearAt = 0;
+                        invalidate();
+                    });
+                });
+            } catch (RejectedExecutionException gone) { collLoading = false; }
+        }
+
+        /** The ground near the player, below his head, when the one drawn no longer covers the view (or he climbed). */
+        private void nearRender() {
+            final CollisionMap m = coll;
+            if (m == null || m.level != heroLevel || nearBusy || mapFull || !heroKnown || mapView.isEmpty()) return;
+            float sv = Math.min(mapView.width(), mapView.height()) / 2 / MAP_RADIUS;
+            float rx = mapView.width() / 2 / sv, rz = mapView.height() / 2 / sv, keep = NEAR_AHEAD * 0.4f;
+            boolean covers = collNear != null && Math.abs(heroY - nearY) <= NEAR_CLIMB
+                && heroX - rx - keep >= nearX0 && heroX + rx + keep <= nearX0 + nearW
+                && heroZ - rz - keep >= nearZ0 && heroZ + rz + keep <= nearZ0 + nearH;
+            long now = SystemClock.uptimeMillis();
+            if (covers || now - nearAt < 250) return;
+            final float ex = rx + NEAR_AHEAD, ez = rz + NEAR_AHEAD;
+            final float s = Math.min(sv, NEAR_MAX_PX / (2 * Math.max(ex, ez)));
+            final int w = Math.max(1, Math.round(2 * ex * s)), h = Math.max(1, Math.round(2 * ez * s));
+            final float x0 = heroX - ex, z0 = heroZ - ez, y = heroY;
+            nearBusy = true; nearAt = now;
+            try {
+                worker().execute(() -> {
+                    Bitmap b = null;
+                    try {
+                        if (nearPx == null || nearPx.length < w * h) { nearPx = new int[w * h]; nearHb = new float[w * h]; }
+                        m.render(nearPx, nearHb, w, h, x0, z0, s, y + NEAR_CUT, y);
+                        b = Bitmap.createBitmap(nearPx, 0, w, w, h, Bitmap.Config.ARGB_8888);
+                    } catch (RuntimeException | OutOfMemoryError unavailable) {
+                        android.util.Log.w("RACiT", "companion map: near view: " + unavailable);
+                    }
+                    final Bitmap done = b;
+                    post(() -> {
+                        nearBusy = false;
+                        if (done == null || coll != m) return;
+                        collNear = done; nearX0 = x0; nearZ0 = z0; nearS = s; nearW = w / s; nearH = h / s; nearY = y;
+                        if (tab == T_MAP) invalidate();
+                    });
+                });
+            } catch (RejectedExecutionException gone) { nearBusy = false; }
+        }
+
+        /** Tools of Destruction: a sample of the player (the status tick, twice a second, and the map's, ten times):
+         *  the ground walked grows, and the facing is learned. The game gives the world matrix's row 0, whose angle to
+         *  where Ratchet faces is not known here, so the angle between it and the direction he walks in is averaged
+         *  over his runs (as the port's autopilot does, src/input/tod_autopilot.cpp) and added to it. */
+        private void trailSample(boolean known, int level, float x, float y, float z, float ax, float az) {
+            if (trailDir == null) return;
+            if (level != trailWanted && CollisionMap.folder(qfb, level) != null) loadTrail(level);
+            if (!known || trail == null || trail.level != level) { walkX = Float.NaN; return; }
+            if (trail.add(x, y, z) && tab == T_MAP) invalidate();
+            if (!Float.isNaN(walkX)) {
+                float dx = x - walkX, dz = z - walkZ, d = (float) Math.hypot(dx, dz);
+                if (d > 0.6f && d < 12f && Math.hypot(ax, az) > 0.5f) {
+                    double o = Math.atan2(dz, dx) - Math.atan2(az, ax);
+                    offSin = 0.85f * offSin + (float) Math.sin(o); offCos = 0.85f * offCos + (float) Math.cos(o); offN++;
+                }
+            }
+            walkX = x; walkZ = z;
+            long now = SystemClock.uptimeMillis();
+            if (now - trailSavedAt > 15000) { trailSavedAt = now; saveTrail(); }
+        }
+
+        /** The facing for the arrow, x and z: row 0 turned by the learned angle (or none yet). */
+        private boolean todFacing(float[] out) {
+            if (offN < 4 || Math.hypot(heroFx, heroFz) < 0.5f) return false;
+            double a = Math.atan2(heroFz, heroFx) + Math.atan2(offSin, offCos);
+            out[0] = (float) Math.cos(a); out[1] = (float) Math.sin(a);
+            return true;
+        }
+
+        private void loadTrail(final int level) {
+            saveTrail();
+            trailWanted = level; trail = null; trailLoading = true; offN = 0; offSin = offCos = 0;
+            final File dir = trailDir;
+            final String folder = qfb ? CollisionMap.folder(true, level) : null;
+            new Thread(() -> {
+                final TodTrail t = folder != null ? TodTrail.load(dir, level, folder) : TodTrail.load(dir, level);
+                post(() -> { if (trailWanted == level) { trail = t; trailLoading = false; invalidate(); } });
+            }, "companion map").start();
+        }
+
+        /** What is new of the ground walked, to its file, off the UI thread. */
+        private void saveTrail() {
+            final TodTrail t = trail;
+            final java.util.Map<Long, Float> copy = t != null ? t.unsaved() : null;
+            if (copy != null) new Thread(() -> t.write(copy), "companion map save").start();
+        }
+
         private void mapChrome(Canvas c) {
             Path p = Acit.chamfer(mapView, u * 1.5f);
             c.drawPath(p, panelDark); c.drawPath(p, radialLine);
         }
 
         private void mapLive(Canvas c) {
-            String name = LevelMap.name(heroLevel);
+            String name = tod ? CollisionMap.name(qfb, heroLevel) : LevelMap.name(heroLevel);
             title.setColor(Acit.TEXT);
             Acit.fitText(c, name.isEmpty() ? "MAP" : name, body.centerX(), body.top + title.getTextSize(), body.width() - 2 * u, title);
-            LevelMap m = levelMap;
+            LevelMap m = tod ? null : levelMap;
+            /* ToD engine: the collision map; the ground walked (TodTrail) only when the level's mesh could not be read */
+            boolean collHere = tod && coll != null && coll.level == heroLevel && collFull != null;
+            TodTrail t = tod && !collHere && !collLoading && trail != null && trail.level == heroLevel ? trail : null;
+            boolean near = collHere && !mapFull && heroKnown && collNear != null;
+            Bitmap image = m != null ? m.image : collHere ? (near ? collNear : collFull) : t != null ? t.image : null;
             String hint;
-            if (m == null) {
-                hint = preview || heroLevel <= 0 ? "The map appears during gameplay" : mapLoading ? "Loading the map" : "No map for this place";
+            if (image == null) {
+                hint = preview || heroLevel <= 0 ? "The map appears during gameplay"
+                     : tod ? (collLoading || trailLoading ? "Loading the map" : CollisionMap.folder(qfb, heroLevel) == null ? "No map for this place"
+                              : "The map draws itself as you explore")
+                     : mapLoading ? "Loading the map" : "No map for this place";
+                if (tod && heroKnown && t != null) {   /* nothing walked yet: Ratchet alone in the middle */
+                    float[] f = new float[2];
+                    if (todFacing(f)) { heroFxDraw = f[0]; heroFzDraw = f[1]; } else heroFxDraw = heroFzDraw = 0;
+                    heroArrow(c, mapView.centerX(), mapView.centerY());
+                }
             } else {
-                float w = m.image.getWidth() / m.scale, h = m.image.getHeight() / m.scale;   /* the picture in world units */
-                float s, ox, oz;                                                              /* pixels a unit; the world point at the centre */
-                if (mapFull || !heroKnown) { s = Math.min(mapView.width() / w, mapView.height() / h) * 0.96f; ox = m.x0 + w / 2; oz = m.z0 + h / 2; }
+                float mx0, mz0, ms;
+                if (m != null) { mx0 = m.x0; mz0 = m.z0; ms = m.scale; }
+                else if (near) { mx0 = nearX0; mz0 = nearZ0; ms = nearS; }
+                else if (collHere) { mx0 = collX0; mz0 = collZ0; ms = collS; }
+                else { mx0 = t.x0; mz0 = t.z0; ms = t.scale; }
+                float w = image.getWidth() / ms, h = image.getHeight() / ms;   /* the picture in world units */
+                float s, ox, oz;                                                /* pixels a unit; the world point at the centre */
+                if (mapFull || !heroKnown) { s = Math.min(mapView.width() / w, mapView.height() / h) * 0.96f; ox = mx0 + w / 2; oz = mz0 + h / 2; }
                 else { s = Math.min(mapView.width(), mapView.height()) / 2 / MAP_RADIUS; ox = heroX; oz = heroZ; }
                 float cx = mapView.centerX(), cy = mapView.centerY();
                 c.save();
                 c.clipRect(mapView.left + u * 0.4f, mapView.top + u * 0.4f, mapView.right - u * 0.4f, mapView.bottom - u * 0.4f);
-                bitmapRect.set(cx + (m.x0 - ox) * s, cy + (m.z0 - oz) * s, cx + (m.x0 - ox + w) * s, cy + (m.z0 - oz + h) * s);
-                c.drawBitmap(m.image, null, bitmapRect, mapPaint);
-                if (heroKnown) heroArrow(c, cx + (heroX - ox) * s, cy + (heroZ - oz) * s);
+                bitmapRect.set(cx + (mx0 - ox) * s, cy + (mz0 - oz) * s, cx + (mx0 - ox + w) * s, cy + (mz0 - oz + h) * s);
+                c.drawBitmap(image, null, bitmapRect, mapPaint);
+                if (heroKnown) {
+                    if (tod) { float[] f = new float[2]; if (todFacing(f)) { heroFxDraw = f[0]; heroFzDraw = f[1]; } else heroFxDraw = heroFzDraw = 0; }
+                    else { heroFxDraw = heroFx; heroFzDraw = heroFz; }
+                    heroArrow(c, cx + (heroX - ox) * s, cy + (heroZ - oz) * s);
+                }
                 c.restore();
-                hint = mapFull ? "Tap for the area around you" : "Tap for the whole level";
+                hint = t != null ? (mapFull ? "Tap for the area around you  ·  the ground you have walked" : "Tap for all you have explored")
+                     : mapFull ? "Tap for the area around you" : "Tap for the whole level";
             }
             small.setColor(Acit.TEXT_DIM);
             Acit.fitText(c, hint, body.centerX(), body.bottom - u, body.width() - 2 * u, small);
         }
 
-        /** An arrowhead at x, y pointing where the player faces (x right, z down, as the picture). */
+        private float heroFxDraw, heroFzDraw;   /* the facing heroArrow draws: heroFx/Fz, or ToD's learned one */
+
+        /** An arrowhead at x, y pointing where the player faces (x right, z down, as the picture); a dot when that is not known. */
         private void heroArrow(Canvas c, float x, float y) {
-            float len = (float) Math.hypot(heroFx, heroFz), fx = len > 0 ? heroFx / len : 0, fz = len > 0 ? heroFz / len : 1, l = u * 3.2f;
+            float len = (float) Math.hypot(heroFxDraw, heroFzDraw), l = u * 3.2f;
+            if (len <= 0) { c.drawCircle(x, y, l * 0.5f, arrowPaint); c.drawCircle(x, y, l * 0.5f, arrowEdge); return; }
+            float fx = heroFxDraw / len, fz = heroFzDraw / len;
             Path p = new Path();
             p.moveTo(x + fx * l, y + fz * l);
             p.lineTo(x - fx * l * 0.6f - fz * l * 0.55f, y - fz * l * 0.6f + fx * l * 0.55f);
@@ -868,7 +1135,7 @@ final class Companion implements DisplayManager.DisplayListener {
         }
 
         private String resolution() {
-            String r = store.setting("RACACIT_RES_SCALE", "1");
+            String r = tod ? todScale : store.setting("RACACIT_RES_SCALE", "1");
             try { return Math.round(Float.parseFloat(r) * 100) + "%"; } catch (NumberFormatException e) { return r; }
         }
 
@@ -1032,7 +1299,7 @@ final class Companion implements DisplayManager.DisplayListener {
         @Override public boolean performClick() { super.performClick(); return true; }
 
         private int hit(float x, float y) {
-            for (int i = 0; i < TABS.length; i++) if (tabRect[i] != null && tabRect[i].contains(x, y)) return TAB + i;
+            for (int i = 0; i < shown.length; i++) if (tabRect[i] != null && tabRect[i].contains(x, y)) return TAB + i;
             if (tab == T_ACTIONS) {
                 for (int i = 0; i < ACTIONS.length; i++) if (actRect[i] != null && actRect[i].contains(x, y)) return ACTION + i;
             } else if (tab == T_MAP) {
@@ -1068,10 +1335,10 @@ final class Companion implements DisplayManager.DisplayListener {
         private void activate(int target) {
             lastTouch = SystemClock.uptimeMillis();
             if (dim > 0.05f) { fade(0); return; }
-            if (target >= TAB && target < TAB + TABS.length) {
+            if (target >= TAB && target < TAB + shown.length) {
                 if (accessibilityFocus >= ACTION) { virtualEvent(accessibilityFocus, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED); accessibilityFocus = NONE; }
                 hoveredNode = NONE;
-                releaseGame(); cancelPress(); tab = target - TAB; telemetry.setStatusVisible(tab == T_STATUS); chrome = null; invalidate();
+                releaseGame(); cancelPress(); tab = shown[target - TAB]; telemetry.setStatusVisible(tab == T_STATUS); chrome = null; invalidate();
                 removeCallbacks(mapTick); if (tab == T_MAP) post(mapTick);
                 sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED); return;
             }
@@ -1084,7 +1351,7 @@ final class Companion implements DisplayManager.DisplayListener {
             } else if (target >= DIRECTION && target < DIRECTION + 8) {
                 int weapon = ringWeapon(target - DIRECTION);
                 if (weapon < 0) feedback(NativeBridge.OK, "This slot is empty");
-                else if (!preview) try { feedback(NativeBridge.equip(weapon), WeaponIcons.name(weapon)); }
+                else if (!preview) try { feedback(NativeBridge.equip(weapon), weaponName(weapon)); }
                     catch (UnsatisfiedLinkError unavailable) { feedback(NativeBridge.NOT_READY, ""); }
             } else if (target >= GAME && target < GAME + GAME_N) {
                 /* from accessibility: a tap (the native side keeps it down for a few flips) */
@@ -1099,7 +1366,7 @@ final class Companion implements DisplayManager.DisplayListener {
         }
 
         private RectF nodeBounds(int id) {
-            if (id >= TAB && id < TAB + TABS.length) return tabRect[id - TAB];
+            if (id >= TAB && id < TAB + shown.length) return tabRect[id - TAB];
             if (tab == T_ACTIONS && id >= ACTION && id < ACTION + ACTIONS.length) return actRect[id - ACTION];
             if (tab == T_MAP && id == MAP_VIEW) return mapView;
             if (tab == T_QUICK) {
@@ -1116,12 +1383,12 @@ final class Companion implements DisplayManager.DisplayListener {
         }
 
         private String nodeLabel(int id) {
-            if (id >= TAB && id < TAB + TABS.length) return TABS[id - TAB] + " page";
+            if (id >= TAB && id < TAB + shown.length) return TABS[shown[id - TAB]] + " page";
             if (id >= ACTION && id < ACTION + ACTIONS.length) return ACTIONS[id - ACTION][0] + ". " + ACTIONS[id - ACTION][1];
-            if (id >= DIRECTION && id < DIRECTION + 8) { int weapon = ringWeapon(id - DIRECTION); return weapon >= 0 ? "Equip " + WeaponIcons.name(weapon) : "Empty slot, " + DIRECTIONS[id - DIRECTION]; }
+            if (id >= DIRECTION && id < DIRECTION + 8) { int weapon = ringWeapon(id - DIRECTION); return weapon >= 0 ? "Equip " + weaponName(weapon) : "Empty slot, " + DIRECTIONS[id - DIRECTION]; }
             if (id >= GAME && id < GAME + GAME_N) return GAME_SPOKEN[id - GAME];
-            if (id == PAGE_LEFT) return "Previous quick select ring";
-            if (id == PAGE_RIGHT) return "Next quick select ring";
+            if (id == PAGE_LEFT) return tod ? "Previous page of weapons" : "Previous quick select ring";
+            if (id == PAGE_RIGHT) return tod ? "Next page of weapons" : "Next quick select ring";
             if (id == MAP_VIEW) return mapFull ? "Whole level map. Activate for the area around you." : "Map around you. Activate for the whole level.";
             if (id == 500 && tab == T_STATUS) return preview ? "Performance preview. Live readings appear during gameplay."
                 : status.hasFrameSample ? String.format(Locale.US, "Sampled game frame rate %.0f FPS. %s", fps,
@@ -1145,7 +1412,7 @@ final class Companion implements DisplayManager.DisplayListener {
                     AccessibilityNodeInfo host = AccessibilityNodeInfo.obtain(Page.this);
                     Page.this.onInitializeAccessibilityNodeInfo(host);
                     host.setClassName("android.view.ViewGroup"); host.setContentDescription(preview ? "Companion preview. No game input." : "Dual-screen companion");
-                    for (int i = 0; i < TABS.length; i++) host.addChild(Page.this, TAB + i);
+                    for (int i = 0; i < shown.length; i++) host.addChild(Page.this, TAB + i);
                     if (tab == T_QUICK) {
                         for (int i = 0; i < 8; i++) host.addChild(Page.this, DIRECTION + i);
                         host.addChild(Page.this, PAGE_LEFT); host.addChild(Page.this, PAGE_RIGHT);
@@ -1162,7 +1429,7 @@ final class Companion implements DisplayManager.DisplayListener {
                 node.setClassName(id == 500 ? "android.widget.TextView" : "android.widget.Button");
                 node.setPackageName(getContext().getPackageName()); node.setContentDescription(nodeLabel(id));
                 node.setEnabled(true); node.setVisibleToUser(isShown()); node.setFocusable(true);
-                node.setSelected(id >= TAB && id < TAB + TABS.length && id - TAB == tab);
+                node.setSelected(id >= TAB && id < TAB + shown.length && shown[id - TAB] == tab);
                 node.setAccessibilityFocused(accessibilityFocus == id);
                 node.addAction(accessibilityFocus == id ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
                 if (id != 500) { node.setClickable(true); node.addAction(AccessibilityNodeInfo.ACTION_CLICK); }
@@ -1210,11 +1477,14 @@ final class Companion implements DisplayManager.DisplayListener {
 
         @Override protected void onDetachedFromWindow() {
             releaseGame();
+            saveTrail();
             attached = false;
             ArtLoader.cancel(this);
             telemetry.stop();
             super.onDetachedFromWindow();
             removeCallbacks(tick); removeCallbacks(fader); removeCallbacks(mapTick);
+            if (mapWorker != null) { mapWorker.shutdownNow(); mapWorker = null; }
+            nearBusy = false; collLoading = false; collWanted = -1;
             chrome = null;
         }
 

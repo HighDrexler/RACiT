@@ -112,7 +112,22 @@ final class Importer {
         for (Doc d : children(root)) if (isDir(d) && d.name.equals("PS3_GAME")) return d;
         /* one level further down: "<pick>/<game name>/PS3_GAME" */
         for (Doc d : children(root)) if (isDir(d)) for (Doc e : children(d.id)) if (isDir(e) && e.name.equals("PS3_GAME")) return e;
+        /* A PlayStation Store game (Quest for Booty, NPUA80145): PARAM.SFO and USRDIR at the top of its folder, no
+         * PS3_GAME. Its contents are what a disc has in PS3_GAME, so it is copied in as PS3_GAME. The pick itself,
+         * or one level down ("<pick>/NPUA80145"). */
+        if (storeGame(root)) return new Doc(root, rootName, DocumentsContract.Document.MIME_TYPE_DIR, 0);
+        for (Doc d : children(root)) if (isDir(d) && storeGame(d.id)) return d;
         return null;
+    }
+
+    /** PARAM.SFO and a USRDIR folder side by side: a game's PS3_GAME contents (a Store folder). */
+    private boolean storeGame(String id) throws IOException {
+        boolean sfo = false, usr = false;
+        for (Doc d : children(id)) {
+            if (!isDir(d) && d.name.equals("PARAM.SFO")) sfo = true;
+            else if (isDir(d) && d.name.equals("USRDIR")) usr = true;
+        }
+        return sfo && usr;
     }
 
     private long measure(String id, Progress p) throws IOException {

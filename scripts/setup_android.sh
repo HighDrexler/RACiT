@@ -16,9 +16,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p tools input
 
-# pin <dir> <repository> <commit>
+# pin <folder> <repository> <commit>
 pin() {
-    local dir="tools/$1" repository="$2" revision="$3"
+    local dir="$1" repository="$2" revision="$3"
     if [ ! -e "$dir/.git" ]; then
         if [ -d "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
             echo "$dir is not a Git checkout. Use an empty directory or the pinned checkout." >&2
@@ -41,7 +41,7 @@ pin() {
 }
 
 apply_dependency_patch() {
-    local dir="tools/$1" patch="$ROOT/patches/$2"
+    local dir="$1" patch="$ROOT/$2"
     if git -C "$dir" apply --reverse --check --ignore-whitespace "$patch" 2>/dev/null; then
         echo "$dir: $2 already applied"
         return
@@ -59,14 +59,32 @@ tools/venv/Scripts/python.exe -m pip install -q --disable-pip-version-check \
     ziglang==0.16.0 cmake==4.4.4 ninja==1.13.2 capstone==5.0.9 construct==2.10.70 \
     pycryptodome==3.24.1 tabulate==0.10.0 tqdm==4.70.1
 
-echo "== Sources"
-pin ps3recomp      sp00nznet/ps3recomp         de4f090328ea08bef6b2f15caec0b85e343a7ece
-pin Vulkan-Headers KhronosGroup/Vulkan-Headers c46850864f4661461b0f6cb9922c058ffea4915e
-pin glslang-src    KhronosGroup/glslang        2fbed5e1fb43a1c480fe020e3bb686a31010989a
-pin zlib           madler/zlib                767c4c947852e143f582c85f14cf573411df1b35
-pin SDL2-src       libsdl-org/SDL              5d249570393f7a37e037abf22cd6012a4cc56a71
+sources() {   # sources <tools folder>: what A Crack in Time and Into the Nexus build with, besides the runtime
+    pin "$1/ps3recomp"      sp00nznet/ps3recomp         de4f090328ea08bef6b2f15caec0b85e343a7ece
+    pin "$1/Vulkan-Headers" KhronosGroup/Vulkan-Headers c46850864f4661461b0f6cb9922c058ffea4915e
+    pin "$1/glslang-src"    KhronosGroup/glslang        2fbed5e1fb43a1c480fe020e3bb686a31010989a
+    pin "$1/zlib"           madler/zlib                 767c4c947852e143f582c85f14cf573411df1b35
+    pin "$1/SDL2-src"       libsdl-org/SDL              5d249570393f7a37e037abf22cd6012a4cc56a71
+    apply_dependency_patch "$1/SDL2-src" patches/sdl2-android.patch
+}
 
 # Some of the runtime source files mix line endings.
-apply_dependency_patch ps3recomp ps3recomp-android.patch
-apply_dependency_patch SDL2-src sdl2-android.patch
+echo "== A Crack in Time"
+sources tools
+apply_dependency_patch tools/ps3recomp patches/ps3recomp-android.patch
+
+# The other games, each with its own runtime: setup_android.sh nexus tod qfb (any of them)
+for game in "$@"; do
+    echo "== $game"
+    case "$game" in
+        nexus)
+            mkdir -p nexus/tools nexus/input
+            sources nexus/tools
+            apply_dependency_patch nexus/tools/ps3recomp nexus/patches/ps3recomp-nexus-android.patch ;;
+        tod|qfb)
+            pin "$game/ps3recomp" Re-TeRo17/ps3recomp 480eb2ee31c1492e0825f4b9590e90257ce9ee76
+            apply_dependency_patch "$game/ps3recomp" "$game/patches/ps3recomp-$game-android.patch" ;;
+        *) echo "unknown game: $game (nexus, tod, qfb)" >&2; exit 1 ;;
+    esac
+done
 echo "Done."

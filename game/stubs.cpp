@@ -1304,7 +1304,7 @@ extern "C" uint32_t racacit_level_change(uint32_t level)
 
 /* ---------------------------------------------------------------------------
  * Collision command record: a late "done" write-back must not land on the
- * next command (the Great Clock D freeze, v91 and v93; docs/dev/HANDOFF.md
+ * next command (the Great Clock D freeze, v91 and v93;
  * "RE-DIAGNOSIS").
  *
  * The PPU writes a 160-byte collision command record (0x00F3CE00 in the

@@ -939,6 +939,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 static char s_vfs_root[1024];
 extern bool racit_menu_archive_init();
 extern void racit_menu_archive_restore_game_data(const char* vfs_root, const char* title_id);
+extern void racit_game_data_check(const char* vfs_root, const char* title_id);
 extern "C" const char* cellGame_get_title_id(void);
 
 static void derive_vfs_root(const char* eboot)
@@ -1193,8 +1194,17 @@ static void android_name_thread(const char* line)
      * cores they run as soon as they wake. RACACIT_FIOS_LITTLE=0: the shared cores, as before.
      * v113-android.37. */
     static const int s_fios_little = [] { const char* e = getenv("RACACIT_FIOS_LITTLE"); return !(e && *e == '0'); }();
+    /* The two threads that feed the sound synthesizer may use the small cores as well as the mid
+     * ones. They are light (19 ms a second at Axiom City) but every block of sound waits for them,
+     * and on the full mid cores syn_tick_timer waited 62 ms a second for its 19. The SPU that makes
+     * the sound stays on the mid cores. RACACIT_SOUND_LIGHT=0: the mid cores only, as before. */
+    static const int s_sound_light = [] { const char* e = getenv("RACACIT_SOUND_LIGHT"); return !(e && *e == '0'); }();
     if (s_fios_little && s_cpus_others_on && CPU_COUNT(&s_cpus_spare) > 0 && !strncmp(name, "fios", 4)) {
         sched_setaffinity((pid_t)tid, sizeof s_cpus_spare, &s_cpus_spare);
+    } else if (s_sound_light && s_cpus_others_on && CPU_COUNT(&s_cpus_spare) > 0 &&
+               (!strncmp(name, "syn_tick_timer", 14) || !strncmp(name, "snd_stream", 10))) {
+        cpu_set_t set; CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
+        sched_setaffinity((pid_t)tid, sizeof set, &set);
     } else if (s_cpus_others_on && strncmp(name, "PPU main", 8)) {
         sched_setaffinity((pid_t)tid, sizeof s_cpus_others, &s_cpus_others);
     }
@@ -1338,7 +1348,11 @@ static void android_cpu_policy(void)
     }
     if (nfast >= 1 && nfast < n) sched_setaffinity(0, sizeof fast, &fast);
     s_cpus_fast = fast;
-    s_cpus_others_on = mode == 2 && nothers >= 4;
+    /* 1+3+4 phones (SD 8 Gen 1 / 888 / 865, 7+ Gen 2, Tensor G2, Dimensity 9000-9200) keep the top core for the main thread
+     * too: on Tools of Destruction (same threads) an emulated 1+3+3 Thor went 21 -> 32 fps with it (2026-12-19, TOD_CPU_HIDE).
+     * RACACIT_CPUS_THREE_MID=0 = the old rule (four other fast cores needed). Not measured in this game yet. */
+    const char* three_mid = getenv("RACACIT_CPUS_THREE_MID");
+    s_cpus_others_on = mode == 2 && (nothers >= 4 || (nothers >= 3 && nlittle >= 2 && !(three_mid && three_mid[0] == '0')));
     s_top_cpu = top_cpu;
     g_racacit_main_core_own = s_cpus_others_on;
     /* The core swap (below) needs the top core kept for the main thread, and small cores that
@@ -1658,6 +1672,7 @@ static void* racacit_ab_thread(void* arg)
  * carry the SPU lanes, the render threads and the sound kernel together; this says whether the
  * ones the main thread waits on are kept waiting for a core. */
 static int s_sched_lines;   /* "[sched]" asked for (the thread may run for "[ib2]" alone) */
+extern "C" volatile unsigned long g_spurs_solo_n[5];   /* cellSpurs.c */
 static void* racacit_sched_thread(void*)
 {
     racacit_background_thread("sched stats");
@@ -1749,6 +1764,13 @@ static void* racacit_sched_thread(void*)
                                 (v[7] - fk0[j][7]) / secs, (v[8] - fk0[j][8]) / secs);
               for (int i = 0; i < 9; i++) fk0[j][i] = v[i];
           } }
+        /* The sound SPU, which schedules itself (cellSpurs.c, RACACIT_SPURS_HANDOFF). */
+        { static unsigned long sp0[5]; unsigned long sp[5];
+          for (int k = 0; k < 5; k++) sp[k] = __atomic_load_n(&g_spurs_solo_n[k], __ATOMIC_RELAXED);
+          if (sp[0] != sp0[0] && secs > 0 && o < (int)sizeof msg - 160)
+              o += snprintf(msg + o, sizeof msg - o, " | sound SPU: %.0f runs/s, %.0f with work, %.0f straight after another, %.0f for a posted job, %.0f waits/s",
+                            (sp[0] - sp0[0]) / secs, (sp[1] - sp0[1]) / secs, (sp[2] - sp0[2]) / secs, (sp[3] - sp0[3]) / secs, (sp[4] - sp0[4]) / secs);
+          for (int k = 0; k < 5; k++) sp0[k] = sp[k]; }
         /* v121-android.65: the core swap -- waits that moved the main thread off the top core, lanes given it. */
         { static unsigned long sw0[4]; unsigned long sw[4];
           for (int k = 0; k < 4; k++) sw[k] = __atomic_load_n(&s_swap_n[k], __ATOMIC_RELAXED);
@@ -2617,6 +2639,8 @@ int main(int argc, char** argv)
     }
     /* Before the game checks its game data (menu_archive.cpp: GitHub #169). */
     racit_menu_archive_restore_game_data(ppu_vfs_root, cellGame_get_title_id());
+    /* Damaged level archives in the game data (game_data_check.cpp: the 2026-12-18 Vela freeze). */
+    racit_game_data_check(ppu_vfs_root, cellGame_get_title_id());
 
     ppu_recomp_register();   /* lifted function table -> address map */
     /* SPU job ELFs the WWS job manager stages at LS 0x4000 (SCREAM synth,
