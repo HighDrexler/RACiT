@@ -15,8 +15,9 @@ the slowest of the four: expect frame-rate dips in busy scenes.
 
 ## Install
 
-1. Download `RACiT-<version>-arm64.apk` from the Releases page and install it. Android asks you to
-   allow installs from the app you opened it with. It installs over an older RACiT and keeps saves.
+1. Download `RACiT_Android_<version>.zip` from the Releases page, unzip it and open the APK inside on
+   the device. Android asks you to allow installs from the app you opened it with. It installs over an
+   older RACiT and keeps saves.
 2. Put your own game folder (the one holding `PS3_GAME`) or its `.iso` on the device's storage.
 3. Open RACiT, pick the game in the bar at the top, then **Game files**: import the game and
    **Add EBOOT.elf**, the game's `EBOOT.BIN` decrypted with RPCS3 (Utilities > Decrypt PS3 Binaries).
