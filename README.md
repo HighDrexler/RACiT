@@ -14,6 +14,15 @@ RACiT is Recomped A Crack in Time.
 
 RACiT is a project to bring **Ratchet & Clank: A Crack in Time** (the greatest game ever made) to Windows and Android through static recompilation. It takes the original PS3 code and converts it to native C/C++, using ps3recomp.
 
+The Windows launcher plays four games, each from your own copy:
+
+| Game | Discs and releases | Build in 1.6 |
+| --- | --- | --- |
+| A Crack in Time | USA `BCUS98124`, Europe `BCES00511` | v138 |
+| Into the Nexus | USA `BCUS99245` | v112 |
+| Tools of Destruction | USA `BCUS98127` | 9 |
+| Quest for Booty | USA PlayStation Store `NPUA80145`, Europe `BCES00301` | 4 |
+
 The Android target is ARM64. There is also a Linux build for debugging (Linux build not yet public)
 
 ## Features
@@ -23,11 +32,33 @@ The Android target is ARM64. There is also a Linux build for debugging (Linux bu
 - General controller support for most windows compatible controllers.
 - Mouse and keyboard controls (bindable in the launcher)
 - Added toggles for enhanced internal resolution and graphics settings
-- Photo mode (a mod in the launcher): free camera, lens, filters, frames and PNG pictures, in both games
+- Photo mode (a mod in the launcher): free camera, lens, filters, frames and PNG pictures, in all four games
+- Mods made with [LunaSDK](https://github.com/VELD-Dev/LunaSDK) for RPCS3, in A Crack in Time (first version, see [LunaSDK mods](#lunasdk-mods))
+- Updates for all four games from inside the launcher
+
+## New in 1.6
+
+- **A Crack in Time**: runs LunaSDK mods from their original files. Fixed a rare freeze of a few seconds, levels that froze while loading because a copied game file was damaged, and GrummelNet's missing weapon level-up voice in space sectors.
+- **Into the Nexus**: faster on slower processors, a freeze of about 6 seconds fixed, and the launcher's cheat menu works.
+- **Tools of Destruction**: fixed a freeze on 3-core PCs, holes in the sound below 60 fps and a hang when full screen lost focus. Button pictures follow your controller, keyboard and mouse work as in A Crack in Time, and the frame rate limit goes up to 120.
+- **Quest for Booty**: faster heavy fights on four cores, far fewer objects popping in and out, new graphics options, and keyboard and mouse.
+- **Launcher**: Discord status shows the game and the place you are in, and updates bring every game's newest build.
+
+The full list is on the [releases page](https://github.com/HighDrexler/RACiT/releases).
+
+## Updating
+
+The launcher looks for a new release when it opens and asks before it downloads and installs anything. One update brings the new builds of all four games. Your saves are backed up first, and your saves, settings, games and mods stay as they are. Coming from 1.4 or older, the launcher offers the update a second time to put in the games the old launcher did not know: accept that too.
+
+## LunaSDK mods
+
+A Crack in Time (USA disc, Windows) runs mods made with [LunaSDK](https://github.com/VELD-Dev/LunaSDK) for RPCS3 from their original `.sprx` files. In the launcher, open **More > Mods**, install the mod's folder or `.zip`, and turn it on. The mods it needs are turned on with it.
+
+This is a first version, and only a small test mod has been run in the game so far. These do not work yet: changes to the game's menus, mods with fixed addresses of another game version, and most of LunaSDK's named game variables. A mod that fails is stopped, and `data\log.txt` says why. The European disc does not run them.
 
 ## What you'll need
 
-Game data isn't included. You'll need your own decrypted dump of the **North American disc version (`BCUS98124`)**, including:
+Game data isn't included. You'll need your own decrypted dump of each game you want to play (the table above lists the versions). For A Crack in Time that is the **North American disc version (`BCUS98124`)** or the European one (`BCES00511`), including:
  !!A LEGALLY DUMPED VERSION OF RATCHET AND CLANK FUTURE: A CRACK IN TIME (NO ASSESTS ARE OR WILL EVER BE INCLUDED WITH THIS PROJECT)!!
 
 - `EBOOT.ELF`
@@ -46,6 +77,9 @@ Saves are currently not transferable between windows and android. Feature will b
 As of 11/18 Android and MacOS versions are available, along with a windows build for Into The Nexus.
 
 As of 12/12, ToD is also available as a forked version of TeRo17's recompilation project. Will soon be on android.
+
+As of 12/17, Quest for Booty is available on Windows too: RACiT's own port, using code from TeRo17's Tools of Destruction Recompiled.
+
 ## Settings
 
 The launcher's Settings screen and the in-game menu have the same settings, except Game build (the launcher picks the program before the game starts) the graphics preset (a shortcut in the menu for settings that are in both) and the two Into the Nexus settings. To open the in-game menu, press **F1** (or **Esc** when keyboard and mouse play is off), or **L3+R3** on a controller. On Android, hold Select. Changes made in either place are saved to the same `settings.txt`, so the other one sees them too. Each setting is a `NAME=value` line in that file if you'd rather edit it by hand. The names are in the tables below.
