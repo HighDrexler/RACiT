@@ -24,7 +24,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <sys/stat.h>
 #include <zlib.h>
 #ifdef _WIN32
 #include <process.h>
@@ -863,13 +862,15 @@ static bool menu_archive_ready(const char* path)
  * look at the file's time (tried 2026-12-22). Another build's keyboard menus, or turning them
  * on or off, so mixed pieces of two archives: the table of one with the data of the other =
  * menu movies that don't unpack = a grey screen after the loading moon. It shows while there's
- * no game data, as the game reads the disc's archive then.
+ * no game data, as the game reads the disc's archive then; with its own copy in the game data
+ * it reads that one directly, so nothing is checked (and the prepared archive still comes from
+ * that copy, which can be update 1.20's).
  *
  * cache.idx: a 512-byte header ("fioscach", piece count at 24, piece size at 28), then 512 bytes
- * per piece: name hash at 4, the file's time in ns at 8, offset in the file at 24, length at 32
- * (big-endian). cache.dat: 512 bytes, then the pieces. Pieces are matched to the archive by that
- * time, then a sample of their bytes compared (4 KB in every 64 KB, and the end). The game
- * makes a new cache when there's none. Anything unexpected in the files: left alone. */
+ * per piece: offset in the file at 24, length at 32 (big-endian; 0 = unused), at 40 the MD5 of
+ * the file's path below USRDIR. cache.dat: 512 bytes, then the pieces. A sample of each piece's
+ * bytes is compared (4 KB in every 64 KB, and the end). The game makes a new cache when there's
+ * none. Anything unexpected in the files: left alone. */
 void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
 {
     namespace fs = std::filesystem;
@@ -877,15 +878,12 @@ void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
     const char* hdd1 = std::getenv("PS3_HDD1_ROOT");
     const fs::path folder = fs::path(hdd1 && *hdd1 ? hdd1 : vfs_root) / "cache" / title_id;
     const fs::path index = folder / "cache.idx", data = folder / "cache.dat";
+    std::error_code error;
+    const char* hdd0 = std::getenv("PS3_HDD0_ROOT");
+    if (hdd0 && *hdd0 && fs::exists(fs::path(hdd0) / "game" / title_id / "USRDIR" / "packed" / "game" /
+                                    "global_cached.psarc", error))
+        return;
     const std::string original = effective_original(vfs_root).string();
-#ifdef _WIN32
-    struct _stat64 st;
-    if (_stat64(original.c_str(), &st) != 0) return;
-#else
-    struct stat st;
-    if (stat(original.c_str(), &st) != 0) return;
-#endif
-    const uint64_t time = (uint64_t)st.st_mtime * 1000000000ull;
 
     std::ifstream in(index, std::ios::binary);
     if (!in) return;
@@ -897,12 +895,14 @@ void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
         return v;
     };
     constexpr size_t kHead = 512, kPiece = 1 << 20, kSample = 4096;
+    static const unsigned char kName[16] = {   // MD5 of "/packed/game/global_cached.psarc"
+        0x9d, 0x9b, 0x90, 0xf0, 0x14, 0x73, 0x0f, 0xbd, 0xde, 0xe1, 0x1b, 0x51, 0xa3, 0x67, 0x14, 0x73};
     if (idx.size() < kHead || std::memcmp(idx.data(), "fioscach", 8) || be(28, 4) != kPiece ||
         idx.size() != kHead + be(24, 4) * kHead)
         return;
     std::vector<size_t> pieces;
     for (size_t at = kHead; at < idx.size(); at += kHead)
-        if (be(at + 8, 8) == time && be(at + 32, 4) && be(at + 32, 4) <= kPiece) pieces.push_back(at);
+        if (be(at + 32, 4) && be(at + 32, 4) <= kPiece && !std::memcmp(&idx[at + 40], kName, sizeof kName)) pieces.push_back(at);
     if (pieces.empty()) return;
 
     const std::string served = menu_archive_ready(original.c_str()) ? s_menu_archive : original;
@@ -924,11 +924,16 @@ void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
                     const std::streamsize n = (std::streamsize)std::min<uint64_t>(kSample, size - s);
                     cached.seekg((std::streamoff)(slot + s));
                     archive.seekg((std::streamoff)(offset + s));
-                    if (!cached.read(a.data(), n) || !archive.read(b.data(), n)) {
+                    if (!archive.read(b.data(), n)) {
                         std::printf("[menu-keycaps] can't check the game's cache in %s\n", folder.string().c_str());
                         return;
                     }
-                    if (std::memcmp(a.data(), b.data(), (size_t)n) != 0) { same = false; break; }
+                    // A piece cache.dat doesn't hold (cut short) is as bad as a wrong one.
+                    if (!cached.read(a.data(), n) || std::memcmp(a.data(), b.data(), (size_t)n) != 0) {
+                        cached.clear();
+                        same = false;
+                        break;
+                    }
                     if (from == p) break;
                 }
             }
@@ -937,7 +942,6 @@ void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
     }
     if (!stale) return;
     // The index first: without it the game doesn't use the data.
-    std::error_code error;
     fs::remove(index, error);
     if (!error) fs::remove(data, error);
     if (error)
