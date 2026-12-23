@@ -909,6 +909,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 static char s_vfs_root[1024];
 extern bool racit_menu_archive_init();
 extern void racit_menu_archive_restore_game_data(const char* vfs_root, const char* title_id);
+extern void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id);
 extern void racit_game_data_check(const char* vfs_root, const char* title_id);
 extern "C" const char* cellGame_get_title_id(void);
 
@@ -1906,6 +1907,7 @@ int main(int argc, char** argv)
     }
     /* Before the game checks its game data (menu_archive.cpp: GitHub #169). */
     racit_menu_archive_restore_game_data(ppu_vfs_root, cellGame_get_title_id());
+    racit_menu_archive_check_cache(ppu_vfs_root, cellGame_get_title_id());
     /* Damaged level archives in the game data (game_data_check.cpp: the 2026-12-18 Vela freeze). */
     racit_game_data_check(ppu_vfs_root, cellGame_get_title_id());
 

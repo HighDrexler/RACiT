@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 #include <zlib.h>
 #ifdef _WIN32
 #include <process.h>
@@ -836,6 +837,118 @@ bool racit_menu_archive_init()
 
 extern "C" int racit_menu_archive_active(void) { return s_menu_active.load(); }
 
+/* Whether reads of global_cached.psarc get s_menu_archive. The first call prepares (or
+ * finds) the archive from `path`; later calls reuse the answer. */
+static bool menu_archive_ready(const char* path)
+{
+    if (s_menu_auto) {
+        static std::once_flag once;
+        std::call_once(once, [path] {
+            try {
+                s_menu_archive = prepare(path);
+                s_menu_active = true;
+            } catch (const std::exception& e) {
+                std::printf("[menu-keycaps] can't prepare the menu archive (%s); menus keep the controller buttons\n", e.what());
+            }
+        });
+    }
+    return s_menu_active.load();
+}
+
+/* Remove the game's HDD cache when it holds pieces of another global_cached.psarc than the
+ * one this start serves.
+ *
+ * The game keeps 1 MB pieces of the disc's archives in /dev_hdd1/cache/<title>/ (in the disc
+ * folder, so shared by every RACiT folder) and finds them by path and offset alone: it doesn't
+ * look at the file's time (tried 2026-12-22). Another build's keyboard menus, or turning them
+ * on or off, so mixed pieces of two archives: the table of one with the data of the other =
+ * menu movies that don't unpack = a grey screen after the loading moon. It shows while there's
+ * no game data, as the game reads the disc's archive then.
+ *
+ * cache.idx: a 512-byte header ("fioscach", piece count at 24, piece size at 28), then 512 bytes
+ * per piece: name hash at 4, the file's time in ns at 8, offset in the file at 24, length at 32
+ * (big-endian). cache.dat: 512 bytes, then the pieces. Pieces are matched to the archive by that
+ * time, then a sample of their bytes compared (4 KB in every 64 KB, and the end). The game
+ * makes a new cache when there's none. Anything unexpected in the files: left alone. */
+void racit_menu_archive_check_cache(const char* vfs_root, const char* title_id)
+{
+    namespace fs = std::filesystem;
+    if (!vfs_root || !*vfs_root || !title_id || !*title_id) return;
+    const char* hdd1 = std::getenv("PS3_HDD1_ROOT");
+    const fs::path folder = fs::path(hdd1 && *hdd1 ? hdd1 : vfs_root) / "cache" / title_id;
+    const fs::path index = folder / "cache.idx", data = folder / "cache.dat";
+    const std::string original = effective_original(vfs_root).string();
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(original.c_str(), &st) != 0) return;
+#else
+    struct stat st;
+    if (stat(original.c_str(), &st) != 0) return;
+#endif
+    const uint64_t time = (uint64_t)st.st_mtime * 1000000000ull;
+
+    std::ifstream in(index, std::ios::binary);
+    if (!in) return;
+    const Bytes idx((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const auto be = [&idx](size_t at, int bytes) {
+        uint64_t v = 0;
+        for (int i = 0; i < bytes; ++i) v = v << 8 | idx[at + i];
+        return v;
+    };
+    constexpr size_t kHead = 512, kPiece = 1 << 20, kSample = 4096;
+    if (idx.size() < kHead || std::memcmp(idx.data(), "fioscach", 8) || be(28, 4) != kPiece ||
+        idx.size() != kHead + be(24, 4) * kHead)
+        return;
+    std::vector<size_t> pieces;
+    for (size_t at = kHead; at < idx.size(); at += kHead)
+        if (be(at + 8, 8) == time && be(at + 32, 4) && be(at + 32, 4) <= kPiece) pieces.push_back(at);
+    if (pieces.empty()) return;
+
+    const std::string served = menu_archive_ready(original.c_str()) ? s_menu_archive : original;
+    size_t stale = 0;
+    {
+        std::ifstream cached(data, std::ios::binary), archive(served, std::ios::binary);
+        if (!cached || !archive) return;
+        archive.seekg(0, std::ios::end);
+        const uint64_t length = (uint64_t)archive.tellg();
+        std::array<char, kSample> a, b;
+        for (const size_t at : pieces) {
+            const uint64_t offset = be(at + 24, 8), size = be(at + 32, 4);
+            const uint64_t slot = kHead + (at / kHead - 1) * (uint64_t)kPiece;
+            // The archive's last piece is short; any other archive's ends elsewhere.
+            bool same = offset < length && size == std::min<uint64_t>(kPiece, length - offset);
+            for (uint64_t p = 0; same && p < size; p += 65536) {
+                const uint64_t from = p + 65536 < size ? p : size - std::min<uint64_t>(size, kSample);
+                for (const uint64_t s : {p, from}) {   // the last round also samples the end
+                    const std::streamsize n = (std::streamsize)std::min<uint64_t>(kSample, size - s);
+                    cached.seekg((std::streamoff)(slot + s));
+                    archive.seekg((std::streamoff)(offset + s));
+                    if (!cached.read(a.data(), n) || !archive.read(b.data(), n)) {
+                        std::printf("[menu-keycaps] can't check the game's cache in %s\n", folder.string().c_str());
+                        return;
+                    }
+                    if (std::memcmp(a.data(), b.data(), (size_t)n) != 0) { same = false; break; }
+                    if (from == p) break;
+                }
+            }
+            if (!same) ++stale;
+        }
+    }
+    if (!stale) return;
+    // The index first: without it the game doesn't use the data.
+    std::error_code error;
+    fs::remove(index, error);
+    if (!error) fs::remove(data, error);
+    if (error)
+        std::printf("[menu-keycaps] the game's cache in %s holds %zu of %zu pieces from another menu archive and can't be "
+                    "removed (%s); delete that folder if the screen stays grey\n",
+                    folder.string().c_str(), stale, pieces.size(), error.message().c_str());
+    else
+        std::printf("[menu-keycaps] the game's cache in %s held %zu of %zu pieces from another menu archive; removed, "
+                    "the game makes a new one\n", folder.string().c_str(), stale, pieces.size());
+}
+
 /* The game data install's target: a global_cached.psarc the game opened for writing (only
  * the install does), mended at its next read-only open, when the install is done with it. */
 static std::mutex s_install_mutex;
@@ -878,20 +991,7 @@ extern "C" void racit_menu_archive_path(char* path, size_t capacity, int read_on
         return;
     }
     mend_installed_copy(path);
-    if (!s_menu_auto && !s_menu_active.load()) return;
-    if (s_menu_auto) {
-        // The first open prepares (or finds) the archive; later opens reuse the answer.
-        static std::once_flag once;
-        std::call_once(once, [path] {
-            try {
-                s_menu_archive = prepare(path);
-                s_menu_active = true;
-            } catch (const std::exception& e) {
-                std::printf("[menu-keycaps] can't prepare the menu archive (%s); menus keep the controller buttons\n", e.what());
-            }
-        });
-        if (!s_menu_active.load()) return;
-    }
+    if (!menu_archive_ready(path)) return;
     if (s_menu_archive.size() >= capacity) {
         // Make the open fail instead of silently using a truncated filename.
         if (capacity) path[0] = 0;
