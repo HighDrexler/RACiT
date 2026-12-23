@@ -76,9 +76,11 @@ Saves are currently not transferable between windows and android. Feature will b
 
 As of 11/18 Android and MacOS versions are available, along with a windows build for Into The Nexus.
 
-As of 12/12, ToD is also available as a forked version of TeRo17's recompilation project. Will soon be on android.
+As of 12/12, ToD is also available as a forked version of TeRo17's recompilation project.
 
 As of 12/17, Quest for Booty is available on Windows too: RACiT's own port, using code from TeRo17's Tools of Destruction Recompiled.
+
+As of 12/23, the Android app (0.5) plays all four games. Its source is on the `main-android` branch.
 
 ## Settings
 
