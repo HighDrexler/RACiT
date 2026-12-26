@@ -4,6 +4,7 @@
 
 pub mod profile;
 pub mod spu;
+pub mod spu_pass;
 pub mod update120;
 pub mod vmx;
 
@@ -49,6 +50,24 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 
 pub fn write(path: &Path, data: &[u8]) -> Result<()> {
     fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The lifted sources with "\n" line ends, which every patch looks for: Python on Windows writes
+/// a fresh lift with "\r\n". How many files had them.
+pub fn unix_line_ends(recomp: &Path) -> Result<usize> {
+    let done: Vec<Result<bool>> = parallel_map(&lifted_sources(recomp), 0, |path| {
+        let src = read(path)?;
+        if !contains(&src, b"\r\n") {
+            return Ok(false);
+        }
+        write(path, &replace_all(&src, b"\r\n", b"\n"))?;
+        Ok(true)
+    });
+    let mut n = 0;
+    for r in done {
+        n += usize::from(r?);
+    }
+    Ok(n)
 }
 
 /// The file name, for messages.
@@ -238,6 +257,26 @@ mod tests {
         assert_eq!(
             insert_after_include(b"x\n#include \"a\"\ny\n", b"Z\n").unwrap(),
             b"x\n#include \"a\"\nZ\ny\n"
+        );
+    }
+
+    #[test]
+    fn a_lift_written_on_windows() {
+        let dir = std::env::temp_dir().join(format!("racit-lift-eol-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (
+            dir.join("ppu_recomp_000.cpp"),
+            dir.join("ppu_recomp_001.cpp"),
+        );
+        write(&a, b"void f() {\r\n}\r\n").unwrap();
+        write(&b, b"void g() {\n}\n").unwrap();
+        let n = (unix_line_ends(&dir), unix_line_ends(&dir));
+        let text = (read(&a).unwrap(), read(&b).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(n, (Ok(1), Ok(0)));
+        assert_eq!(
+            text,
+            (b"void f() {\n}\n".to_vec(), b"void g() {\n}\n".to_vec())
         );
     }
 }

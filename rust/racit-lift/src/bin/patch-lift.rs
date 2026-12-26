@@ -2157,6 +2157,7 @@ fn run() -> Result<()> {
         return patch_disc(&root, &recomp, "");
     };
     let p = check_game_profile(&root, &elf, &selected, false, false)?;
+    racit_lift::unix_line_ends(&recomp)?;
     if p.id == "BCUS98124-1.20" {
         update120::apply(&root, &recomp, &elf)?;
         check_mouse_camera_tables(&root)?;

@@ -1,0 +1,45 @@
+# Float runs (spu_lifter.py --fx-blocks) that spu-passes leaves as lifted on x86: function, number of the run
+# in it from 0. Measured 2026-12-23 in Zolar Forest, Axiom City, Tombli and Galacton: of 530 runs seen, the range
+# test fires more than 3 times in 10 in these 41 (nearly always, in most). They are 5% of the runs executed and 96%
+# of the ones that had to be done again.
+job_B04E80_spu_func_0000F678 0
+job_B04E80_spu_region_0000E2B0 2
+job_B04E80_spu_region_0000E2B0 3
+job_B04E80_spu_region_0000ED38 0
+job_B04E80_spu_region_0000EFC0 0
+job_B04E80_spu_region_000104C0 3
+job_B04E80_spu_region_00010668 0
+job_B04E80_spu_region_00010668 1
+job_B04E80_spu_region_000106F0 0
+job_B04E80_spu_region_000106F0 1
+job_B04E80_spu_region_000106F0 2
+job_B18180_spu_region_00004118 0
+job_B18180_spu_region_00004118 1
+job_B18180_spu_region_00007578 2
+job_B25480_spu_region_00005820 0
+job_B39700_spu_region_00009838 1
+job_B39700_spu_region_0000B528 0
+job_B55980_spu_region_00003140 5
+job_B5A280_spu_region_00000168 0
+job_B68E80_spu_func_0000C1B8 0
+job_B68E80_spu_region_00008188 0
+job_B68E80_spu_region_0000AAF0 2
+job_B68E80_spu_region_0000C4B0 0
+job_B68E80_spu_region_0000C4B0 1
+job_B68E80_spu_region_0000C940 0
+job_B68E80_spu_region_0000E938 1
+job_B68E80_spu_region_00011390 8
+job_B68E80_spu_region_00011EB4 0
+job_B68E80_spu_region_00011EB4 1
+job_B68E80_spu_region_00011EB4 2
+job_B68E80_spu_region_00016CB0 2
+job_B68E80_spu_region_00019580 1
+job_B68E80_spu_region_0001B6B0 2
+job_B87D00_spu_region_00000210 1
+job_B89800_spu_region_00000168 1
+job_B89800_spu_region_00000168 7
+job_B8A980_spu_region_000021F8 2
+job_B8A980_spu_region_00009708 1
+job_B8A980_spu_region_0000AE60 3
+job_B8A980_spu_region_0000C548 3
+job_B9B580_spu_region_000028D8 12

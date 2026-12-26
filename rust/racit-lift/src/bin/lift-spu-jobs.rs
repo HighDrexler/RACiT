@@ -66,6 +66,9 @@ const SUB_IMAGE_ID_BASE: usize = 400;
 const SUB_ANCHOR: u64 = 0x30;
 // Modules found at a second base that have their own lift already.
 const SUB_SKIP: &[(u64, u64)] = &[(0xC17B00, 0xA00), (0xAD8F80, 0x3F580)];
+// Blocks with a hand-written form (spu_pass.rs, HOOKS) that are loops of their own: kept out of the
+// regions, or the way back to their start would pass the form by.
+const SUB_ALONE: &[(&str, &str)] = &[("sub_BFD480_04000", "0x4980,0x4C00,0x4CC0,0x5288")];
 
 struct Ctx {
     root: PathBuf,
@@ -324,8 +327,7 @@ fn main_jobs(
     let env_off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0");
     let mut flags: Vec<String> = Vec::new();
     // One C function per run of blocks between calls: loops keep SPU registers in host
-    // registers. Not for --sub modules, which a parent may patch past an entry's validated
-    // span (see spu_lookup_fixed).
+    // registers (--sub modules: main_sub).
     if !env_off("RACACIT_SPU_REGIONS") {
         flags.push("--regions".into());
     }
@@ -550,6 +552,24 @@ fn main_sub(
             }
         }
     }
+    // Marker bytes other than those at SUB_ANCHOR (modules alike up to there).
+    let mut anchors: HashMap<u64, u64> = HashMap::new();
+    if let Ok(text) = fs::read_to_string(c.root.join("scripts/spu_submodule_anchors.txt")) {
+        for line in text.lines() {
+            let p: Vec<&str> = line
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            if p.len() >= 2 {
+                anchors.insert(
+                    u64::from_str_radix(p[0], 16).map_err(|e| e.to_string())?,
+                    u64::from_str_radix(p[1], 16).map_err(|e| e.to_string())?,
+                );
+            }
+        }
+    }
     // One relocatable lift per module: a parent may load it at any base, and the lifted code
     // runs wherever the runtime finds it (ls_delta). Lift at the first base recorded from a
     // snapshot (else the lowest seen), and translate every base's interpreter starts into
@@ -627,6 +647,16 @@ fn main_sub(
             args.push("--extra-funcs".into());
             args.push(hints.iter().map(|&x| hex(x)).collect::<Vec<_>>().join(","));
         }
+        // Regions, as for the jobs (main_jobs). A parent may patch a module after loading it: the
+        // lookup checks the code from the entry on, and jumps from block to block inside a module
+        // never went through a lookup. RACACIT_SPU_SUB_REGIONS=0: a function per block, as before
+        // 2026-12-25.
+        if std::env::var("RACACIT_SPU_SUB_REGIONS").map_or(true, |v| v != "0") {
+            args.extend(["--regions", "--fx-blocks", "--st-fuse"].map(String::from));
+            if let Some((_, blocks)) = SUB_ALONE.iter().find(|(n, _)| *n == name) {
+                args.extend(["--region-alone".to_string(), blocks.to_string()]);
+            }
+        }
         let mut entry = base;
         if version.is_some() && ea == 0xDB4180 {
             // The image order is checked when the registry is written (below).
@@ -692,10 +722,11 @@ fn main_sub(
                 }
                 lifted(name, ok[block])?;
                 let base = b.base;
+                let anchor = anchors.get(&ea).copied().unwrap_or(SUB_ANCHOR);
                 decls.push(format!("extern void {name}_spu_recomp_register(void);"));
                 blobs.push(blob(name, &b.raw));
                 regs.push(format!(
-                    "    spu_begin_image({img}); {name}_spu_recomp_register();\n    spu_register_overlay_image_at({img}, 0x{base:X}, {name}_bytes, {size}, 0x{SUB_ANCHOR:X});\n    spu_mark_overlay_relocatable({img});"
+                    "    spu_begin_image({img}); {name}_spu_recomp_register();\n    spu_register_overlay_image_at({img}, 0x{base:X}, {name}_bytes, {size}, 0x{anchor:X});\n    spu_mark_overlay_relocatable({img});"
                 ));
                 println!(
                     "{name}: size 0x{size:X}, {seen} base(s) seen, {hints} entry hint(s) -> image {img}"

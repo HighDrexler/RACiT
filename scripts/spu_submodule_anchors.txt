@@ -1,0 +1,19 @@
+# <module EBOOT EA> <offset of its 16 marker bytes>   (hex; 0x30 for a module not listed)
+# The runtime finds a relocated module by the marker's bytes. Modules that share the code at 0x30 with a relative and
+# differ further on need a marker inside the part that differs, or an entry both have could be served from the wrong one.
+BCF400 00364
+BD0480 00364
+BD1080 00080
+BD2480 00068
+BD2980 00070
+BD4080 00194
+BD5500 00054
+BD6A80 00074
+BDA600 00084
+BDA800 00084
+DC5700 000A0
+DC6080 000A0
+DCCA00 000A8
+DCCD80 000A8
+DCE580 00130
+DCF280 00138

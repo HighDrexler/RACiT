@@ -700,8 +700,9 @@ static DWORD WINAPI frame_clock(LPVOID)
             static LONGLONG s_spin_us = -1;
             if (s_spin_us < 0) { const char* e = getenv("RACACIT_WALKER_SPIN_US");
 #if defined(_WIN32) && !defined(__ANDROID__)
-                /* Few CPU threads: the wake event is quick, and every ms spun here is a ms the SPU lanes wait. */
-                s_spin_us = e ? atoll(e) : (racacit_few_cpus() ? 50 : 1000);
+                /* The wake event is quick and the game's kick sends it every time (stubs.cpp): 1000 us here on
+                 * 16+ CPU threads kept a core busy for most of the walker's idle time and gained nothing. */
+                s_spin_us = e ? atoll(e) : 50;
 #elif defined(__APPLE__)
                 /* The game keeps ~8 cores busy here; 100 us of spin is enough
                  * for the wake event to take over and leaves the rest to the
@@ -713,7 +714,17 @@ static DWORD WINAPI frame_clock(LPVOID)
 #endif
             }
             LARGE_INTEGER f_, a_, n_; QueryPerformanceFrequency(&f_); QueryPerformanceCounter(&a_);
-            const LONGLONG lim_ = f_.QuadPart * s_spin_us / 1000000;
+            LONGLONG lim_ = f_.QuadPart * s_spin_us / 1000000;
+#if defined(_WIN32) && !defined(__ANDROID__)
+            /* Waits come in kinds: between two batches of a frame (a few us) and for the next frame (ms). After four
+             * in a row that outlasted the spin, one look and then the wake event; the first that a spin would have
+             * caught brings it back. The spin was 0.4 ms of CPU time a frame in Zolar Forest (2026-12-25).
+             * RACACIT_WALKER_SPIN_US set by hand: always that long. */
+            static const bool s_spin_set = getenv("RACACIT_WALKER_SPIN_US") != nullptr;
+            static unsigned s_long_waits;
+            const LONGLONG full_ = lim_;
+            if (!s_spin_set && s_long_waits >= 4) lim_ = 0;
+#endif
             int got_ = 0;
             do { SwitchToThread(); if (cellGcm_fifo_pending()) { got_ = 1; break; }
                  QueryPerformanceCounter(&n_); } while (n_.QuadPart - a_.QuadPart < lim_);
@@ -721,6 +732,10 @@ static DWORD WINAPI frame_clock(LPVOID)
                 if (s_walker_wake) WaitForSingleObject(s_walker_wake, s_poll_ms);
                 else               Sleep(s_poll_ms);
             }
+#if defined(_WIN32) && !defined(__ANDROID__)
+            QueryPerformanceCounter(&n_);
+            if (n_.QuadPart - a_.QuadPart <= full_) s_long_waits = 0; else if (s_long_waits < 4) s_long_waits++;
+#endif
         }
 #else
         Sleep(4);
@@ -942,6 +957,7 @@ static void derive_vfs_root(const char* eboot)
 extern "C" void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path);
 extern "C" void vm_diag_refresh(void);   /* ppu_loader.cpp: guest-memory fast path gate */
 extern "C" int ppu_inl_clip_hole;          /* ppu_loader.cpp: window ends below the GCM page */
+extern "C" int ppu_short_gate;             /* ppu_loader.cpp: the lifted code uses the store map */
 static void map_cellfs_devices(void)
 {
 #ifdef _WIN32
@@ -1321,6 +1337,8 @@ static int win_file_exists(const char* p)
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+#include "preload_image.h"
+
 /* Crash reporting: a vectored handler (registered after the guest-VM commit
  * handler, so demand-paged guest faults never reach it) logs the first few
  * hard faults -- code, faulting module + offset, and the exe-relative return
@@ -1458,6 +1476,16 @@ static void settings_value_to_utf8(char* v, size_t size)
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, nullptr, nullptr)) snprintf(v, size, "%s", u);
 }
 
+/* preload_image.h, on a thread of its own from the first moment. RACACIT_PRELOAD=0: off. */
+static DWORD WINAPI preload_thread(LPVOID)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    const size_t n = racacit_preload_image((const unsigned char*)GetModuleHandleA(NULL));
+    fprintf(stderr, "[preload] program: %.0f MB read ahead in %llu ms\n", (double)n / 1048576.0,
+            (unsigned long long)(GetTickCount64() - t0));
+    return 0;
+}
+
 static void windows_setup(int* argc, char*** argv)
 {
     /* UTF-8 takes up to 3 bytes for each of a path's MAX_PATH characters. */
@@ -1535,6 +1563,9 @@ static void windows_setup(int* argc, char*** argv)
 
     AddVectoredExceptionHandler(0, crash_veh);
     SetUnhandledExceptionFilter(crash_unhandled);
+
+    if (const char* e = getenv("RACACIT_PRELOAD"); !e || *e != '0')
+        if (HANDLE h = CreateThread(NULL, 0, preload_thread, NULL, 0, NULL)) CloseHandle(h);
 
     /* No IME or Text Services Framework for this process. SDL turns text
      * input on for every window, which attaches TSF (msctf /
@@ -1855,6 +1886,9 @@ int main(int argc, char** argv)
         /* The lifted code is built with PPU_INL_NO_HOLE (game/CMakeLists.txt):
          * ppu_run ends its inline memory window below that page instead. */
         ppu_inl_clip_hole = 1;
+#ifdef RACACIT_SHORT_GATE
+        ppu_short_gate = 1;
+#endif
         /* The title reserves its 256 MB heap with sys_mmapper_allocate_address
          * (256 MB aligned) and has always been given 0x20000000; the GCM IO
          * comment above, the write-watch ranges and the prompt scans expect it

@@ -31,7 +31,7 @@
 #include "gfx.h"
 #include "store.h"
 
-static const char* kLauncherVersion = "1.6";
+static const char* kLauncherVersion = "1.6.1";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs

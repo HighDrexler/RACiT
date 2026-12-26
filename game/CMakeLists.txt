@@ -575,6 +575,17 @@ set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_RE
 # ...without a per-access test for the GCM control page: main() sets
 # ppu_inl_clip_hole, so ppu_run's window already ends below it.
 set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_INL_NO_HOLE)
+# ...and with the short gate (PPU_SHORT_GATE, ppu_recomp.h): a constant window top
+# for a load, one byte-map test for a store. Windows only: it needs the whole guest
+# space backed. OFF: the gate with every diagnostic (read watches).
+option(RACACIT_SHORT_GATE "Short guest-memory gate in the lifted code (Windows)" ON)
+if(WIN32 AND NOT MSVC AND NOT ANDROID AND RACACIT_SHORT_GATE)
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_SHORT_GATE)
+    set_property(SOURCE "${HOST_DIR}/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS RACACIT_SHORT_GATE)
+    if(NOT RACACIT_CPU_COMPAT)      # every CPU with AVX2 has MOVBE: the load and the byte swap in one
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-mmovbe")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Install

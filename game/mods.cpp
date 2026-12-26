@@ -17,6 +17,12 @@
  * what the innermost hook calls as its original. Chains: the newest hook is
  * the target; it is handed the previous target as its original.
  *
+ * The lifted code hands a function only the registers it reads and takes back
+ * only those it changes (the register pass; its table is ppu_fn_regs). A hook may
+ * change more: it calls other game functions. So the target is a small stub that
+ * goes through hook_guard, which puts the registers the function itself leaves
+ * alone back after the hooks have run.
+ *
  * LunaSDK mods (github.com/VELD-Dev/LunaSDK) are PS3 modules (.sprx), or DLLs
  * that export module_start instead of racit_mod_init: luna_compat.cpp gives
  * them LunaSDK's loader API on top of these hooks.
@@ -44,6 +50,11 @@ extern "C" void racit_luna_init(const racit_api* api, racit_mod* owner, const Lu
 extern "C" int racit_luna_load(racit_mod* rm, const char* id, const char* dll_dir, void* module_start);
 extern "C" int racit_luna_load_sprx(racit_mod* rm, const char* id, const char* dir, const char* path);
 extern "C" int racit_luna_crash_note(char* buf, int cap);
+/* Per function_table entry, from the register pass: bits 0-37 the volatile
+ * registers a call may change in ctx (r0-r12, f0-f13, cr0-cr7, CA, the rest of
+ * XER, CTR), bits 38-58 the arguments a call hands over (r3-r10, f1-f13). Absent
+ * in a build of the plain lift, where every call hands over everything. */
+extern "C" const uint64_t ppu_fn_regs[] __attribute__((weak));
 
 static_assert(offsetof(racit_ppu, fpr) == offsetof(ppu_context, fpr), "racit_ppu layout");
 static_assert(offsetof(racit_ppu, vr)  == offsetof(ppu_context, vr),  "racit_ppu layout");
@@ -60,7 +71,8 @@ struct racit_mod {
 namespace {
 
 struct Hook { racit_mod* mod; racit_func fn; racit_func prev; };
-struct Site { uint8_t* entry; std::vector<Hook> chain; };   /* chain[0] innermost */
+struct Guard { racit_func top; uint64_t regs; };              /* never freed: a call may be inside it */
+struct Site { uint8_t* entry; std::vector<Hook> chain; Guard* guard; void* stub; };   /* chain[0] innermost */
 
 std::mutex g_mu;
 std::vector<racit_mod*> g_mods;               /* load order: lowest priority first */
@@ -131,6 +143,61 @@ void glog(const char* fmt, ...)
     fprintf(stderr, "[mods] %s%c", buf, 10);
 }
 
+/* The hooks of one function, with the registers it does not change (g->regs)
+ * put back behind them: its callers count on finding those in ctx as they were. */
+void hook_guard(ppu_context* ctx, Guard* g)
+{
+    uint64_t r[13]; double f[14];
+    memcpy(r, ctx->gpr, sizeof r); memcpy(f, ctx->fpr, sizeof f);
+    const uint32_t cr = ctx->cr, xer = ctx->xer; const uint64_t ctr = ctx->ctr;
+    ((racit_func)__atomic_load_n((void**)&g->top, __ATOMIC_ACQUIRE))((racit_ppu*)ctx);
+    const uint64_t keep = ~g->regs;
+    ctx->gpr[1] = r[1];                 /* the stack pointer comes back from every call */
+    for (int i = 0; i < 13; i++) if (keep >> i & 1) ctx->gpr[i] = r[i];
+    for (int i = 0; i < 14; i++) if (keep >> (13 + i) & 1) ctx->fpr[i] = f[i];
+    uint32_t m = 0;
+    for (int i = 0; i < 8; i++) if (keep >> (27 + i) & 1) m |= 0xF0000000u >> (4 * i);
+    ctx->cr = (ctx->cr & ~m) | (cr & m);
+    m = (keep >> 35 & 1 ? 1u << 29 : 0u) | (keep >> 36 & 1 ? ~(1u << 29) : 0u);
+    ctx->xer = (ctx->xer & ~m) | (xer & m);
+    if (keep >> 37 & 1) ctx->ctr = ctr;
+}
+
+/* mov rdx, g; mov rax, hook_guard; jmp rax -- ctx is already in rcx. */
+void* make_stub(Guard* g)
+{
+    static uint8_t* page; static size_t used;
+    if (!page || used + 32 > 0x1000) {
+        page = (uint8_t*)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        used = 0;
+        if (!page) return NULL;
+    }
+    uint8_t* p = page + used; used += 32;
+    void* fn = (void*)hook_guard;
+    p[0] = 0x48; p[1] = 0xBA; memcpy(p + 2, &g, 8);
+    p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &fn, 8);
+    p[20] = 0xFF; p[21] = 0xE0;
+    FlushInstructionCache(GetCurrentProcess(), p, 32);
+    return p;
+}
+
+/* The arguments a call hands over, for the log: a hook finds only those in ctx. */
+std::string arg_names(uint64_t regs)
+{
+    std::string s;
+    for (int i = 0; i < 21; i++)
+        if (regs >> (38 + i) & 1) { char b[8]; snprintf(b, sizeof b, " %c%d", i < 8 ? 'r' : 'f', i < 8 ? i + 3 : i - 7); s += b; }
+    return s.empty() ? " none" : s;
+}
+
+/* The site's newest hook goes live: behind the guard, or straight in a build of the plain lift. */
+void point_site(Site& s, racit_func fn)
+{
+    if (!s.guard) { write_site(s.entry, (void*)fn); return; }
+    __atomic_store_n((void**)&s.guard->top, (void*)fn, __ATOMIC_RELEASE);
+    if (!is_our_patch(s.entry)) write_site(s.entry, s.stub);
+}
+
 /* ---- the API --------------------------------------------------------------- */
 void api_log(racit_mod* self, const char* fmt, ...) { va_list ap; va_start(ap, fmt); mlog(self, fmt, ap); va_end(ap); }
 const char* api_mod_dir(racit_mod* self) { return self ? self->dir.c_str() : ""; }
@@ -155,13 +222,22 @@ int api_hook(racit_mod* self, uint32_t a, racit_func fn, racit_func* original)
     if (!s.entry) {
         if (!is_nop_pad(e)) { g_sites.erase(a); glog("%s: 0x%08X has no hook pad -- not hookable in this build", self->id.c_str(), a); return -2; }
         s.entry = e;
+        if (ppu_fn_regs) {
+            uint64_t i = 0;
+            while (i < function_table_count && (uint32_t)function_table[i].addr != a) i++;
+            Guard* g = new Guard{ NULL, i < function_table_count ? ppu_fn_regs[i] : 0 };
+            s.stub = make_stub(g);
+            if (!s.stub) { delete g; g_sites.erase(a); glog("%s: 0x%08X: no memory for the hook", self->id.c_str(), a); return -2; }
+            s.guard = g;
+        }
     }
     for (auto& h : s.chain) if (h.fn == fn) return -3;
     const racit_func prev = s.chain.empty() ? (racit_func)(void*)(e + 2) : s.chain.back().fn;
     s.chain.push_back({ self, fn, prev });
     if (original) *original = prev;   /* before the site goes live: the hook may run at once */
-    write_site(e, (void*)fn);
-    glog("%s hooks 0x%08X%s", self->id.c_str(), a, s.chain.size() > 1 ? " (chained)" : "");
+    point_site(s, fn);
+    glog("%s hooks 0x%08X%s%s%s", self->id.c_str(), a, s.chain.size() > 1 ? " (chained)" : "",
+         s.guard ? "; its arguments:" : "", s.guard ? arg_names(s.guard->regs).c_str() : "");
     return 0;
 }
 
@@ -183,7 +259,7 @@ int unhook_locked(racit_mod* self, uint32_t a, racit_func fn)
         }
         s.chain.pop_back();
         if (s.chain.empty()) { write_site(s.entry, NULL); g_sites.erase(it); }
-        else write_site(s.entry, (void*)s.chain.back().fn);
+        else point_site(s, s.chain.back().fn);
         return 0;
     }
     return -1;

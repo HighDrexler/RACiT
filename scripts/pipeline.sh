@@ -144,6 +144,8 @@ $PY "$ROOT/scripts/lift_libsre.py" "$LIBSRE"
 # 144, the AsyncMoby animation and FXVis effect modules among them).
 "${LIFT_SPU_JOBS[@]}" "$ELF" --sub
 "${PATCH_LIFT[@]}" "$PPU_STAGE" --elf "$ELF" --profile "$PROFILE"
+# x86 speed passes over every lifted SPU module (rust/racit-lift/src/spu_pass.rs).
+"$LIFT_TOOLS/release/spu-passes" --root "$ROOT"
 
 # Publish the patched sources without touching files CMake can reuse.
 publish_lift() {

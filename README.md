@@ -16,9 +16,9 @@ RACiT is a project to bring **Ratchet & Clank: A Crack in Time** (the greatest g
 
 The Windows launcher plays four games, each from your own copy:
 
-| Game | Discs and releases | Build in 1.6 |
+| Game | Discs and releases | Build in 1.6.1 |
 | --- | --- | --- |
-| A Crack in Time | USA `BCUS98124`, Europe `BCES00511` | v138 |
+| A Crack in Time | USA `BCUS98124`, Europe `BCES00511` | v139 |
 | Into the Nexus | USA `BCUS99245` | v112 |
 | Tools of Destruction | USA `BCUS98127` | 9 |
 | Quest for Booty | USA PlayStation Store `NPUA80145`, Europe `BCES00301` | 4 |
@@ -35,6 +35,11 @@ The Android target is ARM64. There is also a Linux build for debugging (Linux bu
 - Photo mode (a mod in the launcher): free camera, lens, filters, frames and PNG pictures, in all four games
 - Mods made with [LunaSDK](https://github.com/VELD-Dev/LunaSDK) for RPCS3, in A Crack in Time (first version, see [LunaSDK mods](#lunasdk-mods))
 - Updates for all four games from inside the launcher
+
+## New in 1.6.1
+
+- **A Crack in Time** (Windows): fixed a freeze where the frame rate dropped to about 4 fps and stayed there. Less processor work per frame, and fewer stutters when something new appears on screen. The other three games are the same as in 1.6.
+- **Android 0.6.1**: a speed update for A Crack in Time, mostly for large fights. From 0.5 on, the app offers new versions itself.
 
 ## New in 1.6
 
@@ -80,7 +85,7 @@ As of 12/12, ToD is also available as a forked version of TeRo17's recompilation
 
 As of 12/17, Quest for Booty is available on Windows too: RACiT's own port, using code from TeRo17's Tools of Destruction Recompiled.
 
-As of 12/23, the Android app (0.5) plays all four games. Its source is on the `main-android` branch.
+As of 12/23, the Android app plays all four games (0.5 and later). Its source is on the `main-android` branch.
 
 ## Settings
 
@@ -203,5 +208,7 @@ These aren't in the menus and are still experimental.
 | `RACACIT_FAST_LOAD` | On by default for the North American disc 1.00 and update 1.20. While a level loads, the loading screen draws as fast as it can (up to 500 times a second) instead of at the frame cap, which made the Zolar Forest load on update 1.20 about 4 s shorter on a Mac. `0` turns it off. |
 | `RACACIT_ASYNC_PIPELINES` | How draws wait for a graphics pipeline that is still being built. By default a draw waits for it (up to `RACACIT_PIPE_WAIT_MS`, 250 ms by default); past that, new pipelines skip their draws for half a second. `skip` skips every draw until its pipeline is ready (as in 1.3; things can flash), `wait` always waits. |
 | `RACACIT_PIPE_BUILDERS` | How many threads build new graphics pipelines at once, 1 to 8 (default 3). |
+| `RACACIT_PIPE_AHEAD` | On by default. While a new graphics pipeline is being built, the game looks through the drawing queued behind it and has the pipelines it will need built side by side, instead of finding them one after another. `0` turns it off. |
+| `RACACIT_PRESENT_DIRECT` | On by default. Shows the finished picture straight from the game's own image, one full-screen copy a frame less. The picture is the same. `0` turns it off. |
 | `RACACIT_BENCHMARK` | `1` runs a benchmark instead of playing: the game goes straight to the main menu, continues your latest save, strafes left and right for two minutes once the level is up, then quits. The result (average FPS, 1% and 0.1% lows) is in `benchmark.txt` next to `settings.txt` (`RACACIT_BENCHMARK_RESULT` names another file, which the launcher does for each run). It plays from a copy of your saves, so they don't change, and controllers and touch controls do nothing while it runs. The launcher's Benchmark button sets it for one run. |
 | `RACACIT_UI_FONT` | A font file (.ttf, .otf or .ttc) for the in-game menu and the FPS counter, for example `RACACIT_UI_FONT=/usr/share/fonts/TTF/Inter.ttf`. Without it the menu uses the system font: Segoe UI on Windows, the system font on macOS, your desktop's sans-serif on Linux, Roboto on Android. Not used on Windows or Android. |

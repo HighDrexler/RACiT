@@ -27,9 +27,12 @@ ADDRESS_FILES = ['game/stubs.cpp', 'game/main.cpp', 'game/hot_ppu.h', 'game/disc
                  'game/mod_hookable.h', 'rust/racit-lift/src/bin/patch-lift.rs',
                  'scripts/name_pass.py', 'rust/racit-lift/src/bin/lift-spu-jobs.rs',
                  'scripts/find_submodules.py',
-                 'game/hot_spu_modules.cmake', 'scripts/spu_submodules.txt']
+                 'game/hot_spu_modules.cmake', 'scripts/spu_submodules.txt',
+                 # the SPU modules' own lists and the hand-written loops (the modules are the same bytes on both discs)
+                 'scripts/spu_submodule_entries.txt', 'scripts/spu_submodule_anchors.txt', 'scripts/spu_fx_skip.txt',
+                 'rust/racit-lift/src/spu_pass.rs', 'game/spu_native/racacit_native_box.h']
 # What the build needs from the repository; generated folders are left out.
-COPY_DIRS = ['game', 'scripts', 'windows', 'versions', 'rust']
+COPY_DIRS = ['game', 'scripts', 'windows', 'versions', 'rust', 'patches']
 SKIP_DIRS = {'src', 'spu', 'prx', '__pycache__', 'target'}   # rust/ keeps its src
 
 # Where each kind of address sits in BCES00511, measured on its ELF.
@@ -114,7 +117,7 @@ class Retarget:
         return self.token(m)
 
     def text(self, name, t):
-        if name == 'scripts/spu_submodules.txt':
+        if name in ('scripts/spu_submodules.txt', 'scripts/spu_submodule_entries.txt', 'scripts/spu_submodule_anchors.txt'):
             return re.sub(r'(?m)^()([0-9A-F]{6})( )', self.token, t)
         if name == 'game/mod_hookable.h':
             return re.sub(r'(RACIT_HOOKABLE\()([0-9A-F]{8})(\))', self.token, t)

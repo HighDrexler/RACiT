@@ -146,6 +146,7 @@ extern "C" void ps3_load_prx_modules(void)
  * A per-thread stack of host jmp_bufs keyed by the 16-byte-aligned guest
  * jmp_buf address (the guest routines align it the same way).
  * -----------------------------------------------------------------------*/
+#include "poll_file.h"     /* command files read off the game's threads (same folder) */
 #include "ps3_setjmp.h"   /* non-unwinding on Windows (tools/ps3recomp/runtime/platform) */
 typedef struct RacJbFrame { jmp_buf env; uint32_t guest_buf; struct RacJbFrame* prev; } RacJbFrame;
 static thread_local RacJbFrame* t_jb_top = nullptr;
@@ -1609,6 +1610,15 @@ static void racacit_lua_file(ppu_context* ctx, uint32_t L)
 {
     const char* path = racacit_lua_file_path();
     if (!path || !L) return;
+#ifdef _WIN32   /* read by poll_file.h's thread, not here on the game's main thread */
+    static poll_file s_code;
+    const char* text = poll_file_text(&s_code, path, POLL_FILE_DELETE, 500);
+    if (!text) return;
+    char code[1024];
+    snprintf(code, sizeof code, "%s", text);
+    poll_file_taken(&s_code);
+    racacit_lua_run(ctx, L, code);
+#else
     static unsigned long long next;
     const unsigned long long now = ps3_qpc_us();
     if (now < next) return;
@@ -1621,6 +1631,7 @@ static void racacit_lua_file(ppu_context* ctx, uint32_t L)
     code[n] = 0;
     if (!n) return;
     racacit_lua_run(ctx, L, code);
+#endif
 }
 /* `code` run on Lua state L through func_005004BC, everything put back after.
  * Returns the call's status (0 = ran). The chunk is copied below the guest sp. */
@@ -1980,12 +1991,41 @@ static void racacit_level_fix(ppu_context* ctx, uint32_t L, int at_wait)
 void racacit_photo_tick(ppu_context* ctx, uint32_t L);
 int racacit_photo_lua(ppu_context* ctx, const char* code) { return racacit_lua_run(ctx, s_lua_main, code, 1); }
 
+/* The collision jobs (CollBroad / CollNarrow) answer the main thread's questions one at a time through a
+ * request queue, ~70 round trips a frame. Their lane keeps looking at the queue for 1 ms after a request
+ * instead of going to sleep between two of them (spu_channels.c, g_racacit_spu_hot_line). Zolar, uncapped,
+ * switched at random inside one run (2026-12-23): 7900X -0.35 +- 0.16 ms a frame (always awake: -0.4 to
+ * -0.8 ms for twice the CPU time); held to its 6 cores / 12 threads of one L3 group 0.01 +- 0.15 ms, so only
+ * CPUs with several groups do it. The queue's address is in the game's variable at 0x00F23380
+ * (func_0055509C). RACACIT_COLL_SPIN_US=<us>, 0 = off. */
+#ifdef _WIN32
+extern "C" int racacit_cpu_split_l3(void);   /* sys_timer.c */
+#else
+static int racacit_cpu_split_l3(void) { return 0; }
+#endif
+extern "C" { extern volatile uint32_t g_racacit_spu_hot_line; extern volatile int g_racacit_spu_hot_us; }
+static void racacit_collision_queue(void)
+{
+    static int set;
+    if (!set) {
+        set = 1;
+        const char* e = getenv("RACACIT_COLL_SPIN_US");
+        g_racacit_spu_hot_us = e && *e ? atoi(e) : racacit_cpu_split_l3() ? 1000 : 0;
+    }
+    if (g_racacit_spu_hot_us <= 0) return;
+    const uint32_t q = vm_read32(0x00F23380u) & ~127u;
+    if (q == g_racacit_spu_hot_line) return;
+    g_racacit_spu_hot_line = q < 0x40000000u ? q : 0;
+    static int said;
+    if (said++ < 4) fprintf(stderr, "[collision] request queue 0x%08X, its lane stays awake %d us after a request%c", q, g_racacit_spu_hot_us, 10);
+}
+
 extern "C" void racacit_wait_begin(ppu_context* ctx)
 {
     racacit_spu_kick();
     /* The main game thread's context, for the stall watch (main.cpp): it is
      * the one that waits on MobyPreRender every frame. */
-    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1);
+    if ((uint32_t)ctx->lr == 0x006459D0u) { g_racacit_main_ctx = ctx; racacit_collision_queue(); racacit_lua_file(ctx, s_lua_main); racacit_cheats_tick(ctx); racacit_level_fix(ctx, 0, 1);
                                             racacit_photo_tick(ctx, s_lua_main); }
     if (!rac_wait_stats()) return;
     if (t_wait_depth++ == 0) {
@@ -2751,10 +2791,10 @@ extern "C" void racacit_clock_tick(ppu_context* ctx)
  * if the frame was late; display+0x2E0 keeps the slack. With RACACIT_FPS_CAP
  * above 60 this replaces it at its head with the same logic at a 1/cap period
  * (f1 keeps half-rate states at half rate) and a host sleep instead of the
- * game's 50 us polls. A cap under 60 (RACACIT_FPS_CAP=30, the launcher's
+ * game's 50 us polls (racacit_wait_until; at 60 that is all that differs from the original). A cap under 60 (RACACIT_FPS_CAP=30, the launcher's
  * steady-30 option, 2026-11-23) runs the same logic with a period of at least
  * 1/cap (game time is unaffected: the clock's max_dt is 0.08 s, RACACIT_CLOCK_LOG).
- * Returns 0 (run the original) otherwise. On both the disc and update 1.20, like the rest of
+ * Returns 0 (run the original) only with RACACIT_LIMITER=0. On both the disc and update 1.20, like the rest of
  * the unlock (1.20 gets this hook from versions/BCUS98124-1.20-hooks.json, func_005C54A0).
  * -------------------------------------------------------------------------*/
 #include <thread>
@@ -2778,6 +2818,36 @@ extern "C" void racacit_loading_frame(int in_frame_end)
 {
     static const int on = [] { const char* e = getenv("RACACIT_FAST_LOAD"); return !(e && e[0] == '0'); }();
     s_loading_frame = on && in_frame_end;
+}
+/* Wait for a timebase moment with one sleep. The game polls the clock every 50 us: with CPU threads to
+ * spare that held a whole one until the deadline (~3-6 ms of every frame at 60), and on a small CPU it was
+ * a dozen timer sleeps that ended 0.25-0.5 ms late. Here the thread sleeps to just before the deadline and
+ * yields through the rest. How much it leaves follows how late this PC's sleeps really end (a test on 6
+ * cores: 0.3 ms of CPU a frame, 95% of the wakes within 1 us of the deadline). */
+extern "C" int racacit_nap_us(unsigned us);   /* sys_timer.c */
+static uint64_t racacit_wait_until(uint64_t dl)
+{
+    const double tb_us = 79.8;
+    static thread_local double late = 600.0;   /* how late a sleep ends here, us: the worst lately */
+    uint64_t now = ppu_timebase_now();
+    if (now < dl) {
+        const double left = (double)(dl - now) / tb_us;
+        if (left > late + 250.0) {
+            const double nap = left - late - 50.0;
+#if defined(_WIN32)
+            if (!racacit_nap_us((unsigned)nap))   /* sleep_for ends up to a timer tick (1 ms and more) late there */
+#endif
+            std::this_thread::sleep_for(std::chrono::microseconds((long long)nap));
+            const uint64_t woke = ppu_timebase_now();
+            const double over = (double)(int64_t)(woke - now) / tb_us - nap;
+            if (over > late) late = over < 2000.0 ? over : 2000.0;
+            else             late += (over - late) * 0.02;
+            if (late < 100.0) late = 100.0;
+            now = woke;
+        }
+        while (now < dl) { std::this_thread::yield(); now = ppu_timebase_now(); }
+    }
+    return now;
 }
 extern "C" int racacit_frame_limit(ppu_context* ctx)
 {
@@ -2804,24 +2874,24 @@ extern "C" int racacit_frame_limit(ppu_context* ctx)
         racacit_wr64(disp + 0x2D8u, now);
         return 1;
     }
-    if (cap <= 0 || cap == 60) return 0;
+    /* At 60 too (the game's own period, f1 x display+0x20 at the 79.8 MHz timebase): the same deadlines, waited
+     * for with one sleep. RACACIT_LIMITER=0: the game's own loop. */
+    static const int own = [] { const char* e = getenv("RACACIT_LIMITER"); return e && e[0] == '0'; }();
+    const int stock = cap <= 0 || cap == 60;
+    float refresh; { const uint32_t w = vm_read32(disp + 0x20u); memcpy(&refresh, &w, 4); }
+    if (stock && (own || !(refresh > 0.001f && refresh < 0.1f) || !(ctx->fpr[1] > 0.0 && ctx->fpr[1] < 100.0))) return 0;
     /* Above 60: f1 refresh periods of 1/cap. Under 60 (the steady-30 option for
      * PCs that cannot hold 60: an even 2 refreshes a frame on a 60 Hz screen
      * instead of 20-25 ms frames that judder between 1 and 2): at least 1/cap,
      * and the game's own f1 refresh periods when those are longer. */
-    const double secs = cap > 60 ? ctx->fpr[1] / (double)cap
+    const double secs = stock ? (double)(float)(ctx->fpr[1] * (double)refresh) : cap > 60 ? ctx->fpr[1] / (double)cap
                                  : (ctx->fpr[1] / 59.94 > 1.0 / (double)cap ? ctx->fpr[1] / 59.94 : 1.0 / (double)cap);
     const uint64_t period = (uint64_t)(secs * (double)tb_hz);
     uint64_t now = ppu_timebase_now();
     uint64_t dl = racacit_rd64(disp + 0x2D8u);
     if (now < dl) {
         racacit_wr64(disp + 0x2E0u, dl - now);
-        while (now < dl) {
-            const uint64_t left_us = (dl - now) * 1000000ull / tb_hz;
-            if (left_us > 200)
-                std::this_thread::sleep_for(std::chrono::microseconds(left_us - 100));
-            now = ppu_timebase_now();
-        }
+        racacit_wait_until(dl);
         dl += period;
     } else {
         racacit_wr64(disp + 0x2E0u, 0);
