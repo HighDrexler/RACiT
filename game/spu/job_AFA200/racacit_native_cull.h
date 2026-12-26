@@ -24,11 +24,18 @@
  * store lands where an earlier read was already done. The native path runs only when the output range overlaps
  * neither the input range nor (0x3D0) any vertex the indices name, no range wraps the 256 KB local store,
  * interrupts are off and the counts are in range; otherwise the lifted code runs, as before.
- * RACACIT_NATIVE_CULL=0 turns it off (the A/B switch). */
+ * RACACIT_NATIVE_CULL=0 turns it off (the A/B switch).
+ *
+ * 2026-12-24: second forms, written for NEON by hand (racacit_cull_120_v, racacit_cull_3d0_v): the job's shuffle
+ * tables only gather halfwords and swap lanes, so the vertices are read and transposed directly, in the order
+ * of the triangles, and the kept indices are packed 4 triangles at a time. The arithmetic is the same operation
+ * for operation (fma order included). They check the tables, the matrix and the vertices they rely on and hand
+ * over to the plain forms below when something else is there. RACACIT_NATIVE_CULL=1 = the plain forms only. */
 #ifndef RACACIT_NATIVE_CULL_H
 #define RACACIT_NATIVE_CULL_H
 
 #include <stdlib.h>
+#include <string.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -39,7 +46,7 @@ static int racacit_cull_on(void)
     int v = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("RACACIT_NATIVE_CULL");
-        v = (e && e[0] == '0') ? 0 : 1;
+        v = (e && e[0] == '0') ? 0 : (e && e[0] == '1') ? 1 : 2;
         __atomic_store_n(&s_on, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -55,10 +62,257 @@ static inline int racacit_cull_span(uint32_t a, uint32_t span, uint32_t* lo, uin
     return *hi <= (uint32_t)SPU_LS_SIZE;
 }
 
+#if defined(__ARM_NEON) || defined(RACACIT_CULL_SHIM)
+#define RACACIT_CULL_V 1
+#ifndef RACACIT_CULL_COUNT                /* game/tests/test_native_cull.c counts for itself */
+extern uint32_t g_racacit_cull_n[16][16]; /* spu_channels.c, a line per lane: calls done by the NEON forms of 0x120, 0x3D0; calls made ("[native]" in the log) */
+#define RACACIT_CULL_ROW (g_racacit_cull_n[((uint64_t)(uintptr_t)ctx * 0x9E3779B97F4A7C15ull) >> 60])
+#define RACACIT_CULL_COUNT(i) ((void)((i) < 2 ? RACACIT_CULL_ROW[(i) & 1]++ : 0))
+#define RACACIT_CULL_CALL(i) ((void)RACACIT_CULL_ROW[2 + (i)]++)
+#endif
+/* A quadword of the job's constants, as the 16 bytes in the local store, equal to want? */
+static inline __attribute__((always_inline)) int racacit_cull_same(const uint8_t* ls, uint32_t a, const uint8_t* want, uint32_t len)
+{
+    return memcmp(ls + a, want, len) == 0;
+}
+
+/* 0x120's unpack patterns for r3 & 12 = 0, 4, 8, 12 (vertices 20 bytes apart, x y z in the first 6), then 0x1C80. */
+static const uint8_t s_racacit_c120_pat[4][0x60] = {
+ { 0x00,0x01,0x02,0x03,0x04,0x05,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x80,0x80,0x80,0x80, 0x04,0x05,0x06,0x07,0x08,0x09,0x1c,0x1d,0x1e,0x1f,0x80,0x80,0x80,0x80,0x80,0x80,
+   0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x10,0x11,0x80,0x80, 0x00,0x01,0x80,0x80,0x10,0x11,0x80,0x80,0x06,0x07,0x80,0x80,0x16,0x17,0x80,0x80,
+   0x02,0x03,0x80,0x80,0x12,0x13,0x80,0x80,0x08,0x09,0x80,0x80,0x18,0x19,0x80,0x80, 0x04,0x05,0x80,0x80,0x14,0x15,0x80,0x80,0x0a,0x0b,0x80,0x80,0x0c,0x0d,0x80,0x80 },
+ { 0x04,0x05,0x06,0x07,0x08,0x09,0x1c,0x1d,0x1e,0x1f,0x80,0x80,0x80,0x80,0x80,0x80, 0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x10,0x11,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+   0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x10,0x11,0x12,0x13,0x14,0x15, 0x00,0x01,0x80,0x80,0x10,0x11,0x80,0x80,0x06,0x07,0x80,0x80,0x0a,0x0b,0x80,0x80,
+   0x02,0x03,0x80,0x80,0x12,0x13,0x80,0x80,0x08,0x09,0x80,0x80,0x0c,0x0d,0x80,0x80, 0x04,0x05,0x80,0x80,0x14,0x15,0x80,0x80,0x16,0x17,0x80,0x80,0x0e,0x0f,0x80,0x80 },
+ { 0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x10,0x11,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80, 0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0x80,0x80,0x80,0x80,0x80,0x80,
+   0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x14,0x15,0x16,0x17,0x18,0x19,0x80,0x80, 0x00,0x01,0x80,0x80,0x10,0x11,0x80,0x80,0x14,0x15,0x80,0x80,0x08,0x09,0x80,0x80,
+   0x02,0x03,0x80,0x80,0x12,0x13,0x80,0x80,0x16,0x17,0x80,0x80,0x0a,0x0b,0x80,0x80, 0x04,0x05,0x80,0x80,0x06,0x07,0x80,0x80,0x18,0x19,0x80,0x80,0x0c,0x0d,0x80,0x80 },
+ { 0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0x80,0x80,0x80,0x80,0x80,0x80, 0x00,0x01,0x14,0x15,0x16,0x17,0x18,0x19,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+   0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x18,0x19,0x1a,0x1b,0x1c,0x1d, 0x00,0x01,0x80,0x80,0x04,0x05,0x80,0x80,0x12,0x13,0x80,0x80,0x0a,0x0b,0x80,0x80,
+   0x02,0x03,0x80,0x80,0x06,0x07,0x80,0x80,0x14,0x15,0x80,0x80,0x0c,0x0d,0x80,0x80, 0x10,0x11,0x80,0x80,0x08,0x09,0x80,0x80,0x16,0x17,0x80,0x80,0x0e,0x0f,0x80,0x80 } };
+static const uint8_t s_racacit_c120_out[0x40] = {
+   0x00,0x10,0x80,0x80,0x04,0x14,0x80,0x80,0x08,0x18,0x80,0x80,0x0c,0x1c,0x80,0x80, 0x00,0x01,0x10,0x80,0x04,0x05,0x14,0x80,0x08,0x09,0x18,0x80,0x0c,0x0d,0x1c,0x80,
+   0x14,0x15,0x16,0x17,0x00,0x01,0x02,0x03,0x10,0x11,0x12,0x13,0x04,0x05,0x06,0x07, 0x1c,0x1d,0x1e,0x1f,0x08,0x09,0x0a,0x0b,0x18,0x19,0x1a,0x1b,0x0c,0x0d,0x0e,0x0f };
+/* 0x3D0's constants at 0x3CC0..0x3D2F (0x120 uses the two at 0x3CE0). */
+static const uint8_t s_racacit_c3d0_k[0x70] = {
+   0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f, 0x04,0x05,0x06,0x07,0x14,0x15,0x16,0x17,0x00,0x01,0x02,0x03,0x10,0x11,0x12,0x13,
+   0x00,0x01,0x02,0x03,0x10,0x11,0x12,0x13,0x04,0x05,0x06,0x07,0x14,0x15,0x16,0x17, 0x08,0x09,0x0a,0x0b,0x18,0x19,0x1a,0x1b,0x0c,0x0d,0x0e,0x0f,0x1c,0x1d,0x1e,0x1f,
+   0x0c,0x0d,0x0e,0x0f,0x1c,0x1d,0x1e,0x1f,0x08,0x09,0x0a,0x0b,0x18,0x19,0x1a,0x1b, 0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+   0x08,0x09,0x18,0x19,0x0c,0x0d,0x1c,0x1d,0x00,0x01,0x10,0x11,0x04,0x05,0x14,0x15 };
+/* Three of the 256 entries of the job's packing table at 0x1CC0 (masks 0x01, 0x55, 0xFF), as a check that it is there. */
+static const uint8_t s_racacit_c3d0_t[3][0x20] = {
+ { 0x80,0x81,0x80,0x81,0x80,0x81,0x80,0x81,0x80,0x81,0x80,0x81,0x80,0x81,0x80,0x81, 0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80 },
+ { 0x06,0x13,0x08,0x1b,0x0a,0x1d,0x12,0x1f,0x14,0x81,0x16,0x81,0x1e,0x81,0x80,0x81, 0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01 },
+ { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f, 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f } };
+/* Packing 4 triangles (24 bytes of indices; bytes 0-15 in the first register, 8-23 in the second, so byte b >= 16 is
+ * table index b + 8): by the 4-bit mask of kept ones, the first in bit 3; 0xFF gives 0. Then the bytes kept. */
+#define RC_T(b) (b) < 16 ? (b) : (b) + 8
+#define RC_6(t) RC_T(6*(t)), RC_T(6*(t)+1), RC_T(6*(t)+2), RC_T(6*(t)+3), RC_T(6*(t)+4), RC_T(6*(t)+5)
+#define RC_0 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
+#define RC_8 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
+static const uint8_t s_racacit_pack4[16][32] __attribute__((aligned(64))) = {
+ { RC_0, RC_0, RC_0, RC_0, RC_8 },                         { RC_6(3), RC_0, RC_0, RC_0, RC_8 },
+ { RC_6(2), RC_0, RC_0, RC_0, RC_8 },                      { RC_6(2), RC_6(3), RC_0, RC_0, RC_8 },
+ { RC_6(1), RC_0, RC_0, RC_0, RC_8 },                      { RC_6(1), RC_6(3), RC_0, RC_0, RC_8 },
+ { RC_6(1), RC_6(2), RC_0, RC_0, RC_8 },                   { RC_6(1), RC_6(2), RC_6(3), RC_0, RC_8 },
+ { RC_6(0), RC_0, RC_0, RC_0, RC_8 },                      { RC_6(0), RC_6(3), RC_0, RC_0, RC_8 },
+ { RC_6(0), RC_6(2), RC_0, RC_0, RC_8 },                   { RC_6(0), RC_6(2), RC_6(3), RC_0, RC_8 },
+ { RC_6(0), RC_6(1), RC_0, RC_0, RC_8 },                   { RC_6(0), RC_6(1), RC_6(3), RC_0, RC_8 },
+ { RC_6(0), RC_6(1), RC_6(2), RC_0, RC_8 },                { RC_6(0), RC_6(1), RC_6(2), RC_6(3), RC_8 } };
+#undef RC_T
+#undef RC_6
+#undef RC_0
+#undef RC_8
+static const uint8_t s_racacit_pack4_len[16] = { 0, 6, 6, 12, 6, 12, 12, 18, 6, 12, 12, 18, 12, 18, 18, 24 };
+
+typedef struct { uint32x4_t c, x, y, w; } racacit_v4;
+/* Four vertices (clip word, x, y, w; big-endian as in the local store) by index, transposed. The clip words stay
+ * as they are (only zero or not matters). */
+static inline __attribute__((always_inline)) racacit_v4 racacit_cull_v4(const uint8_t* vb, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    const uint32x4_t A = vreinterpretq_u32_u8(vld1q_u8(vb + 16u * (size_t)a)), B = vreinterpretq_u32_u8(vld1q_u8(vb + 16u * (size_t)b));
+    const uint32x4_t C = vreinterpretq_u32_u8(vld1q_u8(vb + 16u * (size_t)c)), D = vreinterpretq_u32_u8(vld1q_u8(vb + 16u * (size_t)d));
+    const uint32x4_t l0 = vzip1q_u32(A, C), l1 = vzip1q_u32(B, D), h0 = vzip2q_u32(A, C), h1 = vzip2q_u32(B, D);
+    racacit_v4 r;
+    r.c = vzip1q_u32(l0, l1);
+    r.x = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vzip2q_u32(l0, l1))));
+    r.y = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vzip1q_u32(h0, h1))));
+    r.w = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vzip2q_u32(h0, h1))));
+    return r;
+}
+/* An operand of a multiply: exponent 255 reads as +-FLT_MAX (spu_xf_smax_n). Without any such number among the
+ * vertices no result in between has one either (rounding toward zero stops at FLT_MAX), so it is left out. */
+static inline __attribute__((always_inline)) float32x4_t racacit_cull_op(uint32x4_t v, const int clamp)
+{
+    if (clamp) {
+        const int32x4_t p = vminq_s32(vreinterpretq_s32_u32(v), vdupq_n_s32(0x7F7FFFFF));
+        v = vminq_u32(vreinterpretq_u32_s32(p), vdupq_n_u32(0xFF7FFFFFu));
+    }
+    return vreinterpretq_f32_u32(v);
+}
+/* 4 triangles (12 big-endian indices at p): a lane is all ones where the triangle is kept. */
+static inline __attribute__((always_inline)) uint32x4_t racacit_cull_tri4(const uint8_t* vb, const uint8_t* p, uint32x4_t flip, const int clamp)
+{
+    uint64_t i0, i1, i2;
+    memcpy(&i0, p, 8); memcpy(&i1, p + 8, 8); memcpy(&i2, p + 16, 8);
+    i0 = __builtin_bswap64(i0); i1 = __builtin_bswap64(i1); i2 = __builtin_bswap64(i2);
+#define RC_I(x, n) (uint32_t)(((x) >> (48 - 16 * (n))) & 0xFFFFu)
+    const racacit_v4 P = racacit_cull_v4(vb, RC_I(i0, 0), RC_I(i0, 3), RC_I(i1, 2), RC_I(i2, 1));
+    const racacit_v4 Q = racacit_cull_v4(vb, RC_I(i0, 1), RC_I(i1, 0), RC_I(i1, 3), RC_I(i2, 2));
+    const racacit_v4 R = racacit_cull_v4(vb, RC_I(i0, 2), RC_I(i1, 1), RC_I(i2, 0), RC_I(i2, 3));
+#undef RC_I
+    const float32x4_t px = racacit_cull_op(P.x, clamp), py = racacit_cull_op(P.y, clamp), pw = racacit_cull_op(P.w, clamp);
+    const float32x4_t qx = racacit_cull_op(Q.x, clamp), qy = racacit_cull_op(Q.y, clamp), qw = racacit_cull_op(Q.w, clamp);
+    const float32x4_t rx = racacit_cull_op(R.x, clamp), ry = racacit_cull_op(R.y, clamp), rw = racacit_cull_op(R.w, clamp);
+    /* fms(a, b, c) = a * b - c, one rounding */
+    const float32x4_t a = vfmaq_f32(vnegq_f32(vmulq_f32(qw, ry)), qy, rw);
+    const float32x4_t b = vfmaq_f32(vnegq_f32(vmulq_f32(qx, rw)), qw, rx);
+    const float32x4_t c = vfmaq_f32(vnegq_f32(vmulq_f32(qy, rx)), qx, ry);
+    const float32x4_t d = vfmaq_f32(vfmaq_f32(vmulq_f32(a, px), b, py), c, pw);
+    /* culled: all three outside one plane, or the sign of d (its top bit) against r7's */
+    const uint32x4_t out = vtstq_u32(vandq_u32(vandq_u32(P.c, Q.c), R.c), vandq_u32(vandq_u32(P.c, Q.c), R.c));
+    const uint32x4_t back = veorq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(d), 31)), flip);
+    return vmvnq_u32(vorrq_u32(out, back));
+}
+/* Appends the kept ones' indices at out; returns the new end. */
+static inline __attribute__((always_inline)) uint8_t* racacit_cull_pack4(uint8_t* out, const uint8_t* p, uint32x4_t keep, uint32x4_t bits)
+{
+    const uint32_t m = vaddvq_u32(vandq_u32(keep, bits));
+    uint8x16x2_t src;
+    src.val[0] = vld1q_u8(p); src.val[1] = vld1q_u8(p + 8);
+    const uint8_t* t = s_racacit_pack4[m];
+    const uint8x16_t o0 = vqtbl2q_u8(src, vld1q_u8(t)), o1 = vqtbl2q_u8(src, vld1q_u8(t + 16));
+    vst1q_u8(out, o0);
+    vst1_u8(out + 16, vget_low_u8(o1));
+    return out + s_racacit_pack4_len[m];
+}
+static inline __attribute__((always_inline)) uint8_t* racacit_cull_3d0_loop(const uint8_t* vb, const uint8_t* in, uint8_t* out, int32_t n, u128 r7, const int clamp)
+{
+    static const uint32_t s_bits[4] = { 8, 4, 2, 1 };
+    const uint32x4_t bits = vld1q_u32(s_bits);
+    const uint32x4_t neg = vreinterpretq_u32_s32(vshrq_n_s32(vld1q_s32(r7._s32), 31));
+    const uint32x4_t f0 = vzip1q_u32(neg, neg), f1 = vzip2q_u32(neg, neg);
+    uint8_t* start = out;
+    for (int32_t k = 0; k < n; k++, in += 48) {
+        start = out;
+        const uint32x4_t k0 = racacit_cull_tri4(vb, in, f0, clamp);
+        const uint32x4_t k1 = racacit_cull_tri4(vb, in + 24, f1, clamp);
+        out = racacit_cull_pack4(out, in, k0, bits);
+        out = racacit_cull_pack4(out, in + 24, k1, bits);
+    }
+    /* the last group's four quadwords, as the job writes them: zero after the kept indices */
+    uint8_t* end = (uint8_t*)start - ((uintptr_t)start & 15u) + 64;
+    memset(out, 0, (size_t)(end - out));
+    return out;
+}
+/* 0x3D0 with the checks of racacit_cull_3d0 done (the padding is written, ilo.. and olo.. do not overlap). */
+static inline __attribute__((always_inline)) int racacit_cull_3d0_v(spu_context* SPU_RESTRICT ctx, int32_t n, uint32_t olo, uint32_t ohi, u128 r58)
+{
+    uint8_t* const ls = SPU_LS_BASE(ctx);
+    const uint32_t vb = ctx->gpr[5]._u32[0] & SPU_LS_MASK, out0 = ctx->gpr[3]._u32[0] & SPU_LS_MASK;
+    const uint8_t* const in = ls + (ctx->gpr[4]._u32[0] & SPU_LS_MASK);
+    if ((vb & 15u) || ((uintptr_t)ls & 15u) || !racacit_cull_same(ls, 0x3CC0, s_racacit_c3d0_k, 0x70)
+        || !racacit_cull_same(ls, 0x1CC0 + 0x01 * 32, s_racacit_c3d0_t[0], 0x20) || !racacit_cull_same(ls, 0x1CC0 + 0x55 * 32, s_racacit_c3d0_t[1], 0x20)
+        || !racacit_cull_same(ls, 0x1CC0 + 0xFF * 32, s_racacit_c3d0_t[2], 0x20))
+        return 0;
+    /* the last vertex any index names: all of them lie in the local store and outside the output */
+    uint16x8_t m = vdupq_n_u16(0);
+    for (int32_t k = 0; k < n; k++) {
+        const uint8_t* p = in + 48 * (size_t)k;
+        m = vmaxq_u16(m, vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(p))));
+        m = vmaxq_u16(m, vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(p + 16))));
+        m = vmaxq_u16(m, vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(p + 32))));
+    }
+    const uint32_t nv = (uint32_t)vmaxvq_u16(m) + 1u, vend = vb + 16u * nv;
+    if (vend > (uint32_t)SPU_LS_SIZE || (vb < ohi && olo < vend)) return 0;
+    /* any exponent 255 among x, y, w? (big-endian words: the exponent is the low 7 bits and bit 15) */
+    int clamp = 1;
+    if (nv <= 24u * (uint32_t)n) {
+        const uint32x4_t e = vdupq_n_u32(0x807Fu);
+        uint32x4_t a = vdupq_n_u32(0xFFFFFFFFu), b = a;
+        const uint8_t* v = ls + vb;
+        uint32_t i = 0;
+        for (; i + 2 <= nv; i += 2, v += 32) {
+            a = vminq_u32(a, vbicq_u32(e, vreinterpretq_u32_u8(vld1q_u8(v))));
+            b = vminq_u32(b, vbicq_u32(e, vreinterpretq_u32_u8(vld1q_u8(v + 16))));
+        }
+        if (i < nv) a = vminq_u32(a, vbicq_u32(e, vreinterpretq_u32_u8(vld1q_u8(v))));
+        a = vminq_u32(a, b);
+        clamp = vgetq_lane_u32(a, 1) == 0 || vgetq_lane_u32(a, 2) == 0 || vgetq_lane_u32(a, 3) == 0;
+    }
+    RACACIT_CULL_COUNT(1);
+    if (clamp) RACACIT_CULL_COUNT(2);
+    const u128 r3 = ctx->gpr[3];
+    const uint8_t* const end = clamp ? racacit_cull_3d0_loop(ls + vb, in, ls + out0, n, ctx->gpr[7], 1)
+                                     : racacit_cull_3d0_loop(ls + vb, in, ls + out0, n, ctx->gpr[7], 0);
+    /* r3 as the plain form works it out: its first word moves by the bytes kept, the others stay */
+    u128 R3 = r3;
+    R3._u32[0] += (uint32_t)(end - (ls + out0));
+    const u128 r46 = spu_a(r58, r3);
+    ctx->gpr[3] = spu_rotmai(spu_sf(spu_ai(r3, 0), spu_selb(R3, r46, spu_cgt(R3, r46))), -1);
+    return 1;
+}
+
+/* 0x120 with the checks of racacit_cull_120 done. */
+static inline __attribute__((always_inline)) int racacit_cull_120_v(spu_context* SPU_RESTRICT ctx, int32_t n)
+{
+    uint8_t* const ls = SPU_LS_BASE(ctx);
+    const uint32_t ia = ctx->gpr[3]._u32[0] & SPU_LS_MASK, oa = ctx->gpr[4]._u32[0] & SPU_LS_MASK & ~15u;
+    if ((ia & 3u) || !racacit_cull_same(ls, 0x1A80 + ((ia & 12u) << 5), s_racacit_c120_pat[(ia >> 2) & 3u], 0x60)
+        || !racacit_cull_same(ls, 0x1C80, s_racacit_c120_out, 0x40) || !racacit_cull_same(ls, 0x3CE0, s_racacit_c3d0_k + 0x20, 0x20))
+        return 0;
+    const float32x4_t m6 = vld1q_f32(ctx->gpr[6]._f32), m7 = vld1q_f32(ctx->gpr[7]._f32);
+    const float32x4_t m8 = vld1q_f32(ctx->gpr[8]._f32), m9 = vld1q_f32(ctx->gpr[9]._f32);
+    {   /* no exponent 255 in the matrix: then every result below is an ordinary number too */
+        const uint32x4_t e = vdupq_n_u32(0x7F800000u);
+        const uint32x4_t a = vminq_u32(vbicq_u32(e, vreinterpretq_u32_f32(m6)), vbicq_u32(e, vreinterpretq_u32_f32(m7)));
+        const uint32x4_t b = vminq_u32(vbicq_u32(e, vreinterpretq_u32_f32(m8)), vbicq_u32(e, vreinterpretq_u32_f32(m9)));
+        if (vminvq_u32(vminq_u32(a, b)) == 0) return 0;
+    }
+    RACACIT_CULL_COUNT(0);
+    const float32x4_t t6 = vdupq_laneq_f32(m6, 3), t7 = vdupq_laneq_f32(m7, 3), t8 = vdupq_laneq_f32(m8, 3), t9 = vdupq_laneq_f32(m9, 3);
+    const uint32x4_t hi16 = vdupq_n_u32(0xFFFF0000u), hi24 = vdupq_n_u32(0xFFFFFF00u);
+    const uint8_t* in = ls + ia;
+    uint8_t* out = ls + oa;
+    for (int32_t k = 0; k < n; k++, in += 80, out += 64) {
+        const uint16x8_t q0 = vreinterpretq_u16_u8(vrev16q_u8(vcombine_u8(vld1_u8(in), vld1_u8(in + 20))));
+        const uint16x8_t q1 = vreinterpretq_u16_u8(vrev16q_u8(vcombine_u8(vld1_u8(in + 40), vld1_u8(in + 60))));
+        const uint32x4_t xz = vreinterpretq_u32_u16(vuzp1q_u16(q0, q1)), yy = vreinterpretq_u32_u16(vuzp2q_u16(q0, q1));
+        /* the halfword at the top of a word, as a number of 16.16 */
+        const float32x4_t X = vcvtq_n_f32_s32(vreinterpretq_s32_u32(vshlq_n_u32(xz, 16)), 16);
+        const float32x4_t Y = vcvtq_n_f32_s32(vreinterpretq_s32_u32(vshlq_n_u32(yy, 16)), 16);
+        const float32x4_t Z = vcvtq_n_f32_s32(vreinterpretq_s32_u32(vandq_u32(xz, hi16)), 16);
+        const float32x4_t xp = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(t6, X, m6, 0), Y, m6, 1), Z, m6, 2);
+        const float32x4_t yp = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(t7, X, m7, 0), Y, m7, 1), Z, m7, 2);
+        const float32x4_t zp = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(t8, X, m8, 0), Y, m8, 1), Z, m8, 2);
+        const float32x4_t wp = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(t9, X, m9, 0), Y, m9, 1), Z, m9, 2);
+        /* the clip word's bytes: x, y, z each with 0x7F where past w and 0x80 where x + w, y + w, z are negative */
+        const uint32x4_t cx = vsriq_n_u32(vreinterpretq_u32_f32(vaddq_f32(xp, wp)), vcgtq_f32(xp, wp), 1);
+        const uint32x4_t cy = vsriq_n_u32(vreinterpretq_u32_f32(vaddq_f32(yp, wp)), vcgtq_f32(yp, wp), 1);
+        const uint32x4_t cz = vsriq_n_u32(vreinterpretq_u32_f32(zp), vcgtq_f32(zp, wp), 1);
+        const uint32x4_t cc = vandq_u32(vsriq_n_u32(vsriq_n_u32(cx, cy, 8), cz, 16), hi24);
+        const uint32x4_t c = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(cc)));
+        const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_f32(xp)));
+        const uint32x4_t y = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_f32(yp)));
+        const uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_f32(wp)));
+        const uint32x4_t cy0 = vzip1q_u32(c, y), cy1 = vzip2q_u32(c, y), xw0 = vzip1q_u32(x, w), xw1 = vzip2q_u32(x, w);
+        vst1q_u8(out, vreinterpretq_u8_u32(vzip1q_u32(cy0, xw0)));
+        vst1q_u8(out + 16, vreinterpretq_u8_u32(vzip2q_u32(cy0, xw0)));
+        vst1q_u8(out + 32, vreinterpretq_u8_u32(vzip1q_u32(cy1, xw1)));
+        vst1q_u8(out + 48, vreinterpretq_u8_u32(vzip2q_u32(cy1, xw1)));
+    }
+    return 1;
+}
+#endif /* RACACIT_CULL_V */
+
+#ifndef RACACIT_CULL_CALL
+#define RACACIT_CULL_CALL(i) ((void)0)
+#endif
 /* ---- 0x120: transform n groups of 4 vertices (16-bit fixed point, 80 bytes a group at r3) by the 4x4 matrix in
  * r6..r9, write x, y, z, w and the clip codes (64 bytes a group at r4). n = (r5 + 3) >> 2. ---- */
 static int racacit_cull_120(spu_context* SPU_RESTRICT ctx)
 {
+    RACACIT_CULL_CALL(0);
     if (ctx->int_enable || !racacit_cull_on()) return 0;
     const u128 r3 = ctx->gpr[3], r4 = ctx->gpr[4], r5 = ctx->gpr[5];
     const int32_t n = (int32_t)spu_rotmai(spu_ai(r5, 3), -2)._u32[0];
@@ -68,6 +322,9 @@ static int racacit_cull_120(spu_context* SPU_RESTRICT ctx)
         || !racacit_cull_span(r4._u32[0], 64u * (uint32_t)(n - 1) + 0x30u, &olo, &ohi)
         || (ilo < ohi && olo < ihi))
         return 0;
+#if defined(RACACIT_CULL_V)
+    if (racacit_cull_on() == 2 && racacit_cull_120_v(ctx, n)) return 1;
+#endif
     const uint32_t r3w = r3._u32[0], r4w = r4._u32[0];
 
     /* invariants: the matrix columns splatted, the unpack patterns picked by r3 & 12, the output patterns */
@@ -164,6 +421,7 @@ static inline u128 racacit_cull_gbh(u128 a)
  * in r3. The prologue first zeroes the 64 bytes after the index list (the last group's padding). ---- */
 static int racacit_cull_3d0(spu_context* SPU_RESTRICT ctx)
 {
+    RACACIT_CULL_CALL(1);
     if (ctx->int_enable || !racacit_cull_on()) return 0;
     const u128 r3 = ctx->gpr[3], r4 = ctx->gpr[4], r5 = ctx->gpr[5], r6 = ctx->gpr[6], r7 = ctx->gpr[7];
     const int32_t n = (int32_t)spu_rotmai(spu_mpyu(spu_ai(r6, 23), spu_ila(0xAAAB)), -20)._u32[0];
@@ -189,6 +447,9 @@ static int racacit_cull_3d0(spu_context* SPU_RESTRICT ctx)
         spu_ls_write128(ctx, r53._u32[0] + 0x30, zero);
         spu_ls_write128(ctx, r53._u32[0] + 0x0, head);
     }
+#if defined(RACACIT_CULL_V)
+    if (racacit_cull_on() == 2 && racacit_cull_3d0_v(ctx, n, olo, ohi, r58)) return 1;
+#endif
     {   /* the vertices are read one group early: none may lie in the output range */
         const u128 v104 = spu_a(spu_shufb_aa(spu_andi(r4, 15), spu_ilh(0x303)), spu_ls_read128(ctx, 0x3CC0));
         const uint32_t K = r5w - olo;

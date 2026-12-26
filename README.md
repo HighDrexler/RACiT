@@ -15,9 +15,10 @@ the slowest of the four: expect frame-rate dips in busy scenes.
 
 ## Install
 
-1. Download `RACiT_Android_<version>.zip` from the Releases page, unzip it and open the APK inside on
-   the device. Android asks you to allow installs from the app you opened it with. It installs over an
-   older RACiT and keeps saves.
+1. Download the `.apk` of the newest Android release (its tag starts with `android-v`) from the Releases
+   page and open it on the device. Android asks you to allow installs from the app you opened it with. It
+   installs over an older RACiT and keeps saves. From 0.5 on, the app also looks for a new version itself and
+   offers to install it.
 2. Put your own game folder (the one holding `PS3_GAME`) or its `.iso` on the device's storage.
 3. Open RACiT, pick the game in the bar at the top, then **Game files**: import the game and
    **Add EBOOT.elf**, the game's `EBOOT.BIN` decrypted with RPCS3 (Utilities > Decrypt PS3 Binaries).
@@ -53,6 +54,9 @@ tools/venv/Scripts/python -I scripts/ppu_nan_first.py
 tools/venv/Scripts/python -I scripts/android_native_cull.py
 powershell -File scripts/build-android.ps1 -ToolchainsRoot <toolchains folder> -PythonExecutable "$PWD/tools/venv/Scripts/python.exe"
 ```
+
+The releases also hold `game/shader_seed.bin`, a list of the game's shaders that are made ready at the first
+start. It comes from the game and is not here; the build works without it.
 
 This builds `libmain.so` and packages the app with every library that is in
 `android/app/src/main/jniLibs/arm64-v8a`. Put the other games' stripped libraries there and run it

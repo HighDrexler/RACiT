@@ -361,6 +361,15 @@ endif()
 # Android: the dual-screen companion's JNI link (android/app); the temperature limit (thermal_gov.cpp, 0.2.0.43).
 if(ANDROID)
     target_sources(${PROJECT_NAME} PRIVATE android_companion.cpp android_profiler.cpp thermal_gov.cpp)
+    # 0.6.0: the shaders known beforehand (RACACIT_SHADER_SEED), as one block in the library.
+    # shader_seed.bin holds the game's own shader programs, so it is not in the public source; without it the
+    # game finds its shaders as it plays.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shader_seed.bin")
+        target_sources(${PROJECT_NAME} PRIVATE shader_seed.c)
+        set_source_files_properties(shader_seed.c PROPERTIES
+            COMPILE_DEFINITIONS "RACACIT_SHADER_SEED_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/shader_seed.bin\""
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shader_seed.bin")
+    endif()
 endif()
 
 # menu_archive.cpp (Windows v130, ported 2026-12-04) makes the keyboard menu archive itself

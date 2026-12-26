@@ -76,10 +76,27 @@ add_link_options(-Wl,-Bsymbolic -Wl,-z,max-page-size=16384)
 set(PS3RECOMP_RSX_VULKAN ON CACHE BOOL "" FORCE)
 set(PS3RECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(PS3RECOMP_DIR "${RACACIT_ROOT}/tools/ps3recomp")
-set(RECOMP_DIR "${RACACIT_ROOT}/game/src/recomp" CACHE PATH "" FORCE)
+# RACACIT_LIFT_DIR: another PPU lift than game/src/recomp (the register pass's output).
+set(RACACIT_LIFT_DIR "" CACHE PATH "PPU lift to build instead of game/src/recomp")
+if(RACACIT_LIFT_DIR)
+    set(RECOMP_DIR "${RACACIT_LIFT_DIR}" CACHE PATH "" FORCE)
+else()
+    set(RECOMP_DIR "${RACACIT_ROOT}/game/src/recomp" CACHE PATH "" FORCE)
+endif()
 set(SPU_DIR    "${RACACIT_ROOT}/game/spu"        CACHE PATH "" FORCE)
 # Pinned Vulkan headers if present (the NDK sysroot's own work too).
 if(EXISTS "${RACACIT_ROOT}/tools/Vulkan-Headers/include/vulkan/vulkan.h")
     set(PS3RECOMP_VULKAN_INCLUDE_DIR "${RACACIT_ROOT}/tools/Vulkan-Headers/include" CACHE PATH "" FORCE)
 endif()
 add_subdirectory("${RACACIT_ROOT}/game" "${CMAKE_BINARY_DIR}/game")
+# RACIT_PGO_LINES=<file.afdo> (with RACIT_PGO, and <file.afdo>.files, one source path a line): these units take their
+# profile by source line instead (-fprofile-sample-use). A recorded profile fits a function only while its control flow is
+# unchanged; after the register pass 9,335 PPU functions and most SPU jobs had none. How the line profile is made:
+# (-Xclang: the driver refuses both kinds on one line even when the first is taken back.)
+if(NOT "$ENV{RACIT_PGO_LINES}" STREQUAL "" AND NOT "$ENV{RACIT_PGO}" STREQUAL "" AND NOT "$ENV{RACIT_PGO}" STREQUAL "gen")
+    file(STRINGS "$ENV{RACIT_PGO_LINES}.files" _lines_files)
+    set_property(SOURCE ${_lines_files} DIRECTORY "${RACACIT_ROOT}/game" "${RACACIT_ROOT}/tools/ps3recomp" APPEND PROPERTY
+        COMPILE_OPTIONS -fno-profile-use -Xclang "-fprofile-sample-use=$ENV{RACIT_PGO_LINES}" -fdebug-info-for-profiling)
+    list(LENGTH _lines_files _n)
+    message(STATUS "RACiT: ${_n} sources with the profile by source line ($ENV{RACIT_PGO_LINES})")
+endif()

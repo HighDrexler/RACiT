@@ -1304,8 +1304,7 @@ extern "C" uint32_t racacit_level_change(uint32_t level)
 
 /* ---------------------------------------------------------------------------
  * Collision command record: a late "done" write-back must not land on the
- * next command (the Great Clock D freeze, v91 and v93;
- * "RE-DIAGNOSIS").
+ * next command (the Great Clock D freeze, v91 and v93).
  *
  * The PPU writes a 160-byte collision command record (0x00F3CE00 in the
  * owner's logs) and the broad-phase job (B9B580) posts work items for it. The
@@ -2079,7 +2078,11 @@ extern "C" { extern long g_racacit_main_tid; }
 /* spu_drain.c: the collision jobs as fibers (v113-android.27). Published ones the main thread runs
  * from its waits: the answer it spins for is what they compute. */
 extern "C" { extern volatile int g_racacit_fibers_live; int racacit_fibers_service(void);
-             int racacit_fibers_service_owned(void); void racacit_fibers_main_away(void); }   /* 0.2.0.49 */
+             int racacit_fibers_service_owned(void); void racacit_fibers_main_away(void);    /* 0.2.0.49 */
+             int racacit_fibers_halt(const volatile uint32_t* word, uint32_t seen); }        /* 0.6.1 */
+/* 0.6.1: the hint has just run the ready fibers, this many: for the poll that follows it in the same loop
+ * (racacit_wait_poll reads and clears it). The main thread's alone. */
+static int s_main_hinted, s_main_hint_ran;
 #endif
 extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
 {
@@ -2088,7 +2091,7 @@ extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
     if (__builtin_expect(!__atomic_load_n(&g_racacit_fibers_live, __ATOMIC_RELAXED), 1)) return;
     static thread_local int t_main = -1;
     if (t_main < 0) t_main = g_racacit_main_tid && (long)syscall(SYS_gettid) == g_racacit_main_tid;
-    if (t_main) racacit_fibers_service();
+    if (t_main) { s_main_hint_ran = racacit_fibers_service(); s_main_hinted = 1; }
 #endif
 }
 #if defined(__ANDROID__)
@@ -2100,49 +2103,86 @@ extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
  * slot in use; 7 (also counted in 0-2) ran while the core swap had the main thread on the small cores;
  * 8 (0.2.0.49, RACACIT_FIBER_IDLE=1) idled -- WFE or slept -- while the lanes ran the parked fibers.
  * Spin = the time from one poll's end to the next poll, put down to what the next poll finds. Main
- * thread only. */
-extern "C" { volatile unsigned long long g_racacit_cw[2][9];
+ * thread only.
+ * g_racacit_halt_n (0.6.1): idle steps of these waits: 0 taken in a wait on the thread's own fibers, 1 in another one,
+ * 2 not taken, the waited-for word had changed since the game looked, 3 not taken, a fiber had become ready. */
+extern "C" { unsigned long g_racacit_halt_n[4]; volatile unsigned long long g_racacit_cw[2][9];
              extern volatile unsigned long long g_racacit_cw_run[3]; int racacit_fibers_spin_cause(void);
              extern volatile int g_racacit_main_off_top; }   /* main.cpp: the core swap moved it to the small cores */
 static inline unsigned long long racacit_cw_clock(void)
 {
     unsigned long long v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v;
 }
-/* 0.2.0.49, RACACIT_FIBER_IDLE=1 (off until the Thor A/B): in a wait other than the 2A7F1C one, the main thread
- * spun ~160 ms a second with a fiber parked and not ready (0.2.0.47/.48 [collwait] "other waits: parked"), every
- * poll returning at once because only it ran fibers there. Now, once such a wait has spun RACACIT_WAIT_SPIN_US
- * with nothing to run, it tells the lanes it is away (spu_drain.c racacit_fibers_main_away: each lane takes its
- * fiber as soon as it is ready) and idles like the waits without fibers; later polls of that wait run only the
- * fibers parked in its own interrupt handler, which no lane may run. The 2A7F1C wait (the collision pipeline)
- * keeps polling. */
-static int racacit_fiber_idle_on(void)
+/* 0.2.0.49, RACACIT_FIBER_IDLE (on unless 0 since 0.6.1): the main thread idles in its waits while collision fibers are
+ * parked, instead of polling at full speed (~160 ms a second then; about half a watt on the Thor, 2026-12-08).
+ *   - A wait on a job of the lanes (no spin hint in its loop: func_00696614): once it has spun RACACIT_WAIT_SPIN_US with
+ *     nothing to run, it tells the lanes it is away (spu_drain.c racacit_fibers_main_away: each lane takes its fiber as
+ *     soon as it is ready) and idles; later polls run only the fibers parked in its own interrupt handler, which no
+ *     lane may run.
+ *   - A wait on the fibers themselves (its loop has the spin hint, which runs the ready ones on every turn; the
+ *     collision records: func_00555EAC): it stays theirs, and halts until a write makes one ready (0.6.1,
+ *     racacit_fibers_halt; RACACIT_HINT_HALT=0: as the other kind, which did not work there -- the hint took "away"
+ *     back on the next turn, and a fiber's answer waited for the halt's own end -- except the 2A7F1C wait, the
+ *     collision pipeline's, which then keeps polling). */
+static int racacit_wait_switch(const char* name)   /* on unless 0 */
 {
-    static int on = -1;
-    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("RACACIT_FIBER_IDLE"); on = e && *e == '1'; }
-    return on;
+    const char* e = getenv(name); return !(e && *e == '0');
 }
+static inline void racacit_halt_note(int k) { __atomic_fetch_add(&g_racacit_halt_n[k], 1ul, __ATOMIC_RELAXED); }
 /* The idle step of a wait: WFE on the waited-for word where the main thread has a core of its own (the
- * kernel's event stream ends it within ~100 us), else a short sleep. */
-static inline void racacit_wait_idle(uint32_t ea, long sleep_ns)
+ * kernel's event stream ends it within ~100 us), else a short sleep. `seen`: the word at this poll; if it holds
+ * something else by now, no idling. fibers: the halt that a fiber's event ends as well. */
+static inline void racacit_wait_idle(uint32_t ea, uint32_t seen, long sleep_ns, int fibers)
 {
     /* (0.2.1: g_racacit_main_core_own also live -- 0 while the thermal limit leaves the top core idle and the main
      * thread shares the mid cores with the SPU lanes: main.cpp racacit_top_core_off) */
     if (ea >= 0x10000u && racacit_wfe_ok() && __atomic_load_n(&g_racacit_main_core_own, __ATOMIC_RELAXED)) {
-        uint32_t v;
         const volatile uint32_t* const p = (const volatile uint32_t*)(vm_base + (ea & ~3u));
-        __asm__ volatile("ldaxr %w0, [%1]\n\twfe" : "=&r"(v) : "r"(p) : "memory");
+        if (fibers) {
+            static const int kind[3] = { 0, 2, 3 };
+            racacit_halt_note(kind[racacit_fibers_halt(p, seen)]);
+            return;
+        }
+        uint32_t v;
+        __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"(p) : "memory");
+        if (v != seen) { __asm__ volatile("clrex" ::: "memory"); racacit_halt_note(2); return; }
+        __asm__ volatile("wfe" ::: "memory");
+        racacit_halt_note(1);
         return;
     }
     const struct timespec ts = { 0, sleep_ns };
     nanosleep(&ts, NULL);
+}
+/* 0.2.0.56, RACACIT_WALKER_WFE (default on; 0 = off): the walker stopped on a word (cellGcm_fifo_blocked). It used
+ * to drain again at once, over and over, at ~8 clock reads and a lock a round, until the word changed: 0.2 ms a
+ * frame of clock reads alone in Axiom City. It halts on the word's line instead: any write to it ends the wait
+ * (as does the kernel's event stream, within ~100 us), and a word that has changed already is not waited for. */
+extern "C" unsigned long g_rsx_walker_halts;   /* rsx_commands.c: in the [rsx-stats] line */
+extern "C" int racacit_walker_halt(uint32_t ea, uint32_t seen)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("RACACIT_WALKER_WFE"); on = !(e && *e == '0') && (getauxval(AT_HWCAP) & (1ul << 2)); }   /* HWCAP_EVTSTRM (racacit_wfe_ok also asks for a core of the main thread's own, and remembers) */
+    if (!on || ea < 0x10000u) return 0;
+    uint32_t v;
+    const volatile uint32_t* const p = (const volatile uint32_t*)(vm_base + (ea & ~3u));
+    __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"(p) : "memory");
+    if (__builtin_bswap32(v) != seen) { __asm__ volatile("clrex" ::: "memory"); return 0; }
+    __asm__ volatile("wfe" ::: "memory");
+    g_rsx_walker_halts++;
+    return 1;
 }
 #endif
 extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
 {
 #if defined(__ANDROID__)
     static long s_spin = -1, s_sleep_ns;
+    static int s_idle_on, s_hint_halt, s_hint_swap, s_look;
     if (s_spin < 0) {
-        const char* e = getenv("RACACIT_WAIT_SLEEP_US");
+        s_idle_on = racacit_wait_switch("RACACIT_FIBER_IDLE");
+        s_hint_halt = racacit_wait_switch("RACACIT_HINT_HALT");
+        s_look = racacit_wait_switch("RACACIT_WAIT_LOOK");
+        const char* e = getenv("RACACIT_HINT_SWAP"); s_hint_swap = e && *e == '1';
+        e = getenv("RACACIT_WAIT_SLEEP_US");
         s_sleep_ns = (e ? atol(e) : 20) * 1000;
         e = getenv("RACACIT_WAIT_SPIN_US");
         s_spin = (e ? atol(e) : 20) * 80;   /* 79.8 ticks of the timebase a microsecond */
@@ -2155,6 +2195,13 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
     if (*since && now - t_last < 79800u)
         __atomic_store_n(&g_racacit_main_wait_ticks, g_racacit_main_wait_ticks + (now - t_last), __ATOMIC_RELAXED);
     t_last = now;
+    /* 0.6.1 (RACACIT_WAIT_LOOK=0: off): the game's loop looks at the word, then this thread runs the fibers that are
+     * ready -- which may write the answer -- and then idled without another look, up to 100 us with the answer there.
+     * A word that differs from the last poll's has changed since the loop looked, or just before: one more turn. */
+    static thread_local uint32_t t_word_ea, t_word;
+    const uint32_t word = ea >= 0x10000u ? __atomic_load_n((const uint32_t*)(vm_base + (ea & ~3u)), __ATOMIC_ACQUIRE) : 0;
+    const int moved = s_look && (!*since || t_word_ea != ea || t_word != word);
+    t_word_ea = ea; t_word = word;
     /* [collwait]: the spin since this wait's last poll, by what this poll finds (main thread only). */
     static thread_local int t_cw_main = -1;
     static thread_local unsigned long long t_cw_end, t_cw_runsnap[3];
@@ -2181,18 +2228,14 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
         t_cw_idled = 0;
         for (int k = 0; k < 3; k++) cw_run0[k] = g_racacit_cw_run[k];
     }
-    /* Collision jobs as fibers (spu_drain.c): run the ones that have their answer, here. While any
-     * live, no WFE either -- a fiber's event can come from another core's write, and only this
-     * thread runs them. */
+    /* Collision jobs as fibers (spu_drain.c): run the ones that have their answer, here. */
     if (__atomic_load_n(&g_racacit_fibers_live, __ATOMIC_RELAXED)) {
+        const int hinted = t_cw_main > 0 && s_main_hinted;   /* the loop's spin hint ran them a moment ago */
+        if (hinted) s_main_hinted = 0;
         if (!*since) *since = now;
-        /* 0.2.0.49 (RACACIT_FIBER_IDLE, above racacit_fiber_idle_on): this wait already idles -- the lanes run the
-         * parked fibers, this thread only its own interrupt handler's. */
-        static thread_local uint64_t t_idle_wait;   /* *since of the wait that idles */
-        const int idling = t_cw_main > 0 && cw_w == 1 && t_idle_wait == *since;
-        /* v121-android.65: a wait in which no fiber had its answer, once long, gives the top core to the
-         * lane running the job (main.cpp racacit_swap_poll, RACACIT_SWAP_FIBERS); racacit_wait_end undoes it. */
-        const int ran = idling ? racacit_fibers_service_owned() : racacit_fibers_service();
+        static thread_local uint64_t t_idle_wait;   /* *since of the wait that has told the lanes it is away */
+        const int away = t_cw_main > 0 && t_idle_wait == *since;
+        const int ran = hinted ? s_main_hint_ran : away ? racacit_fibers_service_owned() : racacit_fibers_service();
         if (t_cw_main > 0) {
             const int off = __atomic_load_n(&g_racacit_main_off_top, __ATOMIC_RELAXED);
             for (int k = 0; k < 3; k++)
@@ -2204,13 +2247,18 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
             t_cw_end = racacit_cw_clock();
             for (int k = 0; k < 3; k++) t_cw_runsnap[k] = g_racacit_cw_run[k];
         }
-        if (!ran && now - *since >= (uint64_t)s_spin) {
-            racacit_swap_poll(now - *since);
-            if (t_cw_main > 0 && cw_w == 1 && racacit_fiber_idle_on()) {   /* 0.2.0.49 */
-                if (!idling) { t_idle_wait = *since; racacit_fibers_main_away(); }
-                t_cw_idled = 1;
-                racacit_wait_idle(ea, s_sleep_ns);
-            }
+        if (ran || now - *since < (uint64_t)s_spin) return;
+        /* The core swap (main.cpp racacit_swap_poll, RACACIT_SWAP_FIBERS) gives the top core to the lane running the
+         * job, once a wait is long. Not in a wait on the fibers (0.6.1; RACACIT_HINT_SWAP=1: there too): this thread
+         * runs them, and had to come back for the next one -- 144-204 of 199-258 swaps a second in the owner's
+         * 2026-12-25 fights, five affinity calls of ~19 us and about half a millisecond in line for a core each. */
+        if (!hinted || s_hint_swap) racacit_swap_poll(now - *since);
+        const int halt = hinted && s_hint_halt;
+        if (t_cw_main > 0 && (halt || cw_w == 1) && s_idle_on) {
+            if (moved) { racacit_halt_note(2); return; }
+            if (!halt && !away) { t_idle_wait = *since; racacit_fibers_main_away(); }
+            t_cw_idled = 1;
+            racacit_wait_idle(ea, word, s_sleep_ns, halt);
         }
         return;
     }
@@ -2218,7 +2266,8 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
     if (!*since) { *since = now; return; }
     if (now - *since < (uint64_t)s_spin) return;
     racacit_swap_poll(now - *since);   /* main.cpp: the top core to the lane running the job, once long */
-    racacit_wait_idle(ea, s_sleep_ns);
+    if (moved) { if (t_cw_main > 0) racacit_halt_note(2); return; }
+    racacit_wait_idle(ea, word, s_sleep_ns, 0);
 #else
     (void)since; (void)ea;
 #endif
@@ -3252,6 +3301,38 @@ extern "C" void racacit_loading_frame(int in_frame_end)
     static const int on = [] { const char* e = getenv("RACACIT_FAST_LOAD"); return !(e && e[0] == '0'); }();
     s_loading_frame = on && in_frame_end;
 }
+/* Wait for a timebase moment with one sleep (from the Windows build). The game polls the clock every 50 us:
+ * on Android that was 300 us of spinning, then a sleep and a wake per poll, up to a hundred and more a frame
+ * in a light scene. Here the thread sleeps to just before the deadline and spins through the rest. How much it
+ * leaves follows how late this device's sleeps really end. */
+static uint64_t racacit_wait_until(uint64_t dl)
+{
+    const double tb_us = 79.8;
+    static thread_local double late = 150.0;   /* how late a sleep ends here, us: the worst lately */
+    uint64_t now = ppu_timebase_now();
+    if (now < dl) {
+        const double left = (double)(dl - now) / tb_us;
+        if (left > late + 150.0) {
+            const double nap = left - late - 30.0;
+            std::this_thread::sleep_for(std::chrono::microseconds((long long)nap));
+            const uint64_t woke = ppu_timebase_now();
+            const double over = (double)(int64_t)(woke - now) / tb_us - nap;
+            if (over > late) late = over < 1000.0 ? over : 1000.0;
+            else             late += (over - late) * 0.02;
+            if (late < 40.0) late = 40.0;
+            now = woke;
+        }
+        while (now < dl) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield" ::: "memory");   /* not sched_yield: it can hand a full core over to the next tick */
+#else
+            std::this_thread::yield();
+#endif
+            now = ppu_timebase_now();
+        }
+    }
+    return now;
+}
 extern "C" int racacit_frame_limit(ppu_context* ctx)
 {
     const int cap = racacit_fps_cap();
@@ -3298,24 +3379,24 @@ extern "C" int racacit_frame_limit(ppu_context* ctx)
         racacit_wr64(disp + 0x2D8u, now);
         return 1;
     }
-    if (cap <= 0 || cap == 60) return 0;
+    /* At 60 too (the game's own period, f1 x display+0x20 at the 79.8 MHz timebase): the same deadlines, waited
+     * for with one sleep. RACACIT_LIMITER=0: the game's own loop. */
+    static const int own = [] { const char* e = getenv("RACACIT_LIMITER"); return e && e[0] == '0'; }();
+    const int stock = cap <= 0 || cap == 60;
+    float refresh; { const uint32_t w = vm_read32(disp + 0x20u); memcpy(&refresh, &w, 4); }
+    if (stock && (own || !(refresh > 0.001f && refresh < 0.1f) || !(ctx->fpr[1] > 0.0 && ctx->fpr[1] < 100.0))) return 0;
     /* Above 60: f1 refresh periods of 1/cap. Under 60 (the steady-30 option for
      * PCs that cannot hold 60: an even 2 refreshes a frame on a 60 Hz screen
      * instead of 20-25 ms frames that judder between 1 and 2): at least 1/cap,
      * and the game's own f1 refresh periods when those are longer. */
-    const double secs = cap > 60 ? ctx->fpr[1] / (double)cap
+    const double secs = stock ? (double)(float)(ctx->fpr[1] * (double)refresh) : cap > 60 ? ctx->fpr[1] / (double)cap
                                  : (ctx->fpr[1] / 59.94 > 1.0 / (double)cap ? ctx->fpr[1] / 59.94 : 1.0 / (double)cap);
     const uint64_t period = (uint64_t)(secs * (double)tb_hz);
     uint64_t now = ppu_timebase_now();
     uint64_t dl = racacit_rd64(disp + 0x2D8u);
     if (now < dl) {
         racacit_wr64(disp + 0x2E0u, dl - now);
-        while (now < dl) {
-            const uint64_t left_us = (dl - now) * 1000000ull / tb_hz;
-            if (left_us > 200)
-                std::this_thread::sleep_for(std::chrono::microseconds(left_us - 100));
-            now = ppu_timebase_now();
-        }
+        racacit_wait_until(dl);
         dl += period;
     } else {
         racacit_wr64(disp + 0x2E0u, 0);

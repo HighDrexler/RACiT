@@ -70,6 +70,7 @@ extern "C" void ppu_threads_dump_stacks(ppu_context* main_ctx);
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <pthread.h>
+#include <link.h>     /* dl_iterate_phdr */
 #include <linux/futex.h>
 #if defined(__ANDROID__) && defined(__aarch64__)
 extern "C" void racacit_fibers_dump(void);   /* spu_drain.c: the stall report's fiber and lane states */
@@ -399,6 +400,10 @@ static unsigned long long rt_now_us(void)
     LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
     return (unsigned long long)(c.QuadPart / (f.QuadPart / 1000000));
 }
+#if defined(__ANDROID__) && defined(__aarch64__)
+extern "C" int cellGcm_fifo_blocked(uint32_t* ea, uint32_t* seen);   /* cellGcmSys.c */
+extern "C" int racacit_walker_halt(uint32_t ea, uint32_t seen);      /* stubs.cpp */
+#endif
 static void timed_drain(void)
 {
     unsigned long long t = rt_now_us();
@@ -749,6 +754,15 @@ static DWORD WINAPI frame_clock(LPVOID)
                 else               Sleep(s_poll_ms);
             }
         }
+#if defined(__ANDROID__) && defined(__aarch64__)
+        /* 0.2.0.56: work, but the last drain stopped on a word nobody has written yet (stubs.cpp). Not within
+         * 150 us of the vblank beat, which this thread also keeps. */
+        else {
+            uint32_t bea_, bseen_;
+            if (cellGcm_fifo_blocked(&bea_, &bseen_) && (long long)(next_tick - rt_now_us()) > 150)
+                racacit_walker_halt(bea_, bseen_);
+        }
+#endif
 #else
         Sleep(4);
 #endif
@@ -1393,7 +1407,6 @@ static unsigned long s_swap_n[4];   /* swapped waits, picks, lanes moved back (r
 #define SWAP_COUNT(k) __atomic_fetch_add(&s_swap_n[k], 1ul, __ATOMIC_RELAXED)
 static thread_local int t_swap_lane = -1, t_swap_main, t_swap_picks, t_is_main = -1;
 static void swap_aff(long tid, const cpu_set_t* set) { sched_setaffinity((pid_t)tid, sizeof *set, set); }
-
 /* Collision jobs on the main thread's core (RACACIT_COLOC, v113-android.17 and .23-.26) were taken
  * out in .36: measured worse both times -- .17 Space Sector 1 at 11-12 fps (the co-located lanes
  * got ~5% of the top core), .26 the title screen and menus 60 -> 43-45 fps. The collision fibers
@@ -1403,8 +1416,9 @@ extern "C" { extern volatile unsigned long g_racacit_fiber_k[3][9]; }   /* spu_d
 /* 0.2.0.13 "[collwait]": stubs.cpp's split of the main thread's waits; spu_drain.c's main-thread fiber
  * runs by kind and the slices the lanes ran. */
 extern "C" { extern volatile unsigned long long g_racacit_wake[3][4][2]; }   /* spu_drain.c: how the main thread's fiber resumes were woken */
-extern "C" { extern volatile unsigned long long g_racacit_waker[2][7], g_racacit_waker_guid[8][2]; }   /* spu_drain.c: who broke their reservations */   /* spu_drain.c: how the main thread's fiber resumes were woken */
+extern "C" { extern volatile unsigned long long g_racacit_waker[2][7], g_racacit_waker_guid[8][2]; }   /* spu_drain.c: who broke their reservations */
 extern "C" { extern volatile unsigned long long g_racacit_cw[2][9], g_racacit_cw_run[3], g_racacit_lanerun[3][7];
+             extern unsigned long g_racacit_halt_n[4];   /* stubs.cpp: idle steps, taken and not */
              volatile int g_racacit_main_off_top; }   /* 1 while the core swap has the main thread on the small cores */
 extern "C" { void racacit_ib2_report(char* out, int cap); extern volatile unsigned long g_racacit_ib2[20]; }
 /* 0.2.0.46: what CollNarrow's 0x380 gather did (game/spu/job_B8A980/racacit_native_coll.h, RACACIT_COLL_* order);
@@ -1480,11 +1494,12 @@ extern "C" int racacit_top_core_off(int off)
 
 /* v121-android.65 (RACACIT_SWAP_FIBERS, on unless 0): the swap also while collision fibers are live.
  * It was off then because the main thread runs the fibers. The owner's 2026-11-17 Agorian Arena fights
- * (.63/.64 profile_raw) say what that cost: the main thread's samples were 33% racacit_fiber_ready polls
+ * (.63/.64 profile_raw) say what that cost: the main thread's samples were 33% fiber-ready polls
  * and 20% usleep spins and almost no fiber code, while it waited 300-525 ms a second on SPU jobs (each
  * 3-5x its calm length: 4244aa02 0.29 -> 1.69 ms) and the lanes queued 0.7-2.1 s a second for the mid
  * cores -- the top core spinning, the jobs it waits for crowded. With fibers live the collision lane is
- * parked on the main thread's records, so it is never the pick; the lane whose job started last is. */
+ * parked on the main thread's records, so it is never the pick; the lane whose job started last is.
+ * 0.6.1: only in the waits on the lanes' jobs, not in those on the fibers (stubs.cpp racacit_wait_poll). */
 static int swap_with_fibers(void)
 {
     static int on = -1;
@@ -1624,6 +1639,15 @@ extern "C" void racacit_place_helper(const char* name, int background)
     cpu_set_t set; CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
     sched_setaffinity(0, sizeof set, &set);
 }
+/* 0.5.7: such a helper while a draw waits for its work: the mid cores alone (fast), else as above. The
+ * waiting thread's own core is idle then, and the picture stands until the compile is done. */
+extern "C" void racacit_helper_cores(int tid, int fast)
+{
+    if (!s_cpus_others_on || CPU_COUNT(&s_cpus_spare) == 0) return;
+    cpu_set_t set = s_cpus_others;
+    if (!fast) CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
+    sched_setaffinity((pid_t)tid, sizeof set, &set);
+}
 
 /* RACACIT_AB=<seconds>: the core swap off and on in turn, that long each, and the frame rate and
  * the main thread's SPU-job waits of each phase in the log ("[ab]"), with running totals; the
@@ -1673,6 +1697,7 @@ static void* racacit_ab_thread(void* arg)
  * ones the main thread waits on are kept waiting for a core. */
 static int s_sched_lines;   /* "[sched]" asked for (the thread may run for "[ib2]" alone) */
 extern "C" volatile unsigned long g_spurs_solo_n[5];   /* cellSpurs.c */
+extern "C" uint32_t g_racacit_mix_n[8], g_racacit_cull_n[16][16];   /* spu_channels.c */
 static void* racacit_sched_thread(void*)
 {
     racacit_background_thread("sched stats");
@@ -1689,7 +1714,7 @@ static void* racacit_sched_thread(void*)
         struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b);
         const double secs = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
         a = b;
-        char msg[1800]; int o = snprintf(msg, sizeof msg, "[sched] %.0f s, ms a second on a core / waiting for one (nice):", secs);
+        char msg[2200]; int o = snprintf(msg, sizeof msg, "[sched] %.0f s, ms a second on a core / waiting for one (nice):", secs);
         const int n = __atomic_load_n(&s_sched_n, __ATOMIC_ACQUIRE);
         int shown = 0;
         for (int i = 0; i < n && i < 16 && o < (int)sizeof msg - 64; i++) {
@@ -1778,7 +1803,40 @@ static void* racacit_sched_thread(void*)
               o += snprintf(msg + o, sizeof msg - o, " | core swap: %.0f waits/s, %.0f lanes/s to the top core, %.0f/s back for a fiber",
                             (sw[0] - sw0[0]) / secs, (sw[1] - sw0[1]) / secs, (sw[3] - sw0[3]) / secs);
           for (int k = 0; k < 4; k++) sw0[k] = sw[k]; }
+        /* 0.5.3: how the lanes' lock-line waits end, and the jobs one found after a long sleep that
+         * ended with no wake (racacit_lane_nap.h: should be next to none). */
+        { static unsigned np0[3]; unsigned np[3] = { 0, 0, 0 };
+          for (int k = 0; k < RACACIT_LANES; k++) {
+              np[0] += __atomic_load_n(&g_racacit_nap[k].n_write, __ATOMIC_RELAXED);
+              np[1] += __atomic_load_n(&g_racacit_nap[k].n_bound, __ATOMIC_RELAXED);
+              np[2] += __atomic_load_n(&g_racacit_nap[k].n_late, __ATOMIC_RELAXED); }
+          if (secs > 0 && o < (int)sizeof msg - 130)
+              o += snprintf(msg + o, sizeof msg - o, " | lane waits: %.0f/s ended by a write, %.0f/s ran out, %u jobs found without a wake",
+                            (double)(np[0] - np0[0]) / secs, (double)(np[1] - np0[1]) / secs, np[2] - np0[2]);
+          for (int k = 0; k < 3; k++) np0[k] = np[k]; }
+        /* 0.6.0: the game's lwcond waits (runtime/ppu/lwc_quiet.h): ended by a signal or timeout, and looks that no
+         * signal asked for (5,000 a second before RACACIT_LWC_QUIET). */
+        { extern volatile unsigned long g_racacit_lwc_n[2];
+          static unsigned long lw0[2]; unsigned long lw[2];
+          for (int k = 0; k < 2; k++) lw[k] = __atomic_load_n(&g_racacit_lwc_n[k], __ATOMIC_RELAXED);
+          if (secs > 0 && o < (int)sizeof msg - 90)
+              o += snprintf(msg + o, sizeof msg - o, " | condition waits: %.0f/s woken, %.0f/s looked by themselves",
+                            (lw[0] - lw0[0]) / secs, (lw[1] - lw0[1]) / secs);
+          for (int k = 0; k < 2; k++) lw0[k] = lw[k]; }
         if (shown && s_sched_lines) android_log_direct(msg);
+        /* 0.5.4: do the hand-written SPU loops run? One that always steps aside costs nothing and saves nothing,
+         * and nothing else shows it. */
+        { static uint32_t nv0[16]; uint32_t nv[16] = { 0 };
+          for (int k = 0; k < 8; k++) nv[k] = __atomic_load_n(&g_racacit_mix_n[k], __ATOMIC_RELAXED);
+          for (int l = 0; l < 16; l++) for (int k = 0; k < 8; k++) nv[8 + k] += __atomic_load_n(&g_racacit_cull_n[l][k], __ATOMIC_RELAXED);
+          uint32_t d[16]; for (int k = 0; k < 16; k++) { d[k] = nv[k] - nv0[k]; nv0[k] = nv[k]; }
+          if (shown && s_sched_lines && secs > 0) {
+              char nl[480];
+              snprintf(nl, sizeof nl, "[native] SPU loops done by hand, of all calls a second: sound split %.0f of %.0f, join %.0f of %.0f, mix %.0f of %.0f, resample %.0f of %.0f; culling vertices %.0f of %.0f, triangles %.0f of %.0f; collision %.0f of %.0f; random numbers %.0f of %.0f",
+                       d[0] / secs, d[4] / secs, d[1] / secs, d[5] / secs, d[2] / secs, d[6] / secs, d[3] / secs, d[7] / secs,
+                       d[8] / secs, d[10] / secs, d[9] / secs, d[11] / secs, d[12] / secs, d[13] / secs, d[14] / secs, d[15] / secs);
+              android_log_direct(nl);
+          } }
         /* 0.2.0.13, "[collwait]": the main thread's waits split (stubs.cpp racacit_wait_poll) and the
          * slices the collision lanes ran (spu_drain.c g_racacit_lanerun), ms a second. */
         { static unsigned long long cw0[2][9], fr0[3], lr0[3][7], wk0[3][4][2];
@@ -1788,29 +1846,34 @@ static void* racacit_sched_thread(void*)
           for (int k = 0; k < 3; k++) fr[k] = __atomic_load_n(&g_racacit_cw_run[k], __ATOMIC_RELAXED);
           for (int k = 0; k < 3; k++) for (int i = 0; i < 7; i++) lr[k][i] = __atomic_load_n(&g_racacit_lanerun[k][i], __ATOMIC_RELAXED);
           if (shown && s_sched_lines && secs > 0) {
-              const double t = 19200.0 * secs;   /* lane-clock ticks per ms, times the seconds */
-              char cl[2400]; int q = snprintf(cl, sizeof cl, "[collwait] main thread, ms a second:");
+              const double ms = (double)racacit_lane_ticks(1000), t = ms * secs;   /* lane-clock ticks per ms, times the seconds */
+              char cl[2700]; int q = snprintf(cl, sizeof cl, "[collwait] main thread, ms a second:");
               static const char* const wn[2] = { "2A7F1C wait", "other waits" };
               for (int w = 0; w < 2; w++)
                   q += snprintf(cl + q, sizeof cl - q, " %s: ran narrow %.1f broad %.1f other %.1f (%.1f of it on the small cores), spun with broad on a lane %.1f, narrow/other on a lane %.1f, parked %.1f, idle %.1f, no fiber %.1f;",
                                 wn[w], (cw[w][0] - cw0[w][0]) / t, (cw[w][1] - cw0[w][1]) / t, (cw[w][2] - cw0[w][2]) / t, (cw[w][7] - cw0[w][7]) / t,
                                 (cw[w][3] - cw0[w][3]) / t, (cw[w][4] - cw0[w][4]) / t, (cw[w][5] - cw0[w][5]) / t, (cw[w][8] - cw0[w][8]) / t,
                                 (cw[w][6] - cw0[w][6]) / t);
+              { static unsigned long hn0[4]; unsigned long hn[4];   /* 0.6.1 */
+                for (int k = 0; k < 4; k++) hn[k] = __atomic_load_n(&g_racacit_halt_n[k], __ATOMIC_RELAXED);
+                q += snprintf(cl + q, sizeof cl - q, " idle steps a second: %.0f in waits on its own fibers, %.0f in others; not taken: %.0f the answer was there, %.0f a fiber was ready;",
+                              (hn[0] - hn0[0]) / secs, (hn[1] - hn0[1]) / secs, (hn[2] - hn0[2]) / secs, (hn[3] - hn0[3]) / secs);
+                for (int k = 0; k < 4; k++) hn0[k] = hn[k]; }
               q += snprintf(cl + q, sizeof cl - q, " all main-thread fiber runs: narrow %.1f broad %.1f other %.1f;",
                             (fr[0] - fr0[0]) / t, (fr[1] - fr0[1]) / t, (fr[2] - fr0[2]) / t);
               static const char* const kn[3] = { "narrow", "broad", "other" };
               for (int k = 0; k < 3 && q < (int)sizeof cl - 200; k++)
                   if (lr[k][1] != lr0[k][1] || lr[k][4] != lr0[k][4])
                       q += snprintf(cl + q, sizeof cl - q, " %s lane slices: first %.0f/s %.1f ms/s (longest %.2f ms), later %.0f/s %.1f ms/s (longest %.2f ms, %.0f/s taken with the main thread away);",
-                                    kn[k], (lr[k][1] - lr0[k][1]) / secs, (lr[k][0] - lr0[k][0]) / t, lr[k][2] / 19200.0,
-                                    (lr[k][4] - lr0[k][4]) / secs, (lr[k][3] - lr0[k][3]) / t, lr[k][5] / 19200.0, (lr[k][6] - lr0[k][6]) / secs);
+                                    kn[k], (lr[k][1] - lr0[k][1]) / secs, (lr[k][0] - lr0[k][0]) / t, lr[k][2] / ms,
+                                    (lr[k][4] - lr0[k][4]) / secs, (lr[k][3] - lr0[k][3]) / t, lr[k][5] / ms, (lr[k][6] - lr0[k][6]) / secs);
               for (int k = 0; k < 2 && q < (int)sizeof cl - 200; k++) {
                   static const char* const rn[4] = { "polling", "event", "line changed", "bound" };
                   q += snprintf(cl + q, sizeof cl - q, " %s resumes by the main thread, woken by:", kn[k]);
                   for (int r = 0; r < 4; r++) {
                       const double n = (double)(wk[k][r][0] - wk0[k][r][0]);
                       q += snprintf(cl + q, sizeof cl - q, " %s %.0f/s (%.1f us parked)%s", rn[r], n / secs,
-                                    n > 0 ? (double)(wk[k][r][1] - wk0[k][r][1]) / 19.2 / n : 0.0, r < 3 ? "," : ";");
+                                    n > 0 ? (double)(wk[k][r][1] - wk0[k][r][1]) * 1000.0 / ms / n : 0.0, r < 3 ? "," : ";");
                   }
               }
               { static unsigned long long wr0[2][7], wg0[8];
@@ -1853,6 +1916,55 @@ static void* racacit_sched_thread(void*)
         { if (g_racacit_ib2[0]) { char ib[900]; racacit_ib2_report(ib, (int)sizeof ib); android_log_direct(ib); } }
     }
     return NULL;
+}
+
+/* The program itself read in ahead of time (game/preload_image.h does it on Windows). It is 100 MB
+ * of code in the APK, brought in from storage piece by piece when a piece first runs: in the middle of
+ * a frame, when a level, an enemy or a menu first needs it. The pages stay in the system's file cache,
+ * which gives them up again when memory runs short. RACACIT_PRELOAD=0: off. */
+struct PreloadSegs { int n; struct { uintptr_t at, end; } s[8]; };
+static int android_preload_seg(struct dl_phdr_info* in, size_t, void* user)   /* under the loader's lock: no reading here */
+{
+    const uintptr_t me = (uintptr_t)&android_preload_seg;
+    PreloadSegs* const o = (PreloadSegs*)user;
+    bool ours = false;
+    for (int i = 0; i < in->dlpi_phnum; i++) {
+        const ElfW(Phdr)& h = in->dlpi_phdr[i];
+        const uintptr_t a = in->dlpi_addr + h.p_vaddr;
+        ours |= h.p_type == PT_LOAD && me >= a && me < a + h.p_memsz;
+    }
+    if (!ours) return 0;
+    for (int i = 0; i < in->dlpi_phnum && o->n < 8; i++) {
+        const ElfW(Phdr)& h = in->dlpi_phdr[i];
+        if (h.p_type != PT_LOAD || (h.p_flags & PF_W)) continue;
+        o->s[o->n].at = in->dlpi_addr + h.p_vaddr;
+        o->s[o->n++].end = in->dlpi_addr + h.p_vaddr + h.p_filesz;
+    }
+    return 1;
+}
+static void android_preload_start(void)
+{
+    const char* e = getenv("RACACIT_PRELOAD");
+    if (e && *e == '0') return;
+    pthread_t t;
+    if (!pthread_create(&t, NULL, [](void*) -> void* {
+        setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+        struct timespec a, b; size_t total = 0; PreloadSegs o = {};
+        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), piece = 4u << 20;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        dl_iterate_phdr(android_preload_seg, &o);
+        for (int i = 0; i < o.n; i++)
+            for (uintptr_t p = o.s[i].at & ~(page - 1); p < o.s[i].end; p += piece) {   /* in pieces: the game's own reads get in between */
+                const size_t n = o.s[i].end - p < piece ? o.s[i].end - p : piece;
+                if (madvise((void*)p, n, MADV_WILLNEED) == 0) total += n;
+            }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        char msg[96];
+        snprintf(msg, sizeof msg, "[preload] program: %.0f MB read ahead in %.0f ms", (double)total / 1048576.0,
+                 (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6);
+        android_log_direct(msg);
+        return NULL;
+    }, NULL)) pthread_detach(t);
 }
 
 extern "C" void racacit_thermal_start(void);   /* thermal_gov.cpp */
@@ -2011,6 +2123,7 @@ static void android_setup(int* argc, char*** argv)
         fclose(f);
     }
 
+    android_preload_start();
     android_cpu_policy();
     android_swap_setup();
 #ifdef RACIT_PGO_GEN
