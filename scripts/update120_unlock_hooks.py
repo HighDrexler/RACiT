@@ -8,7 +8,7 @@ given the same edit the disc build gets, and written to
 versions/BCUS98124-1.20-hooks.json as a fingerprinted edit. Counts must match
 the disc's, or nothing is written.
 """
-import difflib, hashlib, json, os, re, sys
+import difflib, hashlib, json, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent

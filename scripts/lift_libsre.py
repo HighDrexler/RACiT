@@ -15,7 +15,7 @@ Steps:
 Everything produced here is firmware-derived: it stays local (gitignored).
 Usage: scripts/lift_libsre.py path/to/libsre.prx
 """
-import json, os, struct, subprocess, sys
+import json, os, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_ROOT = os.environ.get('RACACIT_OUT', os.path.join(ROOT, 'out'))
