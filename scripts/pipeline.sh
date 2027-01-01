@@ -88,6 +88,10 @@ if [ "${PPU_LOCALS:-1}" != 0 ]; then
   rm -rf "$RECOMP.regs"
 fi
 
+# The code that counts frames as time, for the 120 fps choice. It reads the
+# finished text, so it runs last; at 60 fps it changes nothing.
+$PY "$ROOT/scripts/frame60.py" "$ROOT/input/EBOOT.ELF" "$RECOMP" nexus --write
+
 echo "== 4/4 SPU images"
 $PY "$PS3R/tools/extract_spu_images.py" "$ELF" --output "$OUT/spu_images" \
   || echo "   No embedded SPU images extracted"

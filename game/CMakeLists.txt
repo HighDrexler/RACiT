@@ -278,6 +278,12 @@ if(SPU_SOURCES)
 endif()
 # Android: the SPU job code at the Windows build's -O3, and without FP
 # contraction (arm64 fuses a*b+c by default; the SPU rounds each step).
+# x * -1.0 without this is a sign flip to the compiler: a word with exponent 0 (an integer in an unused lane) comes through, where
+# the SPU gives +0. The one module of the 306 where it showed (2026-12-27, every module run with and without); 1 % slower.
+if(SPU_SOURCES AND NOT ANDROID AND CMAKE_C_COMPILER_ID MATCHES "Clang" AND EXISTS "${SPU_DIR}/sub_E60800_166A0/spu_recomp.c")
+    set_property(SOURCE "${SPU_DIR}/sub_E60800_166A0/spu_recomp.c" APPEND PROPERTY COMPILE_OPTIONS "-frounding-math")
+endif()
+
 if(ANDROID AND SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 endif()

@@ -170,16 +170,20 @@ __attribute__((constructor)) static void nexus_register_npdrm(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Language (RACACIT_LANGUAGE: en, fr, es). The title reads the PS3's system
+ * Language (RACACIT_LANGUAGE: en, or a code of the table below). The title reads the PS3's system
  * language (cellSysutilGetSystemParamInt, CELL_SYSUTIL_SYSTEMPARAM_ID_LANG);
  * the runtime's answer is always 1, English (US). This handler gives the
  * chosen one instead and answers every other id as the runtime's table does.
- * Registered only for a language other than English. The USA disc is
- * "(En,Fr,Es)"; whether the title accepts more (it ships 17 sound banks) is
- * not checked yet, so only those three are offered.
+ * Registered only for a language other than English. The USA disc's box says
+ * English, French and Spanish, but the disc has a full sound bank
+ * (packed/game/global_sound_<xx>.psarc) and texts for every language here, and
+ * the title keeps the number as it is (func_00673398: only 17, 18 and 19 become
+ * English and 11 becomes 10) until its per-disc list (func_006A2640) puts any but
+ * the box's three back to English: g_nexus_lang_chosen stops that. Korean and Chinese have the English voices.
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write32(uint64_t a, uint32_t v);
 static uint32_t s_sys_lang = 1;   /* CELL_SYSUTIL_LANG_ENGLISH_US */
+uint32_t g_nexus_lang_chosen;       /* 1: the lifted func_00672F0C (scripts/patch_lift_nexus.py) keeps it, whatever the disc's own list says */
 static void nexus_get_system_param_int(ppu_context* ctx)
 {
     const uint32_t id = (uint32_t)ctx->gpr[3], ea = (uint32_t)ctx->gpr[4];
@@ -202,11 +206,16 @@ extern "C" void racacit_register_language(void)   /* main.cpp, after ppu_hle_ini
     char l[16] = {0};
     for (int i = 0; e[i] && i < 15; i++) l[i] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
     static const struct { const char* code; const char* name; uint32_t id; } langs[] = {
-        { "fr", "french", 2 }, { "es", "spanish", 3 },
+        { "fr", "french", 2 }, { "es", "spanish", 3 }, { "de", "german", 4 }, { "it", "italian", 5 },
+        { "nl", "dutch", 6 }, { "pt", "portuguese", 7 }, { "ru", "russian", 8 }, { "fi", "finnish", 12 },
+        { "sv", "swedish", 13 }, { "da", "danish", 14 }, { "no", "norwegian", 15 }, { "pl", "polish", 16 },
+        { "ja", "japanese", 0 }, { "ko", "korean", 9 }, { "zh", "chinese", 10 },
     };
+    const bool number = l[0] >= '0' && l[0] <= '9';   /* atoi reads any word as 0, which is Japanese */
     for (const auto& lang : langs) {
-        if (strcmp(l, lang.code) && strcmp(l, lang.name) && (uint32_t)atoi(l) != lang.id) continue;
+        if (strcmp(l, lang.code) && strcmp(l, lang.name) && !(number && (uint32_t)atoi(l) == lang.id)) continue;
         s_sys_lang = lang.id;
+        g_nexus_lang_chosen = 1;
         ps3_hle_register_ctx(0x40E895D3u, "cellSysutilGetSystemParamInt", nexus_get_system_param_int);
         fprintf(stderr, "[nexus] language: %s (system language %u)\n", lang.name, s_sys_lang);
         return;
@@ -284,6 +293,40 @@ extern "C" double cellpad_script_seconds(void);
 static uint32_t s_vs_nominal;    /* the game's own step (bits), as it last wrote it */
 static uint32_t s_vs_written;    /* the bits this hook last wrote (0 = none) */
 static inline uint32_t nx_rd32(uint32_t a) { uint32_t v; memcpy(&v, vm_base + a, 4); return __builtin_bswap32(v); }
+/* #6b frame-nap: the limiter waits until `ticks` (r31) after the last frame's end (0xE7DD90) in usleep(100)
+ * polls. On a PC with 16 or more CPU threads those are busy waits, so the main thread held one for the rest of
+ * every frame; on a smaller one each is a timer sleep of ~0.5 ms. Here the long part goes in sleeps of 1 ms, and
+ * the GCM handlers (vblank, flip) run between them as they do at every usleep. 1 = slept, 0 = the game's own
+ * poll. How much is left to the polls follows how late this PC's sleeps end. RACACIT_LIMITER=0: off. */
+extern "C" int racacit_nap_us(unsigned us);   /* sys_timer.c */
+extern "C" uint64_t ppu_timebase_now(void);
+extern "C" void ppu_gcm_pump(void);
+extern "C" int nexus_frame_nap(uint64_t ticks)
+{
+#if defined(_WIN32)
+    static const int on = [] { const char* e = getenv("RACACIT_LIMITER"); return !(e && e[0] == '0'); }();
+    const double tb_us = 79.8;
+    static double late = 600.0;             /* how late a sleep ends here, us: the worst lately (main thread only) */
+    if (!on || ticks > 79800000ull / 4) return 0;
+    uint64_t from; memcpy(&from, vm_base + 0xE7DD90u, 8); from = __builtin_bswap64(from);
+    const uint64_t now = ppu_timebase_now();
+    if (now - from >= ticks) return 0;
+    const double left = (double)(ticks - (now - from)) / tb_us;
+    if (left < late + 250.0) return 0;
+    double nap = left - late - 50.0;
+    if (nap > 1000.0) nap = 1000.0;
+    ppu_gcm_pump();
+    if (!racacit_nap_us((unsigned)nap)) return 0;
+    const double over = (double)(int64_t)(ppu_timebase_now() - now) / tb_us - nap;
+    if (over > late) late = over < 2000.0 ? over : 2000.0;
+    else             late += (over - late) * 0.02;
+    if (late < 100.0) late = 100.0;
+    return 1;
+#else
+    (void)ticks;
+    return 0;                               /* there usleep sleeps already */
+#endif
+}
 extern "C" uint32_t nexus_varstep_limit(uint32_t v)
 {
     return (s_vs_written && v == s_vs_written) ? s_vs_nominal : v;
@@ -352,6 +395,17 @@ extern "C" void nexus_varstep(void)
 
 /* #7 clock-smooth: see the comment above. `base` is func_0074EFD8's clock
  * (r3); only the main game clock at 0xF940F8 is touched. Main thread. */
+/* NEXUS_FPS=120 (2026-12-31, the launcher's Frame rate): the engine's 60 fps mode shows one frame a vblank; the vblank beat goes
+ * to 120 Hz (main.cpp), the step handed over by the smoothing below to 1/120, and the shortest step of the engine's other three
+ * clocks (0xF940EC, also its limiter's) is written each frame by f60_tick (scripts/frame60.py). */
+#include "frame60.inc"
+static int nexus_fps(void)
+{
+    static int n = 0;
+    if (!n) { const char* e = getenv("NEXUS_FPS"); n = e && atoi(e) == 120 ? 120 : 60;
+              if (n > 60) f60_set_cap(n, 1.0f / (float)n); }
+    return n;
+}
 static inline void nx_wrf(uint32_t a, float f) { uint32_t b; memcpy(&b, &f, 4); vm_write32(a, b); }
 extern "C" void nexus_photo_frame(void);   /* photo_mode.cpp */
 extern "C" void nexus_clock_smooth(uint32_t base)
@@ -371,7 +425,7 @@ extern "C" void nexus_clock_smooth(uint32_t base)
     }
     const uint32_t rb = nx_rd32(base + 4u);
     float rawf; memcpy(&rawf, &rb, 4);
-    const double raw = (double)rawf, nom = 1.0 / 60.0;
+    const double raw = (double)rawf, nom = 1.0 / (double)nexus_fps();   /* the limits below stay real time: 60 at 120 is as good as at 60 */
     const int live = nx_rd32(0x00F91404u) == 1u && raw > 0.0 && raw < 0.25;
     if (stats && live) {
         n++; s1 += raw; s2 += raw * raw; if (raw < lo) lo = raw; if (raw > hi) hi = raw;
@@ -386,11 +440,11 @@ extern "C" void nexus_clock_smooth(uint32_t base)
     if (!on) return;
     if (!live) { debt = 0.0; return; }
     debt += raw - nom;
-    if (debt > 2.0 * nom) debt = 2.0 * nom;
+    if (debt > 2.0 / 60.0) debt = 2.0 / 60.0;
     if (debt < -nom) debt = -nom;
-    const double band = 0.004;
+    const double band = nom < 0.01 ? 0.002 : 0.004;
     double step = nom;
-    if (debt > band) { double x = debt - band; if (x > nom) x = nom; step += x; debt -= x; }
+    if (debt > band) { double x = debt - band; if (x > 2.0 / 60.0 - nom) x = 2.0 / 60.0 - nom; step += x; debt -= x; }
     else if (debt < -band) { double x = -band - debt; if (x > 0.5 * nom) x = 0.5 * nom; step -= x; debt += x; }
     if (step == nom) n_flat++;
     nx_wrf(base + 4u, (float)step);

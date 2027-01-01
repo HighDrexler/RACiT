@@ -608,7 +608,8 @@ static DWORD WINAPI frame_clock(LPVOID)
      * and a vsync-paced title lost a frame each time: ~58 fps where it should
      * hold 60. RACACIT_VBLANK_HZ=<hz> (default 60; a PS3's NTSC rate is 59.94). */
     unsigned long long tick_us = 16667;
-    { const char* e = getenv("RACACIT_VBLANK_HZ"); const double hz = e ? atof(e) : 60.0;
+    { const char* e = getenv("RACACIT_VBLANK_HZ"); const char* f_ = getenv("NEXUS_FPS");
+      const double hz = e && *e ? atof(e) : f_ && atoi(f_) == 120 ? 120.0 : 60.0;   /* NEXUS_FPS=120: stubs.cpp nexus_fps */
       if (hz >= 10.0 && hz <= 1000.0) tick_us = (unsigned long long)(1000000.0 / hz + 0.5); }
     unsigned long long next_tick = rt_now_us();
 
@@ -1371,6 +1372,17 @@ static LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#include "preload_image.h"
+/* preload_image.h, on a thread of its own from the first moment. RACACIT_PRELOAD=0: off. */
+static DWORD WINAPI preload_thread(LPVOID)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    const size_t n = racacit_preload_image((const unsigned char*)GetModuleHandleA(NULL));
+    fprintf(stderr, "[preload] program: %.0f MB read ahead in %llu ms\n", (double)n / 1048576.0,
+            (unsigned long long)(GetTickCount64() - t0));
+    return 0;
+}
+
 static void windows_setup(int* argc, char*** argv)
 {
     char dir[MAX_PATH * 2];
@@ -1433,6 +1445,9 @@ static void windows_setup(int* argc, char*** argv)
 
     AddVectoredExceptionHandler(0, crash_veh);
     SetUnhandledExceptionFilter(crash_unhandled);
+
+    if (const char* e = getenv("RACACIT_PRELOAD"); !e || *e != '0')
+        if (HANDLE h = CreateThread(NULL, 0, preload_thread, NULL, 0, NULL)) CloseHandle(h);
 
     /* No IME or Text Services Framework for this process. SDL turns text
      * input on for every window, which attaches TSF (msctf /

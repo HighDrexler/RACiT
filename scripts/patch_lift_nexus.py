@@ -69,6 +69,11 @@ to A Crack in Time's addresses and must never run on this lift.
    follow the frame time -- off, because movement does not use it (runs
    151/152: the same end pixel either way).
 
+6b. frame-nap (2026-12-27): the same limiter's usleep(100) polls held a whole
+   CPU thread on PCs with 16 or more. Its long part is slept in 1 ms pieces now
+   (nexus_frame_nap); the last ~0.5 ms still goes through the game's polls.
+   RACACIT_LIMITER=0 = polls only.
+
 7. clock-smooth (2026-11-13): the game's per-frame clock update
    (func_0074EFD8, r3 = a clock; the main one is 0xF940F8) ends with
    nexus_clock_smooth(r3): in the 60 fps mode the measured frame length the
@@ -204,7 +209,12 @@ FPS60 = (
     "ctx->gpr[3] = 1; } }"
 )
 
-PATCHES = [("func_00530598", HOLD), ("func_0052E640", REPLAY + chr(10) + FALLBACK),
+# language (2026-12-29): the game allows each disc a list of languages by its title id (func_006A2640) and puts any other
+# back to English through func_00672F0C, whose only caller that is. The USA disc's list lacks languages it has the texts and
+# voices of: with RACACIT_LANGUAGE set to one (g_nexus_lang_chosen, game/stubs.cpp) the choice stays.
+LANG = "        { " + MARK + " extern uint32_t g_nexus_lang_chosen; if (g_nexus_lang_chosen) return; }"
+
+PATCHES = [("func_00672F0C", LANG), ("func_00530598", HOLD), ("func_0052E640", REPLAY + chr(10) + FALLBACK),
            ("func_0069892C", FPS60)]
 
 # 4. ds-* (2026-11-11): DualSense Plus, game/ds_plus.cpp. SCREAM's stop
@@ -409,6 +419,40 @@ def varstep_patch(files):
     if "func_007631F8" not in " ".join(done):
         sys.exit("patch_lift_nexus varstep: func_007631F8 (the frame end) is not in the lift")
     return ["varstep: " + " ".join(done)]
+
+
+# 6b. frame-nap (2026-12-27): the frame end's limiter polls the clock with
+#     usleep(100) until 0.9 x 1/60 s after the last frame. nexus_frame_nap
+#     (game/stubs.cpp) takes the long part of that wait in 1 ms sleeps.
+FN_MARK = "/* NEXUS-PATCH frame-nap */"
+FN_DECL = 'extern "C" int nexus_frame_nap(uint64_t); ' + FN_MARK
+FN_CALL = "if (!nexus_frame_nap(ctx->gpr[31])) lv2_syscall(ctx);"
+
+
+def frame_nap_patch(files):
+    done = []
+    for path in files:
+        s = io.open(path, encoding="utf-8", errors="surrogateescape", newline="").read()
+        if "loc_007632E0:" not in s or "loc_007632F4:" not in s:
+            continue
+        if FN_MARK in s:
+            done.append("frame-nap (already patched)")
+            continue
+        nl = "\r\n" if "\r\n" in s else "\n"
+        parts = s.split("loc_007632E0:" + nl)
+        for k in range(1, len(parts)):
+            wait, rest = parts[k].split("loc_007632F4:", 1)
+            if wait.count("lv2_syscall(ctx);") != 1:
+                sys.exit("patch_lift_nexus frame-nap: %s: %d syscalls in the wait" % (path, wait.count("lv2_syscall(ctx);")))
+            parts[k] = wait.replace("lv2_syscall(ctx);", FN_CALL) + "loc_007632F4:" + rest
+        s = ("loc_007632E0:" + nl).join(parts)
+        k = s.index(nl, s.index('#include "ppu_recomp.h"')) + len(nl)
+        s = s[:k] + FN_DECL + nl + s[k:]
+        io.open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(s)
+        done.append("frame-nap x%d" % (len(parts) - 1))
+    if not done:
+        sys.exit("patch_lift_nexus frame-nap: loc_007632E0 not found")
+    return done
 
 
 CS_MARK = "/* NEXUS-PATCH clock-smooth */"
@@ -751,6 +795,7 @@ def main():
     done += ds_patch(files)
     done += jmp_patch(files)
     done += varstep_patch(files)
+    done += frame_nap_patch(files)
     done += clock_patch(files)
     done += legal_patch(files)
     done += legal_fast_patch(files)
