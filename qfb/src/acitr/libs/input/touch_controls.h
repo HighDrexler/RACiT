@@ -52,9 +52,8 @@ int  touch_controls_active(void);
 /* The layout; returns the count. Same array every call. */
 int  touch_controls_layout(const tc_button** out);
 /* Read the current touches. Fills buttons (CELL_PAD_CTRL_* mask) and the
- * left stick bytes (128 = centre) only for what touches are doing (rx and ry
- * are left alone: the camera is touch_controls_look); returns 1 when
- * any finger is down. `aspect` = frame width / height. */
+ * stick bytes (128 = centre) only for what touches are doing (the right stick:
+ * touch_controls_sticks); returns 1 when any finger is down. `aspect` = frame width / height. */
 int  touch_controls_poll(float aspect, uint16_t* buttons,
                          uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry);
 /* One finger on the screen, in frame coordinates (0..1). */
@@ -72,12 +71,23 @@ uint32_t touch_controls_apply(const tc_touch* t, int n, float aspect, uint16_t* 
  * the mouse camera path, game/desktop_mouse.cpp). Returns 1 while the touch
  * controls are up: touch is then the pointer, as a captured mouse is. */
 int  touch_controls_look(int* dx, int* dy);
+/* For a game whose cameras only take the right stick: camera swipes become its deflection instead of mouse counts,
+ * `full` counts a second (700 = one screen height) for the camera's full speed; 0 = mouse counts, the default.
+ * lo, hi: where that game's camera begins to turn and where it reaches full speed (0.35 and 0.70 in A Crack in Time,
+ * the default, Tools of Destruction and Quest for Booty). The fire button's stick uses them in every game.
+ * From the pad poll thread. */
+void touch_controls_set_look_stick(float lo, float hi, float full);
+/* The right stick: the fire button's stick and, with `full` set, the swipes. now: seconds. Written only while it is
+ * off its centre. touch_controls_poll calls it; tests call it directly after touch_controls_apply. */
+void touch_controls_sticks(double now, uint8_t* rx, uint8_t* ry);
 /* For the overlay: bitmask of layout indices currently pressed, and the left
  * stick (anchor + thumb, normalised; valid when *active). */
 uint32_t touch_controls_pressed(void);
 void touch_controls_stick(int* active, float* ax, float* ay, float* tx, float* ty);
 /* Both of the above from one update, for the overlay. */
 void touch_controls_shown(uint32_t* pressed, int* active, float* ax, float* ay, float* tx, float* ty);
+/* The fire button's stick, for the overlay: 1 while it is held, and the thumb's place in it (-1..1). */
+int touch_controls_aim(float* dx, float* dy);
 /* The presenter: where the frame is on the screen (normalised x0,y0-x1,y1)
  * and its shape there (width / height in pixels). Touches are mapped into it. */
 void touch_controls_set_frame(float x0, float y0, float x1, float y1, float aspect);

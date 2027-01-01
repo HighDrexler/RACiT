@@ -17,6 +17,10 @@
  * -- the lifted guest code, the runtime's -- are named here (dladdr);
  * anything else is listed as libmain.so+offset, for symbolizing on the build
  * PC with the unstripped library of the same build.
+ *
+ * profile_slow.txt: the same samples, only of the main thread's slow frames
+ * (45 to 250 ms from one flip command to the next), added up over the run: what
+ * runs in a dip is a hundredth of a 30 s window and does not show there.
  */
 #ifdef __ANDROID__
 #include <cxxabi.h>
@@ -62,6 +66,13 @@ void on_sample(int, siginfo_t*, void* uc)
         ((ucontext_t*)uc)->uc_mcontext.pc, (int32_t)syscall(SYS_gettid));
     errno = saved_errno;
 }
+
+/* The slow frames: written by the thread that asks for the flips, read by the profiler thread. */
+struct SlowFrame { uint32_t from, to, flip; float ms; };
+SlowFrame s_slow_ring[256];
+uint32_t s_slow_n;
+uint64_t s_frame_t;
+uint32_t s_frame_n;
 
 struct Armed { int tid; timer_t t; };
 std::vector<Armed> s_armed;
@@ -262,6 +273,53 @@ void report(int window, uint32_t from, uint32_t to, double secs, unsigned flips)
     }
 }
 
+/* The slow frames' samples since the last call, added to the run's; the file is written again when there were any. */
+void slow_frames()
+{
+    static uint32_t seen, frames;
+    static double ms_all;
+    static std::unordered_map<std::string, std::unordered_map<uint64_t, uint32_t>> per;
+    static std::string list;
+    const uint32_t n = __atomic_load_n(&s_slow_n, __ATOMIC_ACQUIRE);
+    if (n == seen) return;
+    if (n - seen > 256u) seen = n - 256u;
+    std::unordered_map<int, std::string> names;
+    char line[256];
+    for (; seen != n; seen++) {
+        const SlowFrame f = s_slow_ring[seen & 255u];
+        frames++; ms_all += f.ms;
+        if (list.size() < 24000) { snprintf(line, sizeof line, " %u:%.0f", f.flip, f.ms); list += line; }
+        for (uint32_t i = f.from; i != f.to && i - f.from < kCap; i++) {
+            Sample s;
+            if (!racit_profile_read(&s_ring[i & (kCap - 1u)], i, &s)) continue;
+            auto it = names.find(s.tid);
+            if (it == names.end()) it = names.emplace(s.tid, thread_name(s.tid)).first;
+            per[it->second][s.pc]++;
+        }
+    }
+    char p[640], tmp[660]; snprintf(p, sizeof p, "%s", s_path);
+    if (char* dot = strrchr(p, '.')) snprintf(dot, sizeof p - (size_t)(dot - p), "_slow.txt");
+    snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    FILE* f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "# %u slow frames of the main thread (45 to 250 ms), %.0f ms in all; a sample per 2 ms of CPU time\n# flip:ms%s\n", frames, ms_all, list.c_str());
+    std::vector<std::pair<uint32_t, const std::string*>> th;
+    for (const auto& kv : per) { uint32_t c = 0; for (const auto& q : kv.second) c += q.second; th.push_back({ c, &kv.first }); }
+    std::sort(th.begin(), th.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t t = 0; t < th.size() && t < 10; t++) {
+        std::vector<std::pair<uint32_t, uint64_t>> pcs;
+        for (const auto& kv : per[*th[t].second]) pcs.push_back({ kv.second, kv.first });
+        std::sort(pcs.begin(), pcs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        fprintf(f, "thread\t%s\t%u\n", th[t].second->c_str(), th[t].first);
+        for (size_t i = 0; i < pcs.size() && i < 2500; i++) {
+            const PcInfo& w = pc_info(pcs[i].second);
+            fprintf(f, "%u\t%s\t0x%llx\n", pcs[i].first, w.lib, (unsigned long long)(w.base ? pcs[i].second - w.base : pcs[i].second));
+        }
+    }
+    fclose(f);
+    rename(tmp, p);
+}
+
 void* run(void*)
 {
     const int self = (int)syscall(SYS_gettid);
@@ -276,12 +334,28 @@ void* run(void*)
         if (secs < kWindowS) continue;
         const uint32_t to = __atomic_load_n(&s_n, __ATOMIC_RELAXED); const unsigned flips = cellGcm_flip_request_count();
         report(window++, to - from > kCap ? to - kCap : from, to, secs, flips - flips0);
+        slow_frames();
         from = to; flips0 = flips; t0 = t;
     }
     return nullptr;
 }
 
 }  // namespace
+
+/* cellGcmSys.c, at each flip command of the game's main thread. */
+extern "C" void racacit_profiler_frame(void)
+{
+    if (!s_ring) return;
+    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    const uint64_t now = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    const uint32_t n = __atomic_load_n(&s_n, __ATOMIC_RELAXED);
+    const float ms = s_frame_t ? (float)((double)(now - s_frame_t) / 1e6) : 0.0f;
+    if (ms >= 45.0f && ms <= 250.0f) {
+        s_slow_ring[s_slow_n & 255u] = { s_frame_n, n, cellGcm_flip_request_count(), ms };
+        __atomic_store_n(&s_slow_n, s_slow_n + 1u, __ATOMIC_RELEASE);
+    }
+    s_frame_t = now; s_frame_n = n;
+}
 
 /* android_setup (main.cpp): only with RACACIT_PROFILE=1 (launcher > Diagnostics > Performance
  * profile): a sample per 2 ms of each thread's CPU time. */

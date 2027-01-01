@@ -268,9 +268,9 @@ typedef struct rsx_draw_backend {
      * draw of it copies nothing. geom_upload returns a handle (0 = no room:
      * draw as before). It copies the supplied data before returning, so the
      * caller may reuse those buffers; geom_release frees the backend copy
-     * once the GPU is done with it;
+     * once the GPU is done with it; `stride`: the size of one vertex (0 = not known);
      * draw_cached draws it like draw() with the bound state. */
-    u32  (*geom_upload)(void* user, const void* vertices, u32 vbytes, const u32* indices, u32 ibytes);
+    u32  (*geom_upload)(void* user, const void* vertices, u32 vbytes, const u32* indices, u32 ibytes, u32 stride);
     void (*geom_release)(void* user, u32 geom);
     void (*draw_cached)(void* user, rsx_topology topology, u32 geom, u32 vertex_count,
                         u32 stride, u32 index_count);
@@ -285,6 +285,25 @@ typedef struct rsx_draw_backend {
      * block is index i - vertex_offset (a host draw's base vertex). */
     void (*draw_cached_vi)(void* user, rsx_topology topology, u32 geom, u32 vertex_count,
                            u32 stride, const u32* indices, u32 index_count, int vertex_offset);
+    /* Optional: the same with 16-bit indices that already name the block's vertices (no offset). */
+    void (*draw_cached_vi16)(void* user, rsx_topology topology, u32 geom, u32 vertex_count,
+                             u32 stride, const u16* indices, u32 index_count);
+    /* Optional (0.5.7, RACACIT_PIPE_AHEAD): while a draw waits for the driver to compile its pipeline, the
+     * backend calls `scan` again and again (its own thread). The scan looks through the commands queued behind
+     * that draw, creates the pipelines they create and names every (pipeline, topology) they draw with to
+     * pipeline_ahead, so that all of them compile side by side. scan: 1 = call again at once, 0 = nothing more now.
+     * pipeline_ahead: 1 = its build was queued, 0 = nothing to do, -1 = no room, ask again later. */
+    void (*set_look_ahead)(void* user, int (*scan)(void));
+    int  (*pipeline_ahead)(void* user, u32 pipeline, rsx_topology topology, u32 stride);
+    /* Optional (0.5.8, RACACIT_DEPTH_DIRECT): the depth target itself as a texture, without a copy: the whole
+     * image at its own size, depth in R, G and B, 1 in A. What it shows is the target's content at the draw
+     * that samples it. One handle for the target's life, released with it; asked for again after every write
+     * (a clear may still be waiting). A draw that has the same target bound as its depth gets a copy instead.
+     * g_rsx_depth_direct, set by the backend: 1 = for texel reads (Load), 2 = for filtered reads too. */
+    u32  (*depth_view)(void* user, u32 depth);
+    /* Optional: geom_upload from another thread than the backend's own (rsx_be_proxy.c's caller
+     * writes the block itself, one copy instead of two). 0 = not now: use geom_upload. */
+    u32  (*geom_upload_mt)(void* user, const void* vertices, u32 vbytes, const u32* indices, u32 ibytes, u32 stride);
 
     /* Optional (0.2.0.29, RACACIT_VTX_RAW): where each slot of a raw-layout pipeline
      * (rsx_vertex_layout_plan.raw) starts in the vertex data of the draws that follow,

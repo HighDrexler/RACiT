@@ -157,8 +157,8 @@ struct rsx_dispatch {
     u8* inline_data;
     u32 inline_cap;
 
-    /* 0.2.0.20: 1 = leave seen[] uncounted (the draw engine's dispatchers: nothing reads
-     * their counts, and counting was a store into a 64 KB array on every method).
+    /* 0.2.0.20: 1 = leave seen[] uncounted but for VERTEX_DATA4F (0x1C00..0x1CFC), the only ones
+     * the draw engine reads: counting was a store into a 64 KB array on every method.
      * rsx_dispatch_init leaves it 0. */
     u8   no_seen;
 };

@@ -541,6 +541,15 @@ extern "C" void racacit_place_helper(const char* name, int background)
     cpu_set_t set; CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
     sched_setaffinity(0, sizeof set, &set);
 }
+/* Such a helper while a draw waits for its work (the renderer's pipeline builders): the mid cores alone (fast), else as above. The
+ * waiting thread's own core is idle then, and the picture stands until the build is done. (from rac-acit-android-dual, 2026-12-28) */
+extern "C" void racacit_helper_cores(int tid, int fast)
+{
+    if (!s_cpus_others_on || CPU_COUNT(&s_cpus_spare) == 0) return;
+    cpu_set_t set = s_cpus_others;
+    if (!fast) CPU_OR(&set, &s_cpus_others, &s_cpus_spare);
+    sched_setaffinity((pid_t)tid, sizeof set, &set);
+}
 
 /* RACACIT_AB=<seconds>: the core swap off and on in turn, that long each, and the frame rate and
  * the main thread's SPU-job waits of each phase in the log ("[ab]"), with running totals; the
@@ -552,13 +561,27 @@ extern "C" unsigned long long g_racacit_main_wait_ticks;   /* android_companion.
 /* The core swap also in the main thread's other two waits (racacit_queue_spin, racacit_count_wait below).
  * RACACIT_QUEUE_SWAP=0: only in the job fence's, as before. RACACIT_AB_WHAT=queue: RACACIT_AB alternates this alone. */
 extern "C" { volatile int g_racacit_queue_swap = 1; }
+/* 2026-12-29: the job that serves the queue main spins on waits awake (halted, WFE) for up to RACACIT_QUEUE_HALT_US (100;
+ * 0 = off) on the queue's line before it sleeps: runtime/spu/spu_channels.c spu_lr_halt. RACACIT_AB_WHAT=halt: RACACIT_AB
+ * alternates this alone. */
+extern "C" { extern volatile uint32_t g_racacit_halt_line; extern volatile int g_racacit_halt_us; }
+static int s_queue_halt_us;
+static void queue_halt_start(void)
+{
+    const char* e = getenv("RACACIT_QUEUE_HALT_US");
+    const long v = e && *e ? atol(e) : 100;
+    s_queue_halt_us = (getauxval(AT_HWCAP) & (1ul << 2)) && v > 0 ? (int)(v < 2000 ? v : 2000) : 0;   /* HWCAP_EVTSTRM */
+    g_racacit_halt_line = 0x00F50080u;   /* flags at +0x30, two index rings at +0x40 and +0x48 */
+    g_racacit_halt_us = s_queue_halt_us;
+}
 static void* racacit_ab_thread(void* arg)
 {
     const long secs = (long)(intptr_t)arg;
     const char* what_e = getenv("RACACIT_AB_WHAT");
     const int queue = what_e && !strcmp(what_e, "queue");
-    volatile int* const what = queue ? &g_racacit_queue_swap : &g_racacit_core_swap;
-    if (queue) g_racacit_core_swap = 1;
+    const int halt = what_e && !strcmp(what_e, "halt");
+    volatile int* const what = halt ? &g_racacit_halt_us : queue ? &g_racacit_queue_swap : &g_racacit_core_swap;
+    if (queue || halt) g_racacit_core_swap = 1;
     racacit_background_thread("ab clock");
     double fr[2] = {0, 0}, sec[2] = {0, 0}, wt[2] = {0, 0}; long ph[2] = {0, 0};
     int mode = 0; *what = 0;
@@ -578,7 +601,7 @@ static void* racacit_ab_thread(void* arg)
         char msg[400];
         snprintf(msg, sizeof msg, "[ab] %s %s: %.1f fps, %.1f ms a frame waiting on SPU jobs, %lu waits swapped, "
                  "%lu lane picks%s | totals: off %.2f fps (%ld phases, %.1f ms wait), on %.2f fps (%ld phases, %.1f ms wait)",
-                 queue ? "core swap in the queue and count waits" : "core swap", mode ? "on " : "off", fps, df ? wait_ms / df : 0.0,
+                 halt ? "queue lane waits awake" : queue ? "core swap in the queue and count waits" : "core swap", mode ? "on " : "off", fps, df ? wait_ms / df : 0.0,
                  __atomic_load_n(&s_swap_n[0], __ATOMIC_RELAXED) - n0[0], __atomic_load_n(&s_swap_n[1], __ATOMIC_RELAXED) - n0[1],
                  fps >= 5 ? "" : " (not counted)",
                  sec[0] > 0 ? fr[0] / sec[0] : 0.0, ph[0], fr[0] > 0 ? wt[0] / fr[0] : 0.0,
@@ -586,7 +609,7 @@ static void* racacit_ab_thread(void* arg)
         android_log_direct(msg);
         g_racacit_ab[2] = ph[0]; g_racacit_ab[3] = sec[0] > 0 ? (long)(fr[0] / sec[0] * 100) : 0;
         g_racacit_ab[4] = ph[1]; g_racacit_ab[5] = sec[1] > 0 ? (long)(fr[1] / sec[1] * 100) : 0;
-        mode ^= 1; *what = mode; g_racacit_ab[1] = mode;
+        mode ^= 1; *what = halt && mode ? s_queue_halt_us : mode; g_racacit_ab[1] = mode;
     }
     return NULL;
 }
@@ -721,6 +744,7 @@ static void android_swap_setup(void)
     const char* ab = getenv("RACACIT_AB");
     const char* cs = getenv("RACACIT_CORE_SWAP");
     if (const char* q = getenv("RACACIT_QUEUE_SWAP")) g_racacit_queue_swap = *q != '0';
+    queue_halt_start();
     /* On unless set to 0. Measured with the A/B of .9-.11 (owner's .10 Zolar and .11 Space
      * Sector logs): on won 6 of the 7 neighbouring gameplay phases, 2-4 ms a frame less waiting on
      * SPU jobs. "ab", which those builds left in settings.txt, now means on: the A/B is only
@@ -744,8 +768,13 @@ static void android_swap_setup(void)
     racacit_thermal_start();
 }
 
+extern "C" void touch_controls_set_look_stick(float lo, float hi, float full);   /* touch_controls.h */
 static void android_setup(int* argc, char*** argv)
 {
+    /* Camera swipes are the right stick here: this game has no hooked cameras (stubs.cpp racit_mouse_feed). Its play
+     * camera starts to turn at 0.08 of the stick and is at full speed only at 1.0 (func_0002DC34). A swipe of 800
+     * counts a second (700 = one screen height) is full speed, as in Tools of Destruction. Before any pad poll. */
+    touch_controls_set_look_stick(0.08f, 1.0f, 800.0f);
     /* Timer slack: Linux lets every timed sleep or wait run late by the
      * thread's slack, 50 us for a foreground app. An idle SPU worker sleeps
      * 20-160 us (spu_channels.c; Windows uses a high-resolution timer there),
@@ -989,12 +1018,63 @@ extern "C" void racacit_queue_spin_over(void)
     if (!t_racacit_in_wait) racacit_swap_end();
     nexus_side_wait_done(0, ppu_timebase_now() - s_qspin_t0);
 }
+/* A wait for the counts of over 60 ms: where every stage stood, once each 20 ms, in one line when it ends (40 lines a run).
+ * The Thor, 2026-12-29: 47 frames of ~280 ms, the main thread here for ~273 of them. out = reports not answered, held =
+ * ms since the hold mark (0: none, no watchdog), pg = put - get, blk = the word the walker stopped on, dr = its drains,
+ * wd = watchdog firings, zp = rsx_vk_zp_state (2: with the GPU, 3: finished and unread), be = g_rsx_be_where, then the
+ * state and core of the backend worker and of the walker. */
+extern "C" void cellGcm_zp_diag(unsigned o[7]);
+extern "C" unsigned rsx_vk_zp_state(void);
+extern "C" volatile unsigned g_rsx_be_where;
+static struct { unsigned ms, o[7], zp, be; char st[2]; signed char cpu[2]; } s_cwd[16];
+static int s_cwd_n;
+static void count_wait_sample(unsigned ms)
+{
+    auto& s = s_cwd[s_cwd_n++];
+    s.ms = ms; cellGcm_zp_diag(s.o); s.zp = rsx_vk_zp_state(); s.be = g_rsx_be_where;
+    static const char* const nm[2] = { "rsx backend", "rsx frame" };
+    for (int k = 0; k < 2; k++) {
+        s.st[k] = '?'; s.cpu[k] = -1;
+        long tid = 0;
+        for (int i = 0, n = __atomic_load_n(&s_sched_n, __ATOMIC_ACQUIRE); i < n && i < 16; i++)
+            if (!strncmp(s_sched_th[i].name, nm[k], strlen(nm[k]))) tid = __atomic_load_n(&s_sched_th[i].tid, __ATOMIC_ACQUIRE);
+        if (!tid) continue;
+        char p[64], b[512]; snprintf(p, sizeof p, "/proc/self/task/%ld/stat", tid);
+        const int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
+        const ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) continue;
+        b[n] = 0;
+        const char* q = strrchr(b, ')'); if (!q || !q[1]) continue;
+        q += 2; s.st[k] = *q;
+        for (int f = 3; *q && f < 39; q++) if (*q == ' ') f++;   /* field 39: the core it last ran on */
+        s.cpu[k] = (signed char)atoi(q);
+    }
+}
+static void count_wait_say(unsigned ms)
+{
+    static int said;
+    if (said++ < 40) {
+        char m[2400]; int o = snprintf(m, sizeof m, "[count-wait] %u ms:", ms);
+        for (int i = 0; i < s_cwd_n && o < (int)sizeof m - 170; i++) {
+            const auto& s = s_cwd[i];
+            o += snprintf(m + o, sizeof m - (size_t)o, " | %u out %u held %u pg %d blk %X dr %u wd %u zp %u be %X %c%d %c%d", s.ms, s.o[0], s.o[1],
+                          (int)(s.o[2] - s.o[3]), s.o[4], s.o[5] - s_cwd[0].o[5], s.o[6] - s_cwd[0].o[6], s.zp, s.be,
+                          s.st[0], s.cpu[0], s.st[1], s.cpu[1]);
+        }
+        fprintf(stderr, "%s\n", m);
+    }
+    s_cwd_n = 0;
+}
 extern "C" void racacit_count_wait(int phase)
 {
     static thread_local uint64_t t0;
     if (phase == 2 && !t0) return;
     if (!host_is_main()) return;
     const uint64_t now = ppu_timebase_now();
+    if (t0 && now - t0 > 60u * 79800ull) {
+        const unsigned ms = (unsigned)((now - t0) / 79800u);
+        if (phase == 1) { if (s_cwd_n < 16 && (!s_cwd_n || ms >= s_cwd[s_cwd_n - 1].ms + 20u)) count_wait_sample(ms); }
+        else count_wait_say(ms);
+    }
     if (phase == 1) {
         if (!t0) t0 = now | 1u;
         else if (g_racacit_queue_swap) racacit_lend_poll(now - t0);

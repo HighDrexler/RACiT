@@ -584,6 +584,9 @@ void key_pictures(int mode, int family)
     }
 }
 
+#if defined(__aarch64__)
+#include "prompt_prefilter.h"   /* scan_nothing_here: four 16-byte steps at once */
+#endif
 /* Every committed page of guest memory, 16-byte steps (one VirtualQuery per
  * region: RACiT v75 froze up to 9 s on per-address queries). */
 void scan(void)
@@ -605,6 +608,11 @@ void scan(void)
         if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && end - a >= 96)
 #endif
             for (uint32_t p = (a + 15u) & ~15u; p + 96 <= end; p += 16) {
+#if defined(__aarch64__)
+                /* 2026-12-28: the search is every 5 s for the whole session, and byte by byte it took ~660 ms of a
+                 * small core on the Thor (~13 % of it): 64 bytes that hold none of the first bytes looked for go by at once. */
+                if (!(p & 63u)) { while (p + 64u + 96u <= end && scan_nothing_here(vm_base + p)) p += 64u; }
+#endif
                 const uint8_t* q = vm_base + p;
                 if (q[6] == 0xA8 && q[0x18] == 0 && q[0x19] == 183 && q[0x1A] == 0 && q[0x1B] == 52 && q[0x1E] == 0x02 && q[0x1F] == 0xE0 &&
                     ncand < 4) cand[ncand++] = p;   /* the HUD pack's "R2 + square" entry (hud_find) */

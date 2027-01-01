@@ -51,6 +51,7 @@
 #include <vector>
 #include <stdlib.h>
 #include <SDL2/SDL.h>
+#include "rsx_file_async.h"
 
 namespace {
 
@@ -360,9 +361,11 @@ struct KeyHash { size_t operator()(const Key& k) const { return (size_t)(k.a ^ (
 
 struct Rec { long long off; u32 n; };   /* words at file offset off (+24 header) */
 std::mutex s_mu;
-std::unordered_map<Key, std::vector<u32>, KeyHash> s_cache;   /* no file: words in memory */
+std::unordered_map<Key, std::vector<u32>, KeyHash> s_cache;   /* words in memory: no file, or not written yet */
 std::unordered_map<Key, Rec, KeyHash> s_index;                /* file: where they are */
-FILE* s_file;                 /* "a+b": appends at the end, reads anywhere */
+FILE* s_file;                 /* reads anywhere */
+FILE* s_out;                  /* "ab": new records, by rsx_file_async.h's thread */
+std::mutex s_append_mu;       /* around rfa_append; never taken together with s_mu */
 bool s_loaded;
 unsigned long s_mem_hits, s_file_hits, s_misses;
 bool s_use_dir_cache;   /* only PS3RECOMP_SPIRV_CACHE set: upstream's cache */
@@ -397,6 +400,34 @@ void put_record(FILE* f, const Key& k, const u32* w, u32 n)
     fwrite(w, 4, n, f);
 }
 
+/* The same record as one block for rfa_append. malloc'd. */
+unsigned char* record_block(const Key& k, const u32* w, u32 n, size_t* bytes)
+{
+    const u32 check = n ^ 0x5350565Au;
+    unsigned char* b = (unsigned char*)malloc(24 + (size_t)n * 4u);
+    if (!b) return nullptr;
+    memcpy(b, &k.a, 8); memcpy(b + 8, &k.b, 8);
+    memcpy(b + 16, &n, 4); memcpy(b + 20, &check, 4);
+    memcpy(b + 24, w, (size_t)n * 4u);
+    *bytes = 24 + (size_t)n * 4u;
+    return b;
+}
+
+/* The record is in the file: from now on it is read from there, and its copy in memory goes.
+ * A failed write leaves the copy. On rfa's thread, s_out's position is the record's end. */
+struct Written { Key k; u32 n; };
+void record_written(void* user, int ok)
+{
+    Written* w = (Written*)user;
+    const long long off = ok ? (long long)ftell(s_out) - 24 - (long long)w->n * 4 : -1;
+    if (off >= 8) {
+        std::lock_guard<std::mutex> g(s_mu);
+        s_index.emplace(w->k, Rec{ off, w->n });
+        s_cache.erase(w->k);
+    }
+    delete w;
+}
+
 void cache_warm(const char* path);
 
 void cache_load()
@@ -414,6 +445,9 @@ void cache_load()
     std::vector<std::pair<Key, Rec>> recs;
     if (FILE* f = fopen(path, "rb")) {
         char m[8];
+        fseek(f, 0, SEEK_END);
+        const long long size = (long long)ftell(f);
+        rewind(f);
         if (fread(m, 1, 8, f) == 8 && !memcmp(m, kMagic, 8)) {
             fresh = false;
             for (;;) {
@@ -422,6 +456,8 @@ void cache_load()
                              fread(&n, 4, 1, f) + fread(&check, 4, 1, f);
                 if (got == 0 && feof(f)) break;
                 if (got != 4 || check != (n ^ 0x5350565Au) || n == 0 || n > (64u << 20) / 4u) { torn = true; break; }
+                /* cut off inside the last record: a seek past the end succeeds */
+                if (end + 24 + (long long)n * 4 > size) { torn = true; break; }
                 if (fseek(f, (long)n * 4L, SEEK_CUR) != 0) { torn = true; break; }
                 recs.push_back({ k, Rec{ end, n } });
                 end += 24 + (long long)n * 4;
@@ -476,6 +512,7 @@ void cache_load()
     } else {
         s_file = fopen(path, "a+b");
     }
+    if (s_file) s_out = fopen(path, "ab");
     if (s_file) for (const auto& r : recs) s_index.emplace(r.first, r.second);
     fprintf(stderr, "[spirv-cache] %s: %zu programs indexed%s%c", path, s_index.size(),
             s_file ? "" : " (cannot open: in-memory only)", 10);
@@ -527,7 +564,6 @@ void cache_warm(const char* path)
 bool cache_read(const Rec& r, u32* words)
 {
     if (!s_file) return false;
-    fflush(s_file);   /* switching from appending to reading */
     if (fseek(s_file, (long)(r.off + 24), SEEK_SET) != 0) return false;
     return fread(words, 4, r.n, s_file) == r.n;
 }
@@ -557,7 +593,9 @@ extern "C" void rsx_hlsl_to_spirv_cache_reset(void)
         c.dir_read = false;
         c.stats = {};
     }
+    rfa_drain();
     std::lock_guard<std::mutex> g(s_mu);
+    if (s_out) { fclose(s_out); s_out = nullptr; }
     if (s_file) { fclose(s_file); s_file = nullptr; }
     s_index.clear();
     s_cache.clear();
@@ -568,9 +606,11 @@ extern "C" void rsx_hlsl_to_spirv_cache_reset(void)
 
 /* Open (and if torn, rewrite) RSX_SHADER_CACHE's file now, before anything is
  * translated: the shader prepare (RACACIT_PREPARE) reads it on its own handles
- * and translates nothing itself. */
+ * and translates nothing itself. Records still waiting to be written are in the
+ * file when this returns. */
 extern "C" void rsx_hlsl_to_spirv_cache_open(void)
 {
+    rfa_drain();
     std::lock_guard<std::mutex> g(s_mu);
     if (!s_loaded) cache_load();
 }
@@ -607,18 +647,18 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
     }
     const int r = hlsl_to_spirv_compile(hlsl, stage, words, max_words, out_words, log, log_size);
     if (r == 0 && *out_words) {
-        std::lock_guard<std::mutex> g(s_mu);
-        s_misses++;
-        if (s_file) {
-            if (s_index.find(k) == s_index.end()) {
-                fflush(s_file);
-                fseek(s_file, 0, SEEK_END);           /* "a+" appends anyway; this gives the offset */
-                const long long off = (long long)ftell(s_file);
-                put_record(s_file, k, words, *out_words); fflush(s_file);
-                if (off >= 8) s_index.emplace(k, Rec{ off, *out_words });
-            }
-        } else {
-            s_cache.emplace(k, std::vector<u32>(words, words + *out_words));
+        bool fresh;
+        {
+            std::lock_guard<std::mutex> g(s_mu);
+            s_misses++;
+            fresh = s_index.find(k) == s_index.end() &&
+                    s_cache.emplace(k, std::vector<u32>(words, words + *out_words)).second && s_out;
+        }
+        size_t bytes = 0;
+        unsigned char* b = fresh ? record_block(k, words, *out_words, &bytes) : nullptr;
+        if (b) {
+            std::lock_guard<std::mutex> g(s_append_mu);
+            rfa_append(s_out, b, bytes, record_written, new Written{ k, *out_words });
         }
     }
     return r;

@@ -100,3 +100,13 @@ if(NOT DEFINED Python3_EXECUTABLE AND DEFINED ENV{TOD_PYTHON})
     set(Python3_EXECUTABLE "$ENV{TOD_PYTHON}")
 endif()
 add_subdirectory("${TOD_ROOT}" "${CMAKE_BINARY_DIR}/tod")
+
+# The recording build leaves the counters out of the units of lifted game code (ppu_recomp_00x): with them clang needs 11-14 GB and more
+# than half an hour a unit. That code has not changed since tod_0327: merge its counts (func_*) from there (2026-12-28).
+if(TOD_ANDROID_PGO STREQUAL "gen")
+    get_target_property(_tod_src tod SOURCES)
+    list(FILTER _tod_src INCLUDE REGEX "ppu_recomp_00[0-9]\\.cpp$")
+    set_property(SOURCE ${_tod_src} TARGET_DIRECTORY tod APPEND PROPERTY COMPILE_OPTIONS "-fno-profile-generate")
+    list(LENGTH _tod_src _n)
+    message(STATUS "Recording build: no counters in ${_n} units of game code")
+endif()

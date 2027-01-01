@@ -66,7 +66,7 @@ public class TodActivity extends RecompActivity {
                 if (!t.isEmpty()) b.setTitle(t);
                 b.setItems(items, (d, which) -> result.set(which));
                 b.setOnCancelListener(d -> result.set(-1));
-                b.setOnDismissListener(d -> done.countDown());
+                b.setOnDismissListener(d -> { a.ownDialog(false); done.countDown(); });
                 AlertDialog dlg = b.create();
                 dlg.setCanceledOnTouchOutside(false);
                 /* A controller (2026-12-19): the list's own selection is gone once the screen was touched (Android's
@@ -95,8 +95,14 @@ public class TodActivity extends RecompActivity {
                     android.view.View v = lv.getChildAt(at - lv.getFirstVisiblePosition());
                     lv.performItemClick(v, at, lv.getItemIdAtPosition(at));
                 };
+                /* Only a press that began in this dialog counts (2026-12-30): the button that opened the list is still
+                 * held when it appears, and its release picked the highlighted save at once. */
+                final int[] held = { 0 };
                 dlg.setOnKeyListener((d, code, ev) -> {
                     final int act = ev.getAction();
+                    if (act == android.view.KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) held[0] = code;
+                    final boolean pressed = act == android.view.KeyEvent.ACTION_UP && !ev.isCanceled() && held[0] == code;
+                    if (act == android.view.KeyEvent.ACTION_UP) held[0] = 0;
                     switch (code) {
                     case android.view.KeyEvent.KEYCODE_DPAD_UP:
                     case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
@@ -106,10 +112,10 @@ public class TodActivity extends RecompActivity {
                     case android.view.KeyEvent.KEYCODE_DPAD_CENTER:
                     case android.view.KeyEvent.KEYCODE_ENTER:
                     case android.view.KeyEvent.KEYCODE_BUTTON_START:
-                        if (act == android.view.KeyEvent.ACTION_UP) choose.run();
+                        if (pressed) choose.run();
                         return true;
                     case android.view.KeyEvent.KEYCODE_BUTTON_B:
-                        if (act == android.view.KeyEvent.ACTION_UP) d.cancel();
+                        if (pressed) d.cancel();
                         return true;
                     default:
                         return false;   /* Back cancels (the dialog's own handling) */
@@ -136,9 +142,11 @@ public class TodActivity extends RecompActivity {
                     });
                     lv.post(paint);
                 });
+                a.ownDialog(true);
                 dlg.show();
             } catch (RuntimeException e) {
                 android.util.Log.w("racit-tod", "pick: " + e);
+                a.ownDialog(false);
                 result.set(-2);
                 done.countDown();
             }
@@ -157,10 +165,13 @@ public class TodActivity extends RecompActivity {
     public static void leave(boolean relaunch) {
         final RecompActivity a = (RecompActivity) mSingleton;
         if (a == null) return;
+        /* a home screen shortcut started it: QUIT leads back there; a restart goes on without the launcher staying */
+        final boolean shortcut = a.getIntent() != null && a.getIntent().getBooleanExtra(Shortcuts.EXTRA_FROM_SHORTCUT, false);
         final Intent i = new Intent(a, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (relaunch) i.putExtra(EXTRA_TOD_RELAUNCH, true);
-        try { a.startActivity(i); }
-        catch (RuntimeException e) { android.util.Log.w("racit-tod", "leave: " + e); }
+        if (relaunch) i.putExtra(EXTRA_TOD_RELAUNCH, true).putExtra(Shortcuts.EXTRA_FROM_SHORTCUT, shortcut);
+        if (relaunch || !shortcut)
+            try { a.startActivity(i); }
+            catch (RuntimeException e) { android.util.Log.w("racit-tod", "leave: " + e); }
         a.runOnUiThread(() -> {
             try { a.finishAndRemoveTask(); } catch (RuntimeException e) { android.util.Log.w("racit-tod", "leave: " + e); }
         });

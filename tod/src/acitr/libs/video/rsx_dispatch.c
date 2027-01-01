@@ -401,7 +401,7 @@ static void imm_emit_vertex(rsx_dispatch* rsx)
  * the galacton_ship spawn view, rsx_dispatch_method 6% of the thread). Everything
  * with a flag takes dsp_method_fx, the old body as it was. DSP_FX_FOLD marks only the
  * ranges where vtx_const_fold does something (it is a no-op for 0x1600..0x1880). */
-enum { DSP_FX_TEX = 1, DSP_FX_VTEX = 2, DSP_FX_FOLD = 4, DSP_FX_IMM = 8, DSP_FX_VP = 16, DSP_FX_SWITCH = 32, DSP_FX_HINT = 64 };
+enum { DSP_FX_TEX = 1, DSP_FX_VTEX = 2, DSP_FX_FOLD = 4, DSP_FX_IMM = 8, DSP_FX_VP = 16, DSP_FX_SWITCH = 32, DSP_FX_HINT = 64, DSP_FX_SEEN = 128 };
 static u8 s_dsp_fx[RSX_DSP_NUM_REGS];
 void (*rsx_dsp_fp_hint)(u32 reg);
 static volatile int s_dsp_fx_ready;
@@ -429,6 +429,7 @@ static void dsp_fx_init(void)
     { static const u32 sw[] = { M_CLEAR_BUFFERS, M_VERTEX_BEGIN_END, M_INLINE_ARRAY, M_VB_VERTEX_BATCH,
                                 M_VB_INDEX_BATCH, M_GCM_FLIP_HEAD_0, M_GCM_FLIP_HEAD_1, M_GCM_DRIVER_FLIP };
       for (u32 i = 0; i < sizeof sw / sizeof sw[0]; i++) s_dsp_fx[sw[i] >> 2] |= DSP_FX_SWITCH; }
+    dsp_fx_range(0x1C00u, 0x1D00u, DSP_FX_SEEN);   /* VERTEX_DATA4F: the vertex fetch asks which were ever written */
     s_dsp_fx[M_FP_ACTIVE_PROGRAM >> 2] |= DSP_FX_HINT;   /* rsx_dsp_fp_hint (0.2.0.25) */
     { const char* e = getenv("RSX_DSP_WATCH"); s_dsp_watch = e ? (long)strtoul(e, 0, 16) : -1;
       const char* m = getenv("RSX_DSP_WATCH_MAX"); if (m) s_dsp_watch_max = atol(m); }
@@ -496,6 +497,7 @@ void rsx_dispatch_methods(rsx_dispatch* rsx, u32 method, const u8* be, u32 count
  * rsx_dispatch_method from here on, unchanged. */
 static void dsp_method_fx(rsx_dispatch* rsx, u32 method, u32 idx, u32 arg)
 {
+    if (rsx->no_seen && (s_dsp_fx[idx] & DSP_FX_SEEN)) rsx->seen[idx]++;
     if (method == M_FP_ACTIVE_PROGRAM && rsx_dsp_fp_hint) rsx_dsp_fp_hint(arg);
     if (method >= M_TEX_OFFSET && method < M_TEX_OFFSET + RSX_DSP_NUM_TEXTURES * 0x20u) {
         if (rsx->regs[idx] != arg) { rsx->tex_gen[(method - M_TEX_OFFSET) >> 5]++; rsx->tex_gen_all++; }

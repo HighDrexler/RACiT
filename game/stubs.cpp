@@ -489,16 +489,51 @@ extern "C" void racacit_luac_trace(ppu_context* ctx, const char* name)
  * for as long as the game leaves it untouched. A box the game keeps current
  * is left exactly as computed. patch-lift calls this before the box is read.
  * RACACIT_KEEP_STALE_BOXES=1 turns it off.
+ *
+ * Not for a caster on the block's second light (public #223). func_005EDEE8
+ * takes the light at +0x150 instead of +0x100 when bit 0x1000 of the root
+ * moby's flags (+0x68) is set: a hero in the air, whose shadow then falls
+ * straight below. The game writes those boxes every frame in THAT light's
+ * space, far from the camera-space point worked out here, so each one looked
+ * stale, was replaced, and the hero had no shadow for the whole jump.
+ * RACACIT_JUMP_SHADOW=0 = the old way.
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write32(uint64_t a, uint32_t v);
 static inline float racacit_rdf(uint32_t ea) { uint32_t u = vm_read32(ea); float f; memcpy(&f, &u, 4); return f; }
 static inline void  racacit_wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); vm_write32(ea, u); }
+
+/* The root of a moby's parent chain (word +0x58: slot in the low half, checked
+ * against the slot's own +0x44), walked as func_005EDEE8 does; is its shadow lit
+ * by the second light? */
+static bool racacit_second_light(uint32_t moby)
+{
+    const uint32_t base = vm_read32(0x00F5CD00), count = vm_read32(0x00F5CD18);
+    uint32_t root = moby;
+    for (int i = 0; i < 16; i++) {
+        const uint32_t link = vm_read32(root + 0x58), slot = link & 0xFFFFu;
+        if (!base || (int32_t)slot >= (int32_t)count) break;
+        const uint32_t up = base + slot * 0x180u;
+        if (vm_read32(up + 0x44) != link || up == root) break;
+        root = up;
+    }
+    return (vm_read32(root + 0x68) & 0x1000u) != 0;
+}
 
 extern "C" void racacit_caster_box(uint32_t moby)
 {
     static int off = -1;
     if (off < 0) { const char* e = getenv("RACACIT_KEEP_STALE_BOXES"); off = (e && *e == '1') ? 1 : 0; }
     if (off || !moby) return;
+    static int jump = -1;
+    if (jump < 0) { const char* e = getenv("RACACIT_JUMP_SHADOW"); jump = (e && *e == '0') ? 0 : 1; }
+    if (jump && racacit_second_light(moby)) {
+        static int lg = -1; if (lg < 0) { const char* e = getenv("RACACIT_CASTER_LOG"); lg = (e && *e == '1') ? 1 : 0; }
+        static unsigned n; if (lg && n < 400) { n++;
+            fprintf(stderr, "[caster-box] moby 0x%08X: second light, box left at (%.1f %.1f %.1f)%c", moby,
+                    0.5f * (racacit_rdf(moby + 0xA0) + racacit_rdf(moby + 0xB0)), 0.5f * (racacit_rdf(moby + 0xA4) + racacit_rdf(moby + 0xB4)),
+                    0.5f * (racacit_rdf(moby + 0xA8) + racacit_rdf(moby + 0xB8)), 10); }
+        return;
+    }
     const float sx = racacit_rdf(moby + 0x70), sy = racacit_rdf(moby + 0x74),
                 sz = racacit_rdf(moby + 0x78), r = racacit_rdf(moby + 0x7C);
     if (!(r > 0.0f) || r > 1.0e4f) return;
@@ -1304,7 +1339,8 @@ extern "C" uint32_t racacit_level_change(uint32_t level)
 
 /* ---------------------------------------------------------------------------
  * Collision command record: a late "done" write-back must not land on the
- * next command (the Great Clock D freeze, v91 and v93).
+ * next command (the Great Clock D freeze, v91 and v93;
+ * "RE-DIAGNOSIS").
  *
  * The PPU writes a 160-byte collision command record (0x00F3CE00 in the
  * owner's logs) and the broad-phase job (B9B580) posts work items for it. The
@@ -2083,6 +2119,28 @@ extern "C" { extern volatile int g_racacit_fibers_live; int racacit_fibers_servi
 /* 0.6.1: the hint has just run the ready fibers, this many: for the poll that follows it in the same loop
  * (racacit_wait_poll reads and clears it). The main thread's alone. */
 static int s_main_hinted, s_main_hint_ran;
+/* 2026-12-29, RACACIT_JOB_SWAP=1 (off: not measured yet). The wait on a job of the lanes (func_00696614) has the hint in its
+ * loop too: 16 of them in the game's delay, func_00665A68, called with this return address. So since 0.6.1 it counts as a
+ * wait on the main thread's own fibers: no core swap, and the lanes never hear that the main thread is away (the top core
+ * halted 120-190 ms a second in the owner's fights while the jobs ran on the mid cores at a third of its speed). With the
+ * switch the hint leaves that wait alone, so racacit_wait_poll treats it as what it is; and the swap is made after 60 us
+ * instead of 150, but only in waits that have been long so far (their average by caller, kSwapFromUs). */
+static const uint32_t kJobDelayLr = 0x00696758u; static const unsigned kSwapFromUs = 500;
+static int racacit_job_swap(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("RACACIT_JOB_SWAP"); on = e && *e == '1'; }
+    return on;
+}
+static struct { uint32_t lr, us; } s_job_avg[64];   /* racacit_wait_begin/_end, the main thread's */
+static uint32_t s_job_lr; static unsigned long long s_job_t0; static int s_job_depth;
+static inline int racacit_job_long(void) { const auto& a = s_job_avg[(s_job_lr >> 2) & 63u]; return a.lr == s_job_lr && a.us >= kSwapFromUs; }
+static void racacit_job_took(uint32_t lr, unsigned long long us)
+{
+    auto& a = s_job_avg[(lr >> 2) & 63u];
+    const uint32_t d = us > 20000u ? 20000u : (uint32_t)us;
+    a.us = a.lr == lr ? (a.us * 7u + d) / 8u : d; a.lr = lr;
+}
 #endif
 extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
 {
@@ -2091,7 +2149,10 @@ extern "C" void racacit_ppu_spin_hint(ppu_context* ctx)
     if (__builtin_expect(!__atomic_load_n(&g_racacit_fibers_live, __ATOMIC_RELAXED), 1)) return;
     static thread_local int t_main = -1;
     if (t_main < 0) t_main = g_racacit_main_tid && (long)syscall(SYS_gettid) == g_racacit_main_tid;
-    if (t_main) { s_main_hint_ran = racacit_fibers_service(); s_main_hinted = 1; }
+    if (t_main) {
+        if ((uint32_t)ctx->lr == kJobDelayLr && racacit_job_swap()) return;
+        s_main_hint_ran = racacit_fibers_service(); s_main_hinted = 1;
+    }
 #endif
 }
 #if defined(__ANDROID__)
@@ -2115,7 +2176,8 @@ static inline unsigned long long racacit_cw_clock(void)
 }
 /* 0.2.0.49, RACACIT_FIBER_IDLE (on unless 0 since 0.6.1): the main thread idles in its waits while collision fibers are
  * parked, instead of polling at full speed (~160 ms a second then; about half a watt on the Thor, 2026-12-08).
- *   - A wait on a job of the lanes (no spin hint in its loop: func_00696614): once it has spun RACACIT_WAIT_SPIN_US with
+ *   - A wait on a job of the lanes (no spin hint in its loop: func_00660924; func_00696614 only with RACACIT_JOB_SWAP=1,
+ *     see racacit_job_swap): once it has spun RACACIT_WAIT_SPIN_US with
  *     nothing to run, it tells the lanes it is away (spu_drain.c racacit_fibers_main_away: each lane takes its fiber as
  *     soon as it is ready) and idles; later polls run only the fibers parked in its own interrupt handler, which no
  *     lane may run.
@@ -2252,7 +2314,8 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
          * job, once a wait is long. Not in a wait on the fibers (0.6.1; RACACIT_HINT_SWAP=1: there too): this thread
          * runs them, and had to come back for the next one -- 144-204 of 199-258 swaps a second in the owner's
          * 2026-12-25 fights, five affinity calls of ~19 us and about half a millisecond in line for a core each. */
-        if (!hinted || s_hint_swap) racacit_swap_poll(now - *since);
+        if (!hinted && t_cw_main > 0 && racacit_job_swap()) { if (racacit_job_long()) racacit_swap_poll((now - *since) * 5u / 2u); }
+        else if (!hinted || s_hint_swap) racacit_swap_poll(now - *since);
         const int halt = hinted && s_hint_halt;
         if (t_cw_main > 0 && (halt || cw_w == 1) && s_idle_on) {
             if (moved) { racacit_halt_note(2); return; }
@@ -2265,7 +2328,8 @@ extern "C" void racacit_wait_poll(uint64_t* since, uint32_t ea)
     if (t_cw_main > 0) { t_cw_end = racacit_cw_clock(); for (int k = 0; k < 3; k++) t_cw_runsnap[k] = g_racacit_cw_run[k]; }
     if (!*since) { *since = now; return; }
     if (now - *since < (uint64_t)s_spin) return;
-    racacit_swap_poll(now - *since);   /* main.cpp: the top core to the lane running the job, once long */
+    if (t_cw_main > 0 && racacit_job_swap()) { if (racacit_job_long()) racacit_swap_poll((now - *since) * 5u / 2u); }
+    else racacit_swap_poll(now - *since);   /* main.cpp: the top core to the lane running the job, once long */
     if (moved) { if (t_cw_main > 0) racacit_halt_note(2); return; }
     racacit_wait_idle(ea, word, s_sleep_ns, 0);
 #else
@@ -2355,6 +2419,7 @@ extern "C" void racacit_wait_begin(ppu_context* ctx)
     t_racacit_in_wait++;
 #if defined(__ANDROID__)
     racacit_swap_end();   /* (nothing to undo unless a wait ended unseen) */
+    if (racacit_job_swap() && ctx->thread_id == 1u && s_job_depth++ == 0) { s_job_lr = (uint32_t)ctx->lr; s_job_t0 = rac_us(); }
 #endif
     racacit_spu_kick();
     /* The main game thread's context, for the stall watch (main.cpp): it is
@@ -2395,6 +2460,11 @@ extern "C" void racacit_wait_end(void)
     if (t_racacit_in_wait > 0) t_racacit_in_wait--;
 #if defined(__ANDROID__)
     racacit_swap_end();   /* the main thread back on the top core, the lane off it */
+    if (racacit_job_swap() && s_job_depth > 0 && g_racacit_main_tid) {
+        static thread_local int t_main = -1;
+        if (t_main < 0) t_main = (long)syscall(SYS_gettid) == g_racacit_main_tid;
+        if (t_main && --s_job_depth == 0) racacit_job_took(s_job_lr, rac_us() - s_job_t0);
+    }
 #endif
     if (!rac_wait_stats() || t_wait_depth <= 0 || --t_wait_depth != 0) return;
     const unsigned long long now = rac_us(), d = now - t_wait_t0;

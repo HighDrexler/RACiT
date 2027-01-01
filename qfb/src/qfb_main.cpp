@@ -31,7 +31,7 @@
 #include <filesystem>
 #include "settings.h"                    /* qfb.ini (the shared .ini loader of the ToD port) */
 #include "qfb_release.h"                 /* this build's release: title id, addresses, check words */
-#define QFB_VERSION "0.1.9"
+#define QFB_VERSION "0.7.0"
 
 #ifdef _WIN32
 #include <timeapi.h>                     /* timeBeginPeriod */
@@ -64,6 +64,9 @@ void     ppu_hle_init(void);                  /* firmware import NID -> HLE hand
 void     cellGame_init_from_paramsfo(const char* sfo_path);   /* libs/system/cellGame.c */
 void     tod_input_init(void);                /* src/input/host_input.cpp */
 void     tod_prompts_init(void);              /* src/patches/prompts.cpp */
+#ifdef __ANDROID__
+void     tod_overlay_init(void);              /* src/android/tod_android_ui.cpp: the save list and the YES / NO boxes */
+#endif
 void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initialize_tls, ...) */
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
 void     lv2_init_syscalls(void);             /* the lv2 syscall table */
@@ -1376,6 +1379,9 @@ extern "C" int tod_main(int argc, char** argv)
 int main(int argc, char** argv)
 #endif
 {
+#if defined(TOD_PGO_GEN) && defined(_WIN32)
+    { HANDLE h = CreateThread(NULL, 0, tod_pgo_dump_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
+#endif
 #ifdef _WIN32
     tod_crash_install();   /* before any thread is created */
     SetThreadDescription(GetCurrentThread(), L"ppu main");   /* the guest's main PPU thread runs here */
@@ -1404,6 +1410,8 @@ int main(int argc, char** argv)
     tod_cpus_start();
 #endif
 #ifdef _WIN32
+    if (const char* e = getenv("RACACIT_PRELOAD"); !e || *e != '0')
+        if (HANDLE h = CreateThread(NULL, 0, preload_thread, NULL, 0, NULL)) CloseHandle(h);
     pcores_setup();       /* TOD_PCORES: hybrid Intel CPUs run on the P-cores only */
     tod_crash_config();   /* TOD_MINIDUMP / TOD_CRASH_TEST */
 #endif
@@ -1554,6 +1562,9 @@ int main(int argc, char** argv)
     lv2_init_syscalls();     /* the lv2 syscall table */
 
     { extern void ps3_sampler_start(void); ps3_sampler_start(); }   /* PS3_SAMPLE=<ms> guest sampling profiler (no-op unless set) */
+#ifdef __ANDROID__
+    tod_overlay_init();      /* 2026-12-30: never called here before, so LOAD took the newest save without a list */
+#endif
     tod_input_init();        /* keyboard + TOD_INPUT_SCRIPT into port 0 (src/input/host_input.cpp) */
     tod_prompts_init();      /* 2026-12-20: button prompts in the pad's glyphs, R1/R2 swapped with DualSense Plus "Fire on R2" */
     g_ps3_guest_caller = harness_guest_caller;

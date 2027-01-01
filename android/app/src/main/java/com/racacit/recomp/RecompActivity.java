@@ -19,6 +19,10 @@ public class RecompActivity extends SDLActivity {
     static final String EXTRA_PREPARE = "prepare";
     private Companion companion;
     private boolean resumed;
+    /* One of the game's own dialogs is up (TodActivity.pick): it has the window focus, and the lower screen keeps its
+     * page. Without it the home screen's page came up there, and a touch on that took the controller away from the
+     * dialog (the save list of Tools of Destruction on the Thor, 2026-12-30). UI thread. */
+    private boolean ownDialog;
     private android.os.Handler prepTick;
 
     @Override protected String[] getLibraries() {
@@ -156,9 +160,18 @@ public class RecompActivity extends SDLActivity {
         updateCompanion(focused);
     }
 
+    /** Around a dialog of the game's own (UI thread): true before it shows, false once it is gone. */
+    protected final void ownDialog(boolean up) {
+        ownDialog = up;
+        /* The game's window has the focus back by then; if something else took it, the page goes as it always did. */
+        if (!up) new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (!ownDialog && !getWindow().getDecorView().hasWindowFocus()) updateCompanion(false);
+        }, 500);
+    }
+
     private void updateCompanion(boolean focused) {
         if (companion == null) return;
-        if (resumed && focused) companion.start();
+        if (resumed && (focused || ownDialog)) companion.start();
         else companion.stop();
     }
 

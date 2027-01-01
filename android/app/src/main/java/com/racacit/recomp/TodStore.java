@@ -50,17 +50,25 @@ final class TodStore {
         final String release;    /* "USA disc" / "USA PlayStation Store" */
         final String elfSha256;  /* its decrypted EBOOT.elf */
         final boolean psn;       /* a Store release: no .iso to import, PARAM.SFO + USRDIR at the top of its folder */
+        /* The other program of a disc sold with two (Tools of Destruction, public issue 218), or null: its EBOOT.elf, the
+         * version its PARAM.SFO names, and the file in assets/ that makes elfSha256's program out of it (ElfPatch). */
+        String otherSha256, otherVersion, otherPatch;
         final String ini, template;   /* data/<key>.ini, assets/<key>.default.ini */
         Spec(String key, String titleId, String name, String fullName, String release, String elfSha256, boolean psn) {
             this.key = key; this.titleId = titleId; this.name = name; this.fullName = fullName; this.release = release;
             this.elfSha256 = elfSha256; this.psn = psn; ini = key + ".ini"; template = key + ".default.ini";
         }
+        Spec other(String version, String sha256, String patch) { otherVersion = version; otherSha256 = sha256; otherPatch = patch; return this; }
         String process() { return ":" + key; }
+        /** An EBOOT.elf this app can start the game with. */
+        boolean plays(String sha256) { return elfSha256.equals(sha256) || otherSha256 != null && otherSha256.equals(sha256); }
     }
 
-    /** The USA disc's EBOOT.elf (1.00), decrypted: the program libtod.so was lifted from (rac-tod, store.cpp kTodProfile). */
+    /** The USA disc's EBOOT.elf (its version 02.00), decrypted: the program libtod.so was lifted from (rac-tod, store.cpp
+     *  kTodProfile). The first USA disc (01.00) has another one: libtod.so converts that disc's data (menu_archive.cpp). */
     static final Spec TOD = new Spec("tod", "BCUS98127", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction",
-            "USA disc", "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c", false);
+            "USA disc", "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c", false)
+            .other("01.00", "b04e0fb3f50311461316b1609bcf08ae889551a94d4262922fe1b57f3386a23b", "EBOOT_0100.patch");
     /** The USA PlayStation Store release's EBOOT.elf, decrypted: the program libqfb.so was lifted from (store.cpp kQfbProfile). */
     static final Spec QFB = new Spec("qfb", "NPUA80145", "Quest for Booty", "Ratchet & Clank Future: Quest for Booty",
             "USA PlayStation Store", "046f83ed462a6e9fb65cc5a40be10f57a596870b36ad63fab87c7b718fde7bde", true);
@@ -89,6 +97,45 @@ final class TodStore {
         File u = new File(sfoDir(), "USRDIR"), e = new File(u, "EBOOT.elf");
         return e.exists() ? e : new File(u, "EBOOT.ELF");
     }
+    /** The program to start: eboot() itself, or, for the disc's other program, the one made from it (kept in data/cache). */
+    File playableEboot(Context c) throws IOException {
+        File e = eboot();
+        if (spec.otherSha256 == null || !spec.otherSha256.equals(sha256(e))) return e;
+        File out = new File(data(), "cache/EBOOT_0200.elf");
+        if (out.isFile() && spec.elfSha256.equals(sha256(out))) return out;
+        String what = "The version " + spec.otherVersion + " EBOOT.elf could not be converted: ";
+        byte[] made;
+        try (InputStream in = c.getAssets().open(spec.otherPatch)) {
+            ElfPatch p = new ElfPatch(Store.readAll(in, 16 << 20));
+            if (!p.from.equals(spec.otherSha256) || !p.to.equals(spec.elfSha256)) throw new IOException("it is for another program");
+            made = p.apply(Files.readAllBytes(e.toPath()));
+        } catch (IOException x) { throw new IOException(what + "this app's " + spec.otherPatch + ": " + x.getMessage(), x); }
+        File dir = out.getParentFile(), tmp = new File(dir, ".EBOOT_0200.tmp");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("could not create " + dir);
+        try {
+            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(made); o.getFD().sync(); }
+            if (!spec.elfSha256.equals(sha256(tmp))) throw new IOException(what + "the result is not the expected program.");
+            Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally { tmp.delete(); }
+        return out;
+    }
+
+    private static String sha256(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] b = new byte[1 << 16];
+            for (int n; (n = in.read(b)) > 0; ) d.update(b, 0, n);
+            byte[] h = d.digest();
+            return ElfPatch.hex(h, 0, h.length);
+        } catch (java.security.NoSuchAlgorithmException x) { throw new IOException(x); }
+    }
+
+    /** The first start with the disc's other version: the game copies and converts some of its files into data/mods. */
+    boolean convertsFirst() {
+        return spec.otherVersion != null && spec.otherVersion.equals(Store.sfoText(new File(sfoDir(), "PARAM.SFO"), "VERSION"))
+                && !new File(data(), "mods/level_cached.sargasso.0100.stamp").isFile();
+    }
+
     File data()         { return new File(base, "data"); }
     File ini()          { return new File(data(), spec.ini); }
     File hdd()          { return new File(data(), "dev_hdd0"); }
@@ -335,12 +382,15 @@ final class TodStore {
     /** launch.env for the next start (tod_android.cpp reads it after SDL is up). */
     void writeLaunchEnv(Context c) throws IOException {
         ensureIni(c);
+        File program = playableEboot(c);
         for (File d : new File[] { saves(), new File(data(), "cache/level_streams"), new File(data(), "mods") })
             if (!d.isDirectory() && !d.mkdirs()) throw new IOException("could not create " + d);
+        if (convertsFirst() && data().getUsableSpace() < 1500L << 20)
+            throw new IOException("The first start with the version " + spec.otherVersion + " disc needs 1.5 GB of free space for converted files.");
         StringBuilder s = new StringBuilder("# Written by the launcher before each start; edits here are replaced.\n");
         String g = launcherSetting("GAME");
         if (g != null && !g.isEmpty()) s.append("GAME=").append(g).append('\n');
-        s.append("TOD_EBOOT=").append(eboot().getAbsolutePath()).append('\n');
+        s.append("TOD_EBOOT=").append(program.getAbsolutePath()).append('\n');
         s.append(GpuDrivers.envLines());   // custom GPU driver, "" = the system one
         // The touch controls (2026-12-19): the Controls page's rows belong to the app, so ToD and QfB get A Crack in Time's values.
         for (String k : new String[] { "RACACIT_TOUCH", "RACACIT_TOUCH_SIZE", "RACACIT_TOUCH_OPACITY", "RACACIT_TOUCH_CAM_SENS",
@@ -401,12 +451,22 @@ final class TodStore {
             if (spec == TOD) {
                 File f = logo();
                 long st = f.isFile() ? f.lastModified() ^ f.length() : 0;
+                if (st != 0 && st != logoStamp && !cutLogo(f)) st = 0;   /* an older version's cut, letters missing: the title text until the game has made a new one */
                 if (st != logoStamp) { icon0s[k] = st == 0 ? null : decode(f, 1024); logoStamp = st; }
                 return icon0s[k];
             }
             if (icon0s[k] == null) icon0s[k] = decode(new File(artDir(), "icon0.png"), 640);
             return icon0s[k];
         }
+    }
+
+    /** The mark the game writes into a logo it cut the way it does since 2026-12-30 (src/ui/tod_logo_cut.h: png_marked). */
+    private static boolean cutLogo(File f) {
+        byte[] h = new byte[57], mark = "tEXtRACiT-logo\0cut 2".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new FileInputStream(f))) { in.readFully(h); }
+        catch (IOException e) { return false; }
+        for (int i = 0; i < mark.length; i++) if (h[37 + i] != mark[i]) return false;
+        return true;
     }
 
     private static Bitmap decode(File f, int maxSide) {

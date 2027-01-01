@@ -10,6 +10,7 @@
  * waited-for word), so a lost wake stops that too.
  * Windows (WaitOnAddress = futex) or Linux/Android.
  *   zig cc -O2 test_fiber_wake.c -I../../tools/ps3recomp/runtime/spu
+ *   test_fiber_wake [seconds a round] [1 = the lean schedule, RACACIT_WAKE_LEAN]
  * -DBREAK=1, 3, 4, 5 plants a mistake that has to be found; others go into a copy of the header (-DHDR). */
 #include <stdio.h>
 #include <stdlib.h>
@@ -203,6 +204,7 @@ static void* mainthr(void* a)
 int main(int argc, char** argv)
 {
     const int secs = argc > 1 ? atoi(argv[1]) : 10; int bad = 0;
+    s_rfw_lean = argc > 2 && atoi(argv[2]);
 #ifdef _WIN32
     { HMODULE m = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
       p_woa = (woa_t)(void*)GetProcAddress(m, "WaitOnAddress"); p_wba = (wba_t)(void*)GetProcAddress(m, "WakeByAddressAll"); }

@@ -2222,6 +2222,8 @@ int main(int argc, char** argv)
     tod_logo_install();   /* Windows: tod_overlay.cpp; the grab hook only stores two pointers */
 #endif
 #ifdef _WIN32
+    if (const char* e = getenv("RACACIT_PRELOAD"); !e || *e != '0')
+        if (HANDLE h = CreateThread(NULL, 0, preload_thread, NULL, 0, NULL)) CloseHandle(h);
     pcores_setup();       /* TOD_PCORES: hybrid Intel CPUs run on the P-cores only (issue #10); may come from tod.ini */
     tod_crash_config();   /* crash116: TOD_MINIDUMP / TOD_CRASH_TEST (may come from tod.ini) */
 #endif

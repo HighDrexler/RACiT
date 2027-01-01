@@ -293,7 +293,7 @@ public final class LauncherActivity extends Activity {
                 + "Nothing is downloaded or installed without your OK, and Android asks again before installing.",
                 "1:On", "0:Off"),
         new Def("Controls", "RACACIT_TOUCH_FIRE", "Fire and aim button", "1",
-                "A crosshair button by your right thumb: hold it to fire, and slide the same thumb to turn the camera while you shoot.",
+                "A crosshair button by your right thumb: hold it to fire, and push the same thumb to one side, like a stick, to keep turning the camera while you shoot.",
                 "1:Shown", "0:Hidden"),
         new Def("Controls", "RACACIT_TOUCH_DPAD", "D-pad", "1",
                 "The on-screen d-pad (weapon and gadget shortcuts).", "1:Shown", "0:Hidden"),
@@ -424,6 +424,7 @@ public final class LauncherActivity extends Activity {
             showGuide(0);
         } else showHome();
         if (!busy) new Thread(() -> Importer.cleanupInterruptedCopy(store.base, () -> busy), "launcher-import-cleanup").start();
+        if (b == null) takePlay(getIntent());
     }
 
     /**
@@ -748,6 +749,47 @@ public final class LauncherActivity extends Activity {
 
     private boolean gone() { return isFinishing() || isDestroyed(); }
 
+    /* ---- shortcuts (com.racacit.recomp.Shortcuts) ------------------------------------------------------- */
+
+    private boolean fromShortcut;   /* the start under way came from the game's shortcut: the launcher closes once the game is up */
+
+    private void takePlay(Intent i) {
+        if (i == null || i.getStringExtra(com.racacit.recomp.Shortcuts.EXTRA_PLAY) == null || busy) return;
+        i.removeExtra(com.racacit.recomp.Shortcuts.EXTRA_PLAY);
+        if (gamePid(":nexus") >= 0 && com.racacit.recomp.Shortcuts.resume(this, RecompActivity.class)) {
+            com.racacit.recomp.Shortcuts.closeLauncher(this);
+            return;
+        }
+        fromShortcut = true;
+        play();
+    }
+
+    /** Play on this page: the launcher stays open behind the game (a shortcut's start may have been cancelled before). */
+    private void pressPlay() { fromShortcut = false; play(); }
+
+    private void openGame() {
+        final boolean shortcut = fromShortcut;
+        fromShortcut = false;
+        startActivity(new Intent(this, RecompActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(com.racacit.recomp.Shortcuts.EXTRA_FROM_SHORTCUT, shortcut),
+                android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+        if (shortcut) com.racacit.recomp.Shortcuts.closeLauncher(this);
+    }
+
+    private void askShortcut() {
+        if (!store.gameStatus().equals("ok")) { toast("Add shortcut", "Set up Into the Nexus first."); return; }
+        dialog("Add shortcut", "A shortcut to Into the Nexus on your home screen starts the game without stopping here. It always uses the settings, "
+                        + "mods and saves you have in this launcher, also after you change them.",
+                new String[] { "Add it", "Cancel" }, new Runnable[] { () -> new Thread(() -> {
+                    final Bitmap icon = com.racacit.recomp.Shortcuts.icon("nexus", Art.keyArt(store, 1080));
+                    ui.post(() -> {
+                        if (gone()) return;
+                        String no = com.racacit.recomp.Shortcuts.add(this, "nexus", "Into the Nexus", icon);
+                        if (no != null) toast("Add shortcut", no);
+                    });
+                }, "launcher-shortcut").start(), null });
+    }
+
     /* ---- the RACiT app's other games (scripts/import_nexus.py) ------------------------------------------ */
 
     private static final String[] GAMES = { "tod", "qfb", "acit", "nexus" };
@@ -1038,7 +1080,7 @@ public final class LauncherActivity extends Activity {
         top.addView(what);
         col.addView(top);
 
-        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Import your game first", this::play);
+        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Import your game first", this::pressPlay);
         play.accent = ok;
         play.glyph = glyph(GlyphCore.START);
         play.setLayoutParams(rowParams(84));
@@ -1087,6 +1129,7 @@ public final class LauncherActivity extends Activity {
                 tile("Mods", nm == 0 ? "None on" : nm + " on", this::showMods)));
         heading(info, "More");
         info.addView(tiles(
+                tile("Shortcut", "Add to home screen", this::askShortcut),
                 tile("Help", "Tips, problems", () -> showHelp(0)),
                 ok ? tile("Diagnostics", store.debugFlag().exists() ? "Logging on" : "Logs", this::showLogs)
                    : tile("Setup guide", "Step by step", () -> showGuide(0)),
@@ -1125,7 +1168,7 @@ public final class LauncherActivity extends Activity {
     private void play() {
         if (otherGameStops(this::play)) return;
         String st = store.gameStatus();
-        if (!st.equals("ok")) { toast("Game not ready", st + "\n\nUse Import game first."); return; }
+        if (!st.equals("ok")) { fromShortcut = false; toast("Game not ready", st + "\n\nUse Import game first."); return; }
         long now = System.currentTimeMillis();
         if (busy || now - lastPlay < 3000) return;
         lastPlay = now;
@@ -1267,8 +1310,7 @@ public final class LauncherActivity extends Activity {
                  * a frontend opened this launcher on the second screen, so the
                  * companion gets the other one. Its own task (taskAffinity) lets
                  * it sit on a different screen from the launcher. */
-                startActivity(new Intent(this, RecompActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+                openGame();
             });
         }).start();
     }
@@ -1355,7 +1397,7 @@ public final class LauncherActivity extends Activity {
     private void finishGuide(boolean play) {
         try { setupFlag().createNewFile(); } catch (Exception ignored) { }
         showHome();
-        if (play) play();
+        if (play) pressPlay();
     }
 
     /* ---- import ------------------------------------------------------------- */
@@ -2830,7 +2872,7 @@ public final class LauncherActivity extends Activity {
             case KeyEvent.KEYCODE_BUTTON_B: if (back != null) back.run(); break;
             case KeyEvent.KEYCODE_BUTTON_L1: if (prevTab != null) prevTab.run(); break;
             case KeyEvent.KEYCODE_BUTTON_R1: if (nextTab != null) nextTab.run(); break;
-            case KeyEvent.KEYCODE_BUTTON_START: if (back == null && guideStep < 0) play(); break;
+            case KeyEvent.KEYCODE_BUTTON_START: if (back == null && guideStep < 0) pressPlay(); break;
             case KeyEvent.KEYCODE_BUTTON_SELECT: if (!busy && modal == null) showHelp(0); break;
             case KeyEvent.KEYCODE_BUTTON_Y: { View f = getCurrentFocus(); if (modal == null && f instanceof SettingRow) ((SettingRow) f).explain(); break; }
         }

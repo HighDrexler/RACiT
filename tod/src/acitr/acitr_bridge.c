@@ -172,6 +172,18 @@ void racacit_place_helper(const char* name, int background)
 #endif
 }
 
+/* 2026-12-28 (the 0.6.1 renderer): a pipeline-build thread while a draw waits for its work: the mid cores alone (fast), else the
+ * small ones too. The waiting thread's own core is idle then, and the picture stands until the build is done. */
+void racacit_helper_cores(int tid, int fast)
+{
+#ifdef __ANDROID__
+    extern void tod_helper_cores(int tid, int fast);   /* src/android/tod_cpus.cpp */
+    tod_helper_cores(tid, fast);
+#else
+    (void)tid; (void)fast;
+#endif
+}
+
 unsigned long long ps3_ms_now(void)
 {
 #ifdef _WIN32

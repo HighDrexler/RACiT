@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pgo_merge.py [--names=<training exe>] <out.profdata> <run.pgoraw[:weight]> [...]: the training runs' counters as one profile.
+"""pgo_merge.py [--names=<training exe>] [--fe] <out.profdata> <run.pgoraw[:weight]> [...]: the training runs' counters as one profile.
 
 The training build (cmake -DNEXUS_PGO_GEN=ON) writes game/pgo_rt.c's layout. This sums the runs,
 writes LLVM's text format and has llvm-profdata index it (LLVM_PROFDATA, default
@@ -68,6 +68,9 @@ def names_in_exe(path):
 def main():
     args = sys.argv[1:]
     exe = args.pop(0)[len("--names="):] if args[0].startswith("--names=") else None
+    fe = "--fe" in args                     # the counters of a -DNEXUS_PGO_FE=ON build
+    if fe:
+        args.remove("--fe")
     out, runs = args[0], args[1:]
     names, total = names_in_exe(exe) if exe else {}, {}
     for r in runs:
@@ -89,7 +92,7 @@ def main():
     miss = 0
     txt = out + ".proftext"
     with open(txt, "w", newline="\n") as f:
-        f.write(":ir\n")
+        f.write(":fe\n" if fe else ":ir\n")
         for (nm, h), c in total.items():
             name = names.get(nm)
             if name is None:

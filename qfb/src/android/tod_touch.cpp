@@ -11,18 +11,18 @@
  *     connected, they show after the first touch. 2 = always shown, 0 = off. TOD_TOUCH (tod.ini) overrides
  *     RACACIT_TOUCH, which the launcher writes into launch.env for both games;
  *   - buttons and the left stick as A Crack in Time's cellPad merges them;
- *   - the camera: A Crack in Time turns its camera through the mouse path (touch_controls_look, in mouse counts); ToD
- *     has no mouse camera on Android, so the swipe's speed becomes a right-stick deflection here. A swipe of
- *     TOD_TOUCH_CAM_FULL counts a second (default 1050, about a sixth of the screen height in 0.1 s at the default
- *     camera speed) is a full deflection; the stick eases back to the centre within ~50 ms of the finger stopping.
- *     The launcher's Touch camera speed (RACACIT_TOUCH_CAM_SENS) scales the counts before this.
+ *   - the camera: A Crack in Time turns its camera with mouse counts; this game has no mouse camera on Android, so
+ *     touch_controls.c makes swipes a right-stick deflection (touch_controls_set_look_stick). The camera begins to turn
+ *     at 0.35 of the stick and is at full speed from 0.70 on (docs/CAMERA.md 2.3), so the swipe is mapped onto that
+ *     part: until 2026-12-30 it was not, and a swipe under half a screen height a second did nothing. A swipe of
+ *     TOD_TOUCH_CAM_FULL counts a second (default 800; 700 = one screen height) is the camera's full speed.
+ *     The launcher's Touch camera speed (RACACIT_TOUCH_CAM_SENS) scales the counts before this;
+ *   - the fire button: held it fires, pushed it is the right stick (touch_controls.c).
  *   - the middle button of the top row (A Crack in Time's settings menu) pushes F1 as there; ToD on Android has no
  *     F1 page, so it does nothing (its settings are the launcher's).
  */
-#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <time.h>
 
 #include <SDL2/SDL.h>
 #include <atomic>
@@ -30,24 +30,9 @@
 extern "C" {
 int  acitr_touch_controls_active(void);
 int  acitr_touch_controls_poll(float aspect, uint16_t* buttons, uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry);
-int  acitr_touch_controls_look(int* dx, int* dy);
+void acitr_touch_controls_set_look_stick(float lo, float hi, float full);
 void acitr_touch_controls_set_gamepad(int connected);
 void acitr_touch_controls_set_mode(int mode);
-}
-
-static double tt_now_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
-static uint8_t tt_stick(float v)
-{
-    if (v > 1.0f) v = 1.0f;
-    if (v < -1.0f) v = -1.0f;
-    const int b = (int)lroundf(128.0f + v * 127.0f);
-    return (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
 }
 
 /* A finger put on the game's window (SDL's event watch runs on the thread that delivers touches, Android's UI
@@ -72,15 +57,13 @@ static int tt_pad_used(unsigned pad_buttons, const uint8_t an[6])
 extern "C" int tod_touch_poll(int pad_connected, unsigned pad_buttons, const uint8_t pad_analog[6],
                               uint16_t* buttons, uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry)
 {
-    static float s_full = -1.0f;
-    static double s_last;
-    static float s_vx, s_vy;   /* camera swipe speed, counts a second, smoothed */
     static int s_mode = -1;    /* 0 off, 1 by what was used last, 2 always */
     static int s_shown = -1;   /* mode 1: shown now */
     if (s_mode < 0) {
         const char* e = getenv("TOD_TOUCH_CAM_FULL");
-        s_full = (e && *e) ? (float)atof(e) : 1050.0f;
-        if (!(s_full >= 100.0f)) s_full = 1050.0f;
+        float full = (e && *e) ? (float)atof(e) : 800.0f;
+        if (!(full >= 100.0f)) full = 800.0f;
+        acitr_touch_controls_set_look_stick(0.35f, 0.70f, full);
         const char* m = getenv("TOD_TOUCH");
         if (!(m && *m >= '0' && *m <= '2')) m = getenv("RACACIT_TOUCH");
         s_mode = (m && *m == '0') ? 0 : (m && *m == '2') ? 2 : 1;
@@ -105,26 +88,10 @@ extern "C" int tod_touch_poll(int pad_connected, unsigned pad_buttons, const uin
     uint8_t tlx = 128, tly = 128, trx = 128, try_ = 128;
     /* aspect 0: the presenter's frame. Hidden, poll lets go of every finger itself (touch_controls_reset). */
     const int down = acitr_touch_controls_poll(0.0f, &b, &tlx, &tly, &trx, &try_);
-    if (!acitr_touch_controls_active()) { s_vx = s_vy = 0.0f; s_last = 0.0; return 0; }
+    if (!acitr_touch_controls_active()) return 0;
     *buttons |= b;
     if (tlx != 128 || tly != 128) { *lx = tlx; *ly = tly; }
-
-    int dx = 0, dy = 0;
-    acitr_touch_controls_look(&dx, &dy);
-    const double now = tt_now_s();
-    double dt = s_last > 0.0 ? now - s_last : 0.0;
-    s_last = now;
-    if (dt > 0.1) dt = 0.1;
-    if (dt > 0.0) {
-        /* Each sweep's speed, eased with a ~25 ms time constant: one sweep with no motion halves nothing at once,
-         * a stopped finger lets the stick settle in ~50 ms. */
-        const float k = (float)(1.0 - exp(-dt / 0.025));
-        s_vx += ((float)(dx / dt) - s_vx) * k;
-        s_vy += ((float)(dy / dt) - s_vy) * k;
-    }
-    if (fabsf(s_vx) < 20.0f) s_vx = 0.0f;
-    if (fabsf(s_vy) < 20.0f) s_vy = 0.0f;
-    const int moving = s_vx != 0.0f || s_vy != 0.0f;
-    if (moving) { *rx = tt_stick(s_vx / s_full); *ry = tt_stick(s_vy / s_full); }
+    const int moving = trx != 128 || try_ != 128;   /* the camera: swipes and the fire button's stick */
+    if (moving) { *rx = trx; *ry = try_; }
     return down || moving;
 }

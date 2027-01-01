@@ -352,6 +352,44 @@ static void nexus_varstep_run(void)
 
 extern "C" void nexus_frame_end(void);        /* frame_pace.cpp */
 extern "C" double nexus_frame_step(void);
+/* #6b frame-nap (from rac-nexus, 2026-12-28): the limiter waits until `ticks` (r31) after the last frame's end (0xE7DD90) in
+ * usleep(100) polls: up to 150 wake-ups a frame on a fast core. Here the long part goes in sleeps of 1 ms, and the GCM
+ * handlers (vblank, flip) run between them as they do at every usleep. 1 = slept, 0 = the game's own poll. How much is left to
+ * the polls follows how late this device's sleeps end. RACACIT_LIMITER=0: off. */
+#include <time.h>
+extern "C" uint64_t ppu_timebase_now(void);
+extern "C" void ppu_gcm_pump(void);
+#if defined(_WIN32)
+extern "C" int racacit_nap_us(unsigned us);   /* sys_timer.c */
+#else
+static int racacit_nap_us(unsigned us)
+{
+    struct timespec t = { 0, (long)us * 1000L };
+    nanosleep(&t, NULL);
+    return 1;
+}
+#endif
+extern "C" int nexus_frame_nap(uint64_t ticks)
+{
+    static const int on = [] { const char* e = getenv("RACACIT_LIMITER"); return !(e && e[0] == '0'); }();
+    const double tb_us = 79.8;
+    static double late = 300.0;            /* how late a sleep ends here, us: the worst lately (main thread only) */
+    if (!on || ticks > 79800000ull / 4) return 0;
+    uint64_t from; memcpy(&from, vm_base + 0xE7DD90u, 8); from = __builtin_bswap64(from);
+    const uint64_t now = ppu_timebase_now();
+    if (now - from >= ticks) return 0;
+    const double left = (double)(ticks - (now - from)) / tb_us;
+    if (left < late + 250.0) return 0;
+    double nap = left - late - 50.0;
+    if (nap > 1000.0) nap = 1000.0;
+    ppu_gcm_pump();
+    if (!racacit_nap_us((unsigned)nap)) return 0;
+    const double over = (double)(int64_t)(ppu_timebase_now() - now) / tb_us - nap;
+    if (over > late) late = over < 2000.0 ? over : 2000.0;
+    else             late += (over - late) * 0.02;
+    if (late < 100.0) late = 100.0;
+    return 1;
+}
 extern "C" void nexus_varstep(void) { nexus_varstep_run(); nexus_frame_end(); }
 
 /* #7 clock-smooth: see the comment above. `base` is func_0074EFD8's clock

@@ -91,6 +91,9 @@ static bool cadence40(double work, double frame)
 }
 
 /* ---- the main thread's job waits ------------------------------------------- */
+#if defined(__ANDROID__) && defined(__aarch64__)
+extern "C" { extern unsigned long g_racacit_halt_n[3]; extern volatile int g_racacit_halt_us; }   /* spu_channels.c */
+#endif
 extern "C" { extern volatile uint32_t g_spu_last_job; }   /* spu_drain.c, kept with SPU_JOB_TIMES=1 */
 static struct { uint32_t job, n; uint64_t ticks, max; } s_wait[24];
 static int s_nwait, s_waits_on = -1;
@@ -172,6 +175,13 @@ static void waits_report(uint64_t now)
                  s_side[1].n / f, (double)s_side[1].ticks * 1e3 / TB_HZ / f, (double)s_side[1].max * 1e3 / TB_HZ);
     s_side[0] = s_side[1] = {};
     fprintf(stderr, "%s%c", line, 10);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    { static unsigned long h0[3];        /* the queue lane's waits (spu_channels.c spu_lr_halt) */
+      unsigned long h[3]; for (int i = 0; i < 3; i++) h[i] = __atomic_load_n(&g_racacit_halt_n[i], __ATOMIC_RELAXED);
+      fprintf(stderr, "[halt] the queue lane's waits a frame: %.1f ended awake, %.1f asleep, %.1f ran out (%d us)%c",
+              (h[0] - h0[0]) / f, (h[1] - h0[1]) / f, (h[2] - h0[2]) / f, g_racacit_halt_us, 10);
+      for (int i = 0; i < 3; i++) h0[i] = h[i]; }
+#endif
     s_nwait = 0; s_wait_frames = 0; last = now;
 }
 

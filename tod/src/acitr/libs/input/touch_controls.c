@@ -41,13 +41,15 @@ static const tc_button k_layout[] = {
     { 0.940f, 0.42f, 0.045f, TC_SHAPE_PILL,     CELL_PAD_CTRL_R3 },
     /* left stick base (drawn; the zone is the whole lower-left) */
     { 0.130f, 0.72f, 0.140f, TC_SHAPE_STICK,    0 },
-    /* Android 0.1.0: fire and look, by the right thumb -- held, R1 (fire); dragged, the camera turns as a
-     * camera swipe does, so aiming while shooting takes one thumb. RACACIT_TOUCH_FIRE=0 hides it. */
+    /* Fire and aim, by the right thumb -- held, R1 (fire); pushed off where it landed, a right stick: the
+     * camera keeps turning that way for as long as the thumb is held there. RACACIT_TOUCH_FIRE=0 hides it. */
     { 0.700f, 0.80f, 0.080f, TC_SHAPE_FIRE,     CELL_PAD_CTRL_R1 },
 };
 #define TC_FIRE_INDEX 18
 #define TC_N ((int)(sizeof k_layout / sizeof k_layout[0]))
 #define TC_STICK_RANGE 0.12f       /* thumb travel for full deflection (height units) */
+#define TC_AIM_RANGE 0.12f         /* the same for the fire button's stick */
+#define TC_AIM_SLOP 0.12f          /* the part of it that does nothing: a tap to fire never turns the camera */
 
 /* The pad poll thread works on its own copies (s_ax, s_ay: the stick anchor)
  * and publishes what the overlay draws as one snapshot under s_lk; the
@@ -56,7 +58,7 @@ static const tc_button k_layout[] = {
 static atomic_flag s_lk = ATOMIC_FLAG_INIT;
 static void tc_lock(void)   { while (atomic_flag_test_and_set_explicit(&s_lk, memory_order_acquire)) {} }
 static void tc_unlock(void) { atomic_flag_clear_explicit(&s_lk, memory_order_release); }
-typedef struct { uint32_t pressed; int stick_on; float ax, ay, tx, ty; } tc_shown;
+typedef struct { uint32_t pressed; int stick_on; float ax, ay, tx, ty; int aim_on; float mx, my; } tc_shown;
 static tc_shown s_shown;           /* under s_lk */
 static float s_ax, s_ay;           /* the pad poll thread only */
 static atomic_int s_gamepad;
@@ -68,10 +70,10 @@ static atomic_int s_gamepad;
  * the default (60-160; positions stay, the buttons and their hit areas grow). */
 /* Android 0.1.0 customisation (the launcher's Controls page): a group set to 0 is hidden -- radius 0,
  * neither drawn nor hit -- RACACIT_TOUCH_DPAD, _SHOULDERS (L1/L2/R1/R2), _CLICKS (L3/R3), _MENU (Select,
- * Start and the settings button), _FIRE (fire and look); RACACIT_TOUCH_INSET moves the side clusters
+ * Start and the settings button), _FIRE (fire and aim); RACACIT_TOUCH_INSET moves the side clusters
  * toward the middle (percent of the width, 0-15) and RACACIT_TOUCH_RAISE lifts the lower clusters
  * (percent of the height, 0-20). RACACIT_TOUCH_CAM_SENS: how far a camera swipe turns, percent (25-400,
- * default 100; the launcher's Controls > Touch camera speed). RACACIT_TOUCH=2 (or the menu's mode 2):
+ * default 100; the launcher's Controls > Touch camera speed), and how fast the fire button's stick does. RACACIT_TOUCH=2 (or the menu's mode 2):
  * the controls stay up with a controller connected too. */
 static tc_button s_layout[TC_N];
 static float s_opacity;
@@ -165,6 +167,13 @@ void touch_controls_shown(uint32_t* pressed, int* a, float* ax, float* ay, float
     *pressed = s.pressed; *a = s.stick_on; *ax = s.ax; *ay = s.ay; *tx = s.tx; *ty = s.ty;
 }
 
+int touch_controls_aim(float* dx, float* dy)
+{
+    tc_lock(); const tc_shown s = s_shown; tc_unlock();
+    *dx = s.mx; *dy = s.my;
+    return s.aim_on;
+}
+
 /* The settings menu's Touch controls row (rsx_host_ui.c): 0 off, 1 on, 2 on with a controller too. */
 void touch_controls_set_mode(int mode)
 {
@@ -203,14 +212,57 @@ static uint8_t tc_axis(float d)
 /* TC_ROLE_IDLE: landed where nothing takes it (the stick zone while the
  * stick has a finger): it does nothing until it lifts. */
 /* TC_ROLE_FIRE (Android): landed on the fire button; fires (its mask) for as long as it is down,
- * wherever it slides, and its movement turns the camera as a camera swipe does. */
+ * wherever it slides, and is a right stick centred where it landed. */
 enum { TC_ROLE_NONE, TC_ROLE_BUTTON, TC_ROLE_LSTICK, TC_ROLE_LOOK, TC_ROLE_IDLE, TC_ROLE_FIRE };
 #define TC_FINGERS 10
-typedef struct { int64_t id; int role, seen; float lx, ly; } tc_finger;
+typedef struct { int64_t id; int role, seen; float lx, ly; } tc_finger;   /* lx, ly: last seen; the fire button's: where it landed */
 static tc_finger s_f[TC_FINGERS];
 static int s_nf;
 /* Camera motion not yet taken, in mouse counts. The pad poll thread only. */
 static float s_look_x, s_look_y;
+
+/* The right stick the touches make (touch_controls_set_look_stick, touch_controls_sticks). The pad poll thread only.
+ * s_lo, s_hi: the part of the stick the game's camera answers to -- nothing below lo, full speed from hi on. */
+static float s_lo = 0.35f, s_hi = 0.70f, s_full;
+static float s_aim_x, s_aim_y;     /* the fire button's stick, -1..1 of the camera's speed */
+static float s_vx, s_vy;           /* swipe speed, counts a second, smoothed */
+static double s_vt;                /* when it was taken; 0 = not yet */
+void touch_controls_set_look_stick(float lo, float hi, float full)
+{
+    s_lo = lo; s_hi = hi; s_full = full > 0.0f ? full : 0.0f;
+}
+
+/* The pad byte for a camera speed v (-1..1), past the game's dead zone. */
+static uint8_t tc_cam_axis(float v)
+{
+    const float a = fabsf(v) > 1.0f ? 1.0f : fabsf(v);
+    if (a < 0.01f) return 128;
+    const float d = 128.0f * (s_lo + (s_hi - s_lo) * a);
+    const int b = (int)lroundf(v < 0.0f ? 128.0f - d : 128.0f + d);
+    return (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+}
+
+void touch_controls_sticks(double now, uint8_t* rx, uint8_t* ry)
+{
+    float x = s_aim_x, y = s_aim_y;
+    if (s_full > 0.0f) {
+        /* Swipes as a stick: the speed since the last poll, eased (~30 ms): the fingers move once a frame, the
+         * pad may be read several times in one. A finger that stops lets the camera stop within ~0.1 s. */
+        double dt = s_vt > 0.0 ? now - s_vt : 0.0;
+        if (dt < 0.0) dt = 0.0;
+        if (s_vt <= 0.0 || dt > 0.0) s_vt = now;
+        if (dt > 0.1) dt = 0.1;
+        if (dt > 0.0) {
+            const float k = (float)(1.0 - exp(-dt / 0.030));
+            s_vx += ((float)(s_look_x / dt) - s_vx) * k;
+            s_vy += ((float)(s_look_y / dt) - s_vy) * k;
+            s_look_x = s_look_y = 0.0f;
+        }
+        x += s_vx / s_full; y += s_vy / s_full;
+    }
+    const uint8_t bx = tc_cam_axis(x), by = tc_cam_axis(y);
+    if (bx != 128 || by != 128) { *rx = bx; *ry = by; }
+}
 
 static tc_finger* tc_finger_for(int64_t id)
 {
@@ -235,8 +287,9 @@ static void tc_contacts_hold_over(void);
 void touch_controls_reset(void)
 {
     s_nf = 0; s_look_x = s_look_y = 0.0f;
+    s_aim_x = s_aim_y = s_vx = s_vy = 0.0f; s_vt = 0.0;
     tc_contacts_hold_over();
-    const tc_shown none = { 0, 0, 0.0f, 0.0f, 0.0f, 0.0f };
+    const tc_shown none = { 0 };
     tc_lock(); s_shown = none; tc_unlock();
 }
 
@@ -244,6 +297,7 @@ int touch_controls_look(int* dx, int* dy)
 {
     *dx = *dy = 0;
     if (!touch_controls_active()) { s_look_x = s_look_y = 0.0f; return 0; }
+    if (s_full > 0.0f) return 1;                  /* swipes are the right stick here (touch_controls_sticks) */
     *dx = (int)s_look_x; *dy = (int)s_look_y;   /* whole counts; the rest waits for the next take */
     s_look_x -= (float)*dx; s_look_y -= (float)*dy;
     return 1;
@@ -268,8 +322,9 @@ uint32_t touch_controls_apply(const tc_touch* t, int n, float aspect, uint16_t* 
                               uint8_t* lx, uint8_t* ly)
 {
     uint16_t b = 0; uint32_t pressed = 0;
-    int lseen = 0;
-    float tx = 0.0f, ty = 0.0f;
+    int lseen = 0, aim = 0;
+    float tx = 0.0f, ty = 0.0f, mx = 0.0f, my = 0.0f;
+    s_aim_x = s_aim_y = 0.0f;
     const tc_button* lay = tc_layout();
     /* Lifted fingers let go of their part first, so a finger that lands in
      * the same poll as the stick's finger lifts can take the stick. */
@@ -310,14 +365,24 @@ uint32_t touch_controls_apply(const tc_touch* t, int n, float aspect, uint16_t* 
             tx = x; ty = y; lseen = 1;
             *lx = tc_axis((x - s_ax) * aspect);
             *ly = tc_axis(y - s_ay);
-        } else if (f->role == TC_ROLE_LOOK || f->role == TC_ROLE_FIRE) {
-            if (f->role == TC_ROLE_FIRE) { b |= lay[TC_FIRE_INDEX].mask; pressed |= 1u << TC_FIRE_INDEX; }
+        } else if (f->role == TC_ROLE_FIRE) {
+            b |= lay[TC_FIRE_INDEX].mask; pressed |= 1u << TC_FIRE_INDEX;
+            aim = 1;
+            mx = (x - f->lx) * aspect / TC_AIM_RANGE; my = (y - f->ly) / TC_AIM_RANGE;
+            float m = sqrtf(mx * mx + my * my);
+            if (m > 1.0f) { mx /= m; my /= m; m = 1.0f; }
+            if (m > TC_AIM_SLOP) {
+                /* Finer near the middle, the camera's full speed at the edge. */
+                const float u = (m - TC_AIM_SLOP) / (1.0f - TC_AIM_SLOP), v = u * (0.4f + 0.6f * u) * s_cam_sens;
+                s_aim_x = mx / m * v; s_aim_y = my / m * v;
+            }
+        } else if (f->role == TC_ROLE_LOOK) {
             s_look_x += (x - f->lx) * aspect * TC_LOOK_COUNTS * s_cam_sens;
             s_look_y += (y - f->ly) * TC_LOOK_COUNTS * s_cam_sens;
             f->lx = x; f->ly = y;
         }
     }
-    const tc_shown shown = { pressed, lseen, s_ax, s_ay, tx, ty };
+    const tc_shown shown = { pressed, lseen, s_ax, s_ay, tx, ty, aim, mx, my };
     tc_lock(); s_shown = shown; tc_unlock();
     *buttons |= b;
     return pressed;
@@ -370,7 +435,6 @@ static void tc_contacts_hold_over(void) {}
 int touch_controls_poll(float aspect, uint16_t* buttons,
                         uint8_t* lx, uint8_t* ly, uint8_t* rx, uint8_t* ry)
 {
-    (void)rx; (void)ry;   /* the camera goes through touch_controls_look, not the right stick */
 #if TC_HAVE_SDL
     if (!touch_controls_active()) { touch_controls_reset(); return 0; }
     tc_lock(); const tc_frame fr = s_frame; tc_unlock();
@@ -391,6 +455,7 @@ int touch_controls_poll(float aspect, uint16_t* buttons,
         t[j].x0 = (t[j].x0 - fx0) / fw; t[j].y0 = (t[j].y0 - fy0) / fh;
     }
     const uint32_t pressed = touch_controls_apply(t, n, aspect, buttons, lx, ly);
+    touch_controls_sticks((double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(), rx, ry);
     /* The menu button: a new press opens the settings menu, as F1 does on a
      * keyboard (pushed as a key event for the window thread to handle). */
     { static uint32_t s_was; const tc_button* lay = tc_layout();
@@ -404,7 +469,7 @@ int touch_controls_poll(float aspect, uint16_t* buttons,
       s_was = pressed; }
     return n > 0;
 #else
-    (void)aspect; (void)buttons; (void)lx; (void)ly;
+    (void)aspect; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry;
     return 0;
 #endif
 }

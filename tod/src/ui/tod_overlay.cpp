@@ -1823,7 +1823,7 @@ bool version_tag_on()
 void version_tag_draw(float W, float H, float k)
 {
     static const char kLine[] = "TOOLS OF DESTRUCTION RECOMPILED " TOD_RELEASE_VERSION;
-    static const char kLine2[] = "0.1 VERSION FROM DREX";   /* RACiT 12/11: the RACiT build's version, under the port's */
+    static const char kLine2[] = "0.7 VERSION FROM DREX";   /* RACiT 12/11: the RACiT build's version, under the port's */
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     /* above the black band of the letterbox (the game's picture is 1280x704, a little wider than 16:9) */
     const float pic_h = W * 704.0f / 1280.0f, band = pic_h < H ? (H - pic_h) * 0.5f : 0.0f;

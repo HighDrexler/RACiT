@@ -53,23 +53,21 @@ extern "C" void tod_mods_init(void)
     }
 #endif
     if (dir.empty() && fs::is_directory("mods", ec)) dir = fs::absolute("mods", ec).string();
-    /* 1.2.1: the patched Options archive is made here, before the folder is indexed (TOD_MENU=0: nothing).
+    /* 1.2.1: the patched Options archive is made here, before the folder is indexed
+     * (TOD_MENU=0: only for a 01.00 disc, whose file list has to be converted).
      * No folder yet: it is created next to tod.exe, but only once the archive is really written. */
     {
-        const char* mn = getenv("TOD_MENU");
-        if (!(mn && !strcmp(mn, "0"))) {
-            std::string target = dir;
+        std::string target = dir;
 #ifdef _WIN32
-            if (target.empty()) {
-                wchar_t exe[1024];
-                const DWORD n = GetModuleFileNameW(NULL, exe, 1024);
-                if (n > 0 && n < 1024) target = (fs::path(exe).parent_path() / "mods").string();
-            }
-#endif
-            if (target.empty()) target = fs::absolute("mods", ec).string();
-            tod_menu_archive_ensure(target.c_str());
-            if (dir.empty() && fs::is_directory(target, ec)) dir = target;
+        if (target.empty()) {
+            wchar_t exe[1024];
+            const DWORD n = GetModuleFileNameW(NULL, exe, 1024);
+            if (n > 0 && n < 1024) target = (fs::path(exe).parent_path() / "mods").string();
         }
+#endif
+        if (target.empty()) target = fs::absolute("mods", ec).string();
+        tod_menu_archive_ensure(target.c_str());
+        if (dir.empty() && fs::is_directory(target, ec)) dir = target;
     }
     if (dir.empty()) return;
 

@@ -42,11 +42,12 @@
 
 enum {
     OP_PAD = 1, OP_TEX_CREATE, OP_TEX_UPLOAD, OP_TEX_RELEASE, OP_COLOR_CREATE, OP_COLOR_RELEASE,
-    OP_VIEW, OP_DEPTH_CREATE, OP_DEPTH_RELEASE, OP_DSNAP, OP_DSNAP_SIZED, OP_CSNAP, OP_BLIT,
+    OP_VIEW, OP_DEPTH_CREATE, OP_DEPTH_RELEASE, OP_DSNAP, OP_DSNAP_SIZED, OP_DVIEW, OP_CSNAP, OP_BLIT,
     OP_PIPE_CREATE, OP_PIPE_RELEASE, OP_BIND_TARGETS, OP_BIND_PIPE, OP_VS_CONST, OP_PS_CONST,
     OP_BIND_TEX, OP_BIND_VTEX, OP_VIEWPORT, OP_SCISSOR, OP_STENCIL_REF, OP_HALF_RATE, OP_DRAW, OP_CLEAR_COLOR,
     OP_CLEAR_DS, OP_PRESENT, OP_GEOM_UPLOAD, OP_GEOM_RELEASE, OP_DRAW_CACHED, OP_SUBMIT, OP_VS_DELTA,
-    OP_DRAW_CACHED_VI, OP_DEPTH_BIAS, OP_BLEND_COLOR, OP_RAW_OFFS
+    OP_DRAW_CACHED_VI, OP_DEPTH_BIAS, OP_BLEND_COLOR, OP_RAW_OFFS,
+    OP_DRAW_CACHED_VI16, OP_PIPE_MADE
 };
 
 typedef struct { u32 op, bytes; } px_hdr;   /* bytes: the whole record, aligned */
@@ -92,6 +93,11 @@ static u32 v_alloc(void)
 static u32 s_bind_gen = 1;
 static void v_free(u32 v) { if (v && v < PX_MAX_V && s_nfree < PX_MAX_V) s_free[s_nfree++] = v; s_bind_gen++; }
 static inline u32 tr(u32 v) { return (v && v < PX_MAX_V) ? s_v2r[v] : 0; }
+/* 0.2.0.56: a geometry block that this side wrote into the heap itself is known at once, and its handle
+ * travels as it is with this bit set. It used to get a virtual one and a queued record that named it, and every
+ * draw of it looked the name up in s_v2r (4 MB): a cache miss a draw, 0.23 ms a frame in a busy city. */
+#define PX_GEOM_REAL 0x80000000u
+static inline u32 tr_geom(u32 v) { return (v & PX_GEOM_REAL) ? v & ~PX_GEOM_REAL : tr(v); }
 /* Set by the worker when a texture_create gave no real texture (out of video
  * memory, say), cleared by its release. The engine already holds the virtual
  * handle; without this it sampled nothing through it -- the magenta "nothing
@@ -309,6 +315,20 @@ static void px_pace_present(u32 surface)
     pc_last_present = now; pc_last_call = now;
 }
 
+/* 0.5.7, RACACIT_PIPE_AHEAD (default 2): the caller's first draw with a pipeline (and topology) is handed over at once
+ * and its place noted here; the worker then looks through the queue up to it between two commands (px_look_ahead), so
+ * the pipeline is built while the frames before it are still being replayed: up to two of them when the GPU is what
+ * holds the game up. Only for a draw PX_EARLY_BYTES or more away (about a millisecond of replay): a nearer one finds
+ * its pipeline in the saved cache itself faster than a builder thread wakes up, and if it is not there, the wait looks
+ * ahead anyway. =1: looks ahead only while a draw waits already. */
+#ifndef PX_EARLY_BYTES                        /* (test_pipe_ahead.c is also built with 0) */
+#define PX_EARLY_BYTES (128u << 10)
+#endif
+static int s_early;                            /* set once, before the worker runs */
+static u8* s_vtopo;                            /* caller: topologies (bits) a virtual pipeline was drawn with */
+static u32 s_pv;                               /* caller: the bound virtual pipeline */
+static _Alignas(64) _Atomic unsigned long long s_la_news;
+
 /* ---- producer side ------------------------------------------------------ */
 
 static void px_wake_worker(void)
@@ -329,6 +349,14 @@ static void px_publish(void)
     if (atomic_load_explicit(&s_w, memory_order_relaxed) == s_wl) return;
     atomic_store(&s_w, s_wl);          /* seq_cst: ordered before the idle check */
     px_wake_worker();
+}
+/* After a draw's record. */
+static inline void px_drawn(rsx_topology topo)
+{
+    if (!s_early || __builtin_expect(s_vtopo[s_pv] >> ((u32)topo & 7u) & 1u, 1)) return;
+    s_vtopo[s_pv] |= (u8)(1u << ((u32)topo & 7u));
+    px_publish();
+    atomic_store_explicit(&s_la_news, s_wl, memory_order_release);
 }
 
 static u8* px_reserve(u32 n)
@@ -421,7 +449,7 @@ static const void* px_blob_ptr(const u8* rec, const px_blob* b)
  * ordinary draws; no further allocation is needed at the failure point. */
 typedef struct px_geom_payload {
     struct px_geom_payload* next;
-    u32 v, vbytes, ibytes;
+    u32 v, vbytes, ibytes, stride;
     u8 data[];
 } px_geom_payload;
 static _Atomic unsigned long long s_geom_queued_bytes;
@@ -516,7 +544,7 @@ static void px_geom_replay(u32 op, const u8* rec)
         px_geom_payload* p = a->data;
         const unsigned long long bytes = sizeof(*p) + (unsigned long long)p->vbytes + 3u + p->ibytes;
         s_v2r[a->v] = s_real->geom_upload(u, p->data, p->vbytes,
-                                         p->ibytes ? px_geom_indices(p) : NULL, p->ibytes);
+                                         p->ibytes ? px_geom_indices(p) : NULL, p->ibytes, p->stride);
         if (s_v2r[a->v]) free(p);
         else {
             p->v = a->v;
@@ -528,13 +556,14 @@ static void px_geom_replay(u32 op, const u8* rec)
     }
     case OP_GEOM_RELEASE: {
         const r_release* a = (const r_release*)body;
+        if (a->v & PX_GEOM_REAL) { s_real->geom_release(u, tr_geom(a->v)); break; }
         if (tr(a->v)) s_real->geom_release(u, tr(a->v));
         px_geom_forget(a->v); s_v2r[a->v] = 0;
         break;
     }
     case OP_DRAW_CACHED: {
         const r_draw_cached* a = (const r_draw_cached*)body;
-        const u32 real = tr(a->geom);
+        const u32 real = tr_geom(a->geom);
         if (real) s_real->draw_cached(u, a->topo, real, a->vcount, a->stride, a->icount);
         else {
             px_geom_payload* p = px_geom_find(a->geom);
@@ -546,7 +575,7 @@ static void px_geom_replay(u32 op, const u8* rec)
     case OP_DRAW_CACHED_VI: {
         const r_draw_cached_vi* a = (const r_draw_cached_vi*)body;
         u32* idx = (u32*)px_blob_ptr(rec, &a->i);
-        const u32 real = tr(a->geom);
+        const u32 real = tr_geom(a->geom);
         if (real) s_real->draw_cached_vi(u, a->topo, real, a->vcount, a->stride, idx, a->icount, a->vofs);
         else {
             px_geom_payload* p = px_geom_find(a->geom);
@@ -560,10 +589,50 @@ static void px_geom_replay(u32 op, const u8* rec)
         }
         free(a->i.heap); break;
     }
+    case OP_DRAW_CACHED_VI16: {
+        const r_draw_cached_vi* a = (const r_draw_cached_vi*)body;
+        const u16* const idx = (const u16*)px_blob_ptr(rec, &a->i);
+        const u32 real = tr_geom(a->geom);
+        if (real) s_real->draw_cached_vi16(u, a->topo, real, a->vcount, a->stride, idx, a->icount);
+        else {
+            /* A block the heap refused: the ordinary draw takes 32-bit indices. */
+            const px_geom_payload* p = px_geom_find(a->geom);
+            u32* const wide = p && idx ? (u32*)malloc((size_t)a->icount * 4u) : NULL;
+            if (wide) {
+                for (u32 i = 0; i < a->icount; i++) wide[i] = idx[i];
+                s_real->draw(u, a->topo, p->data, a->vcount, a->stride, wide, a->icount);
+                free(wide);
+            }
+        }
+        break;
+    }
     default: break;
     }
 }
 
+
+typedef struct { u32 v, real; } r_made;   /* OP_PIPE_MADE: px_look_ahead created it already */
+#define PX_LA_MAX 256u
+static r_made s_la_made[PX_LA_MAX]; static u32 s_la_n;     /* created ahead, not replayed yet (real 0: could not be) */
+static u32 s_cur_pipe;                                     /* the pipeline bound at the replay (real handle) */
+static int la_find(u32 v) { for (u32 i = 0; i < s_la_n; i++) if (s_la_made[i].v == v) return (int)i; return -1; }
+static void la_drop(u32 v) { const int i = la_find(v); if (i >= 0) s_la_made[i] = s_la_made[--s_la_n]; }
+static u32 px_pipe_make(const u8* rec)
+{
+    const r_pipe* a = (const void*)(rec + sizeof(px_hdr));
+    /* The engine's program record travels with the call (rsx_draw_engine_cur_prog). */
+    const u8* pg = (const u8*)px_blob_ptr(rec, &a->prog);
+    if (pg) {
+        const rsx_prog_inputs* in = (const rsx_prog_inputs*)pg;
+        rsx_draw_engine_cur_prog = in;
+        rsx_draw_engine_cur_vp = in->fixed ? NULL : pg + sizeof *in;
+        rsx_draw_engine_cur_fp = in->fixed ? NULL : pg + sizeof *in + in->vp_bytes;
+    }
+    const u32 real = s_real->pipeline_create(s_real->user, (const char*)px_blob_ptr(rec, &a->vs), (const char*)px_blob_ptr(rec, &a->ps),
+                                             &a->rs, &a->layout, a->stride, a->rt_fmt, a->rt_count);
+    rsx_draw_engine_cur_prog = NULL; rsx_draw_engine_cur_vp = rsx_draw_engine_cur_fp = NULL;
+    return real;
+}
 
 static void px_replay(const u8* rec)
 {
@@ -590,28 +659,21 @@ static void px_replay(const u8* rec)
     case OP_DSNAP: { const r_snap* a = (const void*)b; s_v2r[a->v] = s_real->depth_snapshot(u, tr(a->target), a->w, a->h); break; }
     case OP_DSNAP_SIZED: { const r_snap* a = (const void*)b;
         s_v2r[a->v] = s_real->depth_snapshot_sized(u, tr(a->target), a->w, a->h, a->tw, a->th); break; }
+    case OP_DVIEW: { const r_snap* a = (const void*)b; s_v2r[a->v] = s_real->depth_view(u, tr(a->target)); break; }
     case OP_CSNAP: { const r_snap* a = (const void*)b; s_v2r[a->v] = s_real->color_snapshot(u, tr(a->target), a->w, a->h); break; }
     case OP_BLIT: { const r_blit* a = (const void*)b;
         if (!s_real->blit(u, tr(a->src), a->sx, a->sy, a->sw, a->sh, tr(a->dst), a->dx, a->dy, a->dw, a->dh)) s_blit_fails++;
         break; }
     case OP_PIPE_CREATE: { const r_pipe* a = (const void*)b;
-        /* The engine's program record travels with the call (rsx_draw_engine_cur_prog). */
-        const u8* pg = (const u8*)px_blob_ptr(rec, &a->prog);
-        if (pg) {
-            const rsx_prog_inputs* in = (const rsx_prog_inputs*)pg;
-            rsx_draw_engine_cur_prog = in;
-            rsx_draw_engine_cur_vp = in->fixed ? NULL : pg + sizeof *in;
-            rsx_draw_engine_cur_fp = in->fixed ? NULL : pg + sizeof *in + in->vp_bytes;
-        }
-        s_v2r[a->v] = s_real->pipeline_create(u, (const char*)px_blob_ptr(rec, &a->vs), (const char*)px_blob_ptr(rec, &a->ps),
-                                              &a->rs, &a->layout, a->stride, a->rt_fmt, a->rt_count);
-        rsx_draw_engine_cur_prog = NULL; rsx_draw_engine_cur_vp = rsx_draw_engine_cur_fp = NULL;
+        if (s_la_n) la_drop(a->v);
+        s_v2r[a->v] = px_pipe_make(rec);
         free(a->vs.heap); free(a->ps.heap); free(a->prog.heap); break; }
+    case OP_PIPE_MADE: { const r_made* a = (const void*)b; la_drop(a->v); s_v2r[a->v] = a->real; break; }
     case OP_PIPE_RELEASE: { const r_release* a = (const void*)b; s_real->pipeline_release(u, tr(a->v)); s_v2r[a->v] = 0; break; }
     case OP_BIND_TARGETS: { const r_targets* a = (const void*)b; u32 s[RSX_BE_MAX_COLOR_TARGETS];
         for (u32 i = 0; i < a->count && i < RSX_BE_MAX_COLOR_TARGETS; i++) s[i] = tr(a->s[i]);
         s_real->bind_targets(u, s, a->count, tr(a->depth)); break; }
-    case OP_BIND_PIPE: { const r_one* a = (const void*)b; s_real->bind_pipeline(u, tr(a->v)); break; }
+    case OP_BIND_PIPE: { const r_one* a = (const void*)b; s_cur_pipe = tr(a->v); s_real->bind_pipeline(u, s_cur_pipe); break; }
     case OP_VS_CONST: { const r_const* a = (const void*)b;
         /* The real backend keeps a pointer to the block until the next bind:
          * a copy that lives that long, which a delta then patches. */
@@ -623,7 +685,8 @@ static void px_replay(const u8* rec)
     case OP_VS_DELTA: { const r_const_delta* a = (const void*)b;
         const void* src = px_blob_ptr(rec, &a->data);
         if (s_vs_blk && a->bytes <= s_vs_cap && src) memcpy(s_vs_blk + a->lo, src, a->hi - a->lo);
-        s_real->bind_vs_constants(u, s_vs_blk, a->bytes);
+        if (s_real->bind_vs_constants_delta) s_real->bind_vs_constants_delta(u, s_vs_blk, a->bytes, a->lo, a->hi);
+        else s_real->bind_vs_constants(u, s_vs_blk, a->bytes);
         free(a->data.heap); break; }
     case OP_PS_CONST: { const r_const* a = (const void*)b;
         s_real->bind_ps_constants(u, px_blob_ptr(rec, &a->data), a->bytes); free(a->data.heap); break; }
@@ -649,10 +712,60 @@ static void px_replay(const u8* rec)
         AcquireSRWLockExclusive(&s_lk); WakeAllConditionVariable(&s_cv_room); ReleaseSRWLockExclusive(&s_lk);
         break; }
     case OP_GEOM_UPLOAD: case OP_GEOM_RELEASE: case OP_DRAW_CACHED: case OP_DRAW_CACHED_VI:
+    case OP_DRAW_CACHED_VI16:
         px_geom_replay(h->op, rec); break;
     case OP_SUBMIT: { const r_one* a = (const void*)b; if (s_real->submit_and_wait) s_real->submit_and_wait(u, a->v); break; }
     default: break;
     }
+}
+
+/* ---- looking ahead (0.5.7, RACACIT_PIPE_AHEAD) -----------------------------
+ * The worker stops at the first draw whose pipeline the driver has to compile, and used to learn of the next one only
+ * after that compile: a new place's 20-60 pipelines came one after another while the builder threads had one job at
+ * a time. While a draw waits, the backend calls this on the worker: it reads the published commands behind the draw
+ * (only this thread touches them, up to s_w), creates the pipelines they create, and tells the backend which
+ * pipeline each draw will use. An early created pipeline's record becomes OP_PIPE_MADE: the virtual handle gets its
+ * real one only when the replay arrives there, because the number may still name something else until then. */
+static unsigned long long s_la_at;                         /* looked through up to here */
+static u32 s_la_pipe;                                      /* the pipeline bound there (real handle) */
+static unsigned long st_la_made;
+static int px_look_ahead(void)
+{
+    if (s_la_at < s_rec_end) { s_la_at = s_rec_end; s_la_pipe = s_cur_pipe; }
+    const unsigned long long w = atomic_load_explicit(&s_w, memory_order_acquire);
+    for (u32 left = 2048; s_la_at < w; left--) {
+        if (!left) return 1;                               /* let the waiting draw have a look at its pipeline */
+        u8* rec = s_ring + (u32)(s_la_at % PX_RING_BYTES);
+        px_hdr* h = (px_hdr*)rec;
+        const u8* b = rec + sizeof(px_hdr);
+        rsx_topology topo; u32 stride;
+        switch (h->op) {
+        case OP_PIPE_CREATE: {
+            const u32 v = ((const r_pipe*)(const void*)b)->v;
+            if (s_la_n >= PX_LA_MAX || la_find(v) >= 0) return 0;
+            const u32 real = px_pipe_make(rec);
+            s_la_made[s_la_n++] = (r_made){ v, real };
+            if (real) {                                    /* (not made: tried again when the replay gets there) */
+                r_pipe* a = (r_pipe*)(void*)(rec + sizeof(px_hdr));
+                free(a->vs.heap); free(a->ps.heap); free(a->prog.heap);
+                *(r_made*)(void*)(rec + sizeof(px_hdr)) = (r_made){ v, real };
+                h->op = OP_PIPE_MADE; st_la_made++;
+            }
+            s_la_at += h->bytes;
+            return 1; }
+        case OP_BIND_PIPE: { const u32 v = ((const r_one*)(const void*)b)->v; const int i = la_find(v);
+            s_la_pipe = i >= 0 ? s_la_made[i].real : tr(v); break; }
+        case OP_DRAW: { const r_draw* a = (const void*)b; topo = a->topo; stride = a->stride; goto draw; }
+        case OP_DRAW_CACHED: { const r_draw_cached* a = (const void*)b; topo = a->topo; stride = a->stride; goto draw; }
+        case OP_DRAW_CACHED_VI: case OP_DRAW_CACHED_VI16: { const r_draw_cached_vi* a = (const void*)b; topo = a->topo; stride = a->stride; }
+        draw:
+            if (s_la_pipe && s_real->pipeline_ahead(s_real->user, s_la_pipe, topo, stride) < 0) return 0;   /* from here again later */
+            break;
+        default: break;
+        }
+        s_la_at += h->bytes;
+    }
+    return 0;
 }
 
 static void px_worker_loop(void);
@@ -706,6 +819,11 @@ static void px_worker_loop(void)
             st_busy_us += d; st_bytes += n; st_cmds++;
             if (d >= 20000) fprintf(stderr, "[be-proxy] slow call: op %u took %.1f ms%c", ((const px_hdr*)rec)->op, d / 1e3, 10);
         } else px_replay(rec);
+        /* One step (a pipeline, or 2048 records) after each command, so the frame goes on meanwhile. */
+        if (s_early) {
+            const unsigned long long news = atomic_load_explicit(&s_la_news, memory_order_acquire);
+            if (__builtin_expect(news > s_rec_end + PX_EARLY_BYTES && news > s_la_at, 0)) (void)px_look_ahead();
+        }
         r += n;
         if (r - r_pub >= PX_R_BATCH) {
             atomic_store_explicit(&s_r, r, memory_order_release); r_pub = r;
@@ -737,6 +855,11 @@ static int p_init(void* user, u32 w, u32 h)
     (void)user;
     const int rc = s_real->init ? s_real->init(s_real->user, w, h) : 0;
     if (rc) return rc;
+    if (s_real->set_look_ahead && s_real->pipeline_ahead) {
+        s_real->set_look_ahead(s_real->user, px_look_ahead);
+        const char* e = getenv("RACACIT_PIPE_AHEAD");
+        s_early = !(e && (*e == '0' || *e == '1')) && (s_vtopo || (s_vtopo = (u8*)calloc(PX_MAX_V, 1)) != NULL);
+    }
     if (!s_thread) {
 #ifdef _WIN32
         DWORD tid; HANDLE th = CreateThread(NULL, 1u << 20, px_worker, NULL, 0, &tid);
@@ -826,6 +949,12 @@ static u32 p_dsnap_sized(void* user, u32 depth, u32 w, u32 h, u32 tw, u32 th)
     if (v) PX_SIMPLE(OP_DSNAP_SIZED, r_snap, v, depth, w, h, tw, th);
     return v;
 }
+static u32 p_dview(void* user, u32 depth)
+{
+    (void)user; int fresh; const u32 v = key_get(5u, depth, 0, 0, &fresh);
+    if (v) PX_SIMPLE(OP_DVIEW, r_snap, v, depth, 0, 0, 0, 0);
+    return v;
+}
 static u32 p_csnap(void* user, u32 color, u32 w, u32 h)
 {
     (void)user; int fresh; const u32 v = key_get(4u, color, w, h, &fresh);
@@ -866,6 +995,7 @@ static u32 p_pipe_create(void* user, const char* vs, const char* ps, const rsx_b
     a->v = v; a->rs = *rs; a->layout = *layout; a->stride = stride; a->rt_fmt = rt_fmt; a->rt_count = rt_count;
     a->vs = bl[0]; a->ps = bl[1]; a->prog = bl[2];
     px_commit(rec, n);
+    if (s_early) s_vtopo[v] = 0;
     free(pg);
     return v;
 }
@@ -888,6 +1018,7 @@ static void p_bind_pipe(void* user, u32 p)
     static u32 last, last_gen;
     if (last_gen == s_bind_gen && last == p) return;
     last = p; last_gen = s_bind_gen;
+    s_pv = p < PX_MAX_V ? p : 0;
     PX_SIMPLE(OP_BIND_PIPE, r_one, p);
 }
 static void p_const(u32 op, const void* data, u32 bytes)
@@ -1016,6 +1147,7 @@ static void p_draw(void* user, rsx_topology topo, const void* v, u32 vcount, u32
     u8* rec = px_begin(OP_DRAW, sizeof(r_draw), d, sz, 2, bl, &n);
     *(r_draw*)(rec + sizeof(px_hdr)) = (r_draw){ topo, vcount, stride, icount, bl[0], bl[1] };
     px_commit(rec, n);
+    px_drawn(topo);
 }
 static void p_clear_color(void* user, u32 s, const float rgba[4])
 {
@@ -1056,11 +1188,22 @@ static int p_readback(void* user, u32 s, u32 x, u32 y, u32 w, u32 h, void* out, 
     px_sync();                     /* the worker sleeps until the next command */
     return s_real->readback(s_real->user, tr(s), x, y, w, h, out, pitch);
 }
-static u32 p_geom_upload(void* user, const void* v, u32 vbytes, const u32* idx, u32 ibytes)
+static u32 p_geom_upload(void* user, const void* v, u32 vbytes, const u32* idx, u32 ibytes, u32 stride)
 {
     (void)user;
+    /* 0.2.0.55, RACACIT_GEO_DIRECT (default on; 0 = off): this thread writes the block into the GPU's
+     * geometry heap itself and nothing is queued. Through the queue it was copied to a buffer of its
+     * own here and again by the worker (an eighth of the worker in a busy city). No room there, or no heap
+     * yet: queued as before, in order with the releases that make room. */
+    static int s_direct = -1;
+    if (s_direct < 0) { const char* e = getenv("RACACIT_GEO_DIRECT"); s_direct = s_real->geom_upload_mt && !(e && *e == '0'); }
+    if (s_direct) {
+        const u32 real = s_real->geom_upload_mt(s_real->user, v, vbytes, idx, ibytes, stride);
+        if (real) return real | PX_GEOM_REAL;
+    }
     px_geom_payload* p = px_geom_copy(v, vbytes, idx, ibytes);
     if (!p) return 0;              /* engine keeps its ordinary CPU fallback */
+    p->stride = stride;
     const u32 gv = v_alloc();
     if (!gv) { free(p); return 0; }
     /* Heap-backed records must keep the old inline ring's byte backpressure.
@@ -1073,19 +1216,42 @@ static u32 p_geom_upload(void* user, const void* v, u32 vbytes, const u32* idx, 
     PX_SIMPLE(OP_GEOM_UPLOAD, r_geom, gv, p);
     return gv;
 }
-static void p_geom_release(void* user, u32 g) { (void)user; if (!g) return; PX_SIMPLE(OP_GEOM_RELEASE, r_release, g); v_free(g); }
+static void p_geom_release(void* user, u32 g) { (void)user; if (!g) return; PX_SIMPLE(OP_GEOM_RELEASE, r_release, g); if (!(g & PX_GEOM_REAL)) v_free(g); }
 static void p_draw_cached(void* user, rsx_topology topo, u32 geom, u32 vcount, u32 stride, u32 icount)
 {
     (void)user; PX_SIMPLE(OP_DRAW_CACHED, r_draw_cached, topo, geom, vcount, stride, icount);
+    px_drawn(topo);
 }
 static void p_draw_cached_vi(void* user, rsx_topology topo, u32 geom, u32 vcount, u32 stride, const u32* idx, u32 icount, int vofs)
 {
     (void)user;
+    /* 0.2.0.55, RACACIT_IDX16 (default on; 0 = off): as 16-bit indices from the block's first vertex when
+     * they all fit, which they do for any block of up to 65536 vertices: half the bytes through the queue,
+     * into the batch and out of memory on the GPU. */
+    static int s_i16 = -1;
+    if (s_i16 < 0) { const char* e = getenv("RACACIT_IDX16"); s_i16 = s_real->draw_cached_vi16 && !(e && *e == '0'); }
+    if (s_i16 && idx && icount && vcount <= 0x10000u && icount <= PX_BIG / 2u) {
+        const u32 at = PX_ALIGN((u32)(sizeof(px_hdr) + sizeof(r_draw_cached_vi)));
+        const u32 nb = PX_ALIGN(at + icount * 2u);
+        u8* rec = px_reserve(nb);
+        u16* const out = (u16*)(rec + at);
+        u32 any = 0;
+        for (u32 i = 0; i < icount; i++) { const u32 k = idx[i] + (u32)vofs; any |= k; out[i] = (u16)k; }
+        if (any <= 0xFFFFu) {
+            ((px_hdr*)rec)->op = OP_DRAW_CACHED_VI16; ((px_hdr*)rec)->bytes = nb;
+            *(r_draw_cached_vi*)(rec + sizeof(px_hdr)) =
+                (r_draw_cached_vi){ topo, geom, vcount, stride, icount, 0, { at, icount * 2u, NULL } };
+            px_commit(rec, nb);
+            px_drawn(topo);
+            return;
+        }
+    }
     const void* d[1] = { idx }; const u32 sz[1] = { idx ? icount * 4u : 0u };
     px_blob bl[1]; u32 n;
     u8* rec = px_begin(OP_DRAW_CACHED_VI, sizeof(r_draw_cached_vi), d, sz, 1, bl, &n);
     *(r_draw_cached_vi*)(rec + sizeof(px_hdr)) = (r_draw_cached_vi){ topo, geom, vcount, stride, icount, vofs, bl[0] };
     px_commit(rec, n);
+    px_drawn(topo);
 }
 
 static rsx_draw_backend s_proxy;
@@ -1125,6 +1291,7 @@ const rsx_draw_backend* rsx_be_proxy_wrap(const rsx_draw_backend* real)
         .draw = p_draw, .clear_color = p_clear_color, .clear_depth_stencil = p_clear_ds,
         .present = p_present, .readback = real->readback ? p_readback : NULL,
         .depth_snapshot_sized = real->depth_snapshot_sized ? p_dsnap_sized : NULL,
+        .depth_view = real->depth_view ? p_dview : NULL,
         .geom_upload = real->geom_upload ? p_geom_upload : NULL,
         .geom_release = real->geom_release ? p_geom_release : NULL,
         .draw_cached = real->draw_cached ? p_draw_cached : NULL,

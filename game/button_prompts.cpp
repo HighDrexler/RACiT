@@ -744,6 +744,9 @@ void prompt_diag(uint32_t hud)
         }
 }
 
+#if defined(__aarch64__)
+#include "prompt_prefilter.h"   /* scan_nothing_here: four 16-byte steps at once */
+#endif
 void scan(void)
 {
     const unsigned long long t0 = GetTickCount64(); s_lf_calls = 0;
@@ -751,6 +754,11 @@ void scan(void)
     uint32_t hud = 0, badges[2] = {};
     auto scan_range = [&](uint32_t a, uint32_t end) {
             for (uint32_t p = (a + 15u) & ~15u; p + 96 <= end; p += 16) {
+#if defined(__aarch64__)
+                /* 2026-12-29: 64 bytes that hold none of the first bytes looked for go by at once
+                 * (0.6 s of a core a search on the Thor, 22 searches in the owner's 12 minutes). */
+                if (!(p & 63u)) { while (p + 64u + 96u <= end && scan_nothing_here(vm_base + p)) p += 64u; }
+#endif
                 const uint8_t* q = vm_base + p;
                 if (q[0x19] == 0xB7 && q[0x1B] == 0x34 && q[0x18] == 0 && q[0x1A] == 0 && q[6] == 0xA8 &&
                     be16(q + 0x1E) == kHudPitch && !hud) hud = p;   /* the HUD's "R2 + square" entry */

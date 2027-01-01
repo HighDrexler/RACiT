@@ -94,7 +94,10 @@ final class Store {
     }
 
     /** TITLE_ID from a PARAM.SFO, or null. */
-    static String titleId(File sfo) {
+    static String titleId(File sfo) { return sfoText(sfo, "TITLE_ID"); }
+
+    /** A text field of a PARAM.SFO (TITLE_ID, VERSION, ...), or null. */
+    static String sfoText(File sfo, String name) {
         try {
             byte[] d = readAll(sfo, 1 << 16);
             if (d.length < 20 || d[0] != 0 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F') return null;
@@ -105,7 +108,7 @@ final class Store {
                 int len = le32(d, e + 4), off = dataTab + le32(d, e + 12);
                 int k = ko; while (k < d.length && d[k] != 0) k++;
                 String key = new String(d, ko, k - ko, StandardCharsets.US_ASCII);
-                if (key.equals("TITLE_ID")) {
+                if (key.equals(name)) {
                     int z = off; while (z < off + len && z < d.length && d[z] != 0) z++;
                     return new String(d, off, z - off, StandardCharsets.US_ASCII);
                 }

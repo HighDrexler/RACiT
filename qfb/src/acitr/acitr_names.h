@@ -5,7 +5,7 @@
  * reaches this one only through src/acitr/acitr_bridge.c (ps3recomp/libs/video/rsx_acitr_route.h).
  *
  * Force-included (-include) into every file of src/acitr/ except acitr_bridge.c. Generated 2026-12-13 from
- * llvm-nm of the files built for Windows x64 and Android arm64. A name added to those files later shows up
+ * llvm-nm of the files built for Windows x64 and Android arm64; 2026-12-28 for the 0.6.1 renderer. A name added to those files later shows up
  * as a duplicate symbol (defined in both renderers) or as an undefined acitr-less name at link: add it here.
  *
  * Not renamed, shared with ToD's runtime: vm_base, ppu_vm_size, ppu_hle_inject_base (guest memory),
@@ -28,6 +28,7 @@
 #define g_racacit_present_pace acitr_g_racacit_present_pace
 #define g_racacit_thermal_period_us acitr_g_racacit_thermal_period_us
 #define g_rsx_depth_bpp acitr_g_rsx_depth_bpp
+#define g_rsx_depth_direct acitr_g_rsx_depth_direct
 #define g_rsx_fp_nonfinite_constants acitr_g_rsx_fp_nonfinite_constants
 #define g_rsx_gpu_wait_us acitr_g_rsx_gpu_wait_us
 #define g_rsx_last_reference acitr_g_rsx_last_reference
@@ -39,9 +40,14 @@
 #define g_rsx_res_scale acitr_g_rsx_res_scale
 #define g_rsx_shadow_scale acitr_g_rsx_shadow_scale
 #define g_rsx_tex_expand acitr_g_rsx_tex_expand
+#define g_rsx_vk_binds acitr_g_rsx_vk_binds
+#define g_rsx_vk_culls acitr_g_rsx_vk_culls
+#define g_rsx_vk_n acitr_g_rsx_vk_n
+#define g_rsx_vk_passes acitr_g_rsx_vk_passes
 #define g_rsx_vram_budget_mb acitr_g_rsx_vram_budget_mb
 #define g_rsx_vram_pressure acitr_g_rsx_vram_pressure
 #define g_rsx_vram_tight acitr_g_rsx_vram_tight
+#define g_rsx_walker_halts acitr_g_rsx_walker_halts
 #define g_rsx_ww_demand_pulls acitr_g_rsx_ww_demand_pulls
 #define g_rsx_ww_heap_polls acitr_g_rsx_ww_heap_polls
 #define g_rsx_ww_heap_us acitr_g_rsx_ww_heap_us
@@ -59,6 +65,7 @@
 #define ps3_tl acitr_ps3_tl
 #define ps3_yield acitr_ps3_yield
 #define racacit_few_cpus acitr_racacit_few_cpus
+#define racacit_helper_cores acitr_racacit_helper_cores
 #define racacit_place_helper acitr_racacit_place_helper
 #define racacit_spin_count acitr_racacit_spin_count
 #define rsx_android_in_background acitr_rsx_android_in_background
@@ -289,6 +296,9 @@
 #define rsx_ww_watched acitr_rsx_ww_watched
 #define rsx_ww_written_since acitr_rsx_ww_written_since
 #define touch_controls_active acitr_touch_controls_active
+#define touch_controls_aim acitr_touch_controls_aim
+#define touch_controls_set_look_stick acitr_touch_controls_set_look_stick
+#define touch_controls_sticks acitr_touch_controls_sticks
 #define touch_controls_event acitr_touch_controls_event
 #define touch_controls_layout acitr_touch_controls_layout
 #define touch_controls_opacity acitr_touch_controls_opacity

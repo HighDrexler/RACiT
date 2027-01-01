@@ -154,6 +154,8 @@ final class Importer {
         if (g == null) throw new IOException("No PS3_GAME folder in the folder you picked. Pick the folder that contains PS3_GAME.");
         p.update("Measuring your copy...", 0, 0);
         long total = measure(g.id, p);
+        /* StatFs below refuses a folder that is not there yet (tod/game, qfb/game on a new install; issue 228). */
+        if (!dest.isDirectory() && !dest.mkdirs()) throw new IOException("Could not create the game folder " + dest + ".");
         File target = new File(dest, "PS3_GAME.incoming");
         Store.deleteTree(target);   /* before measuring the free space: an earlier copy's leftovers */
         long free = new StatFs(dest.getPath()).getAvailableBytes();

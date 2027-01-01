@@ -42,6 +42,8 @@ final class GameIsoImport {
             bytes += entry.size; files.add(entry);
         }
         if (files.isEmpty()) throw new IOException("The image has no PS3_GAME files.");
+        /* Before measuring: a folder that is not there yet (tod/game on a new install) has 0 bytes free (issue 228). */
+        if (!base.isDirectory() && !base.mkdirs()) throw new IOException("Could not create the game folder " + base + ".");
         long free = base.getUsableSpace();
         if (bytes > free - (512L << 20)) throw new IOException("Not enough free space for a complete staged import: needs " + Store.size(bytes) + " plus 512 MB, available " + Store.size(free) + ".");
         final long total = bytes;

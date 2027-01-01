@@ -598,6 +598,36 @@ static void racacit_memlog(unsigned long long now_us)
 #endif
 
 extern "C" int cellGcm_fifo_pending(void);
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <sys/auxv.h>
+extern "C" int cellGcm_fifo_blocked(uint32_t* ea, uint32_t* seen);   /* cellGcmSys.c: the word the last drain stopped on */
+extern "C" unsigned long g_rsx_walker_halts;                         /* rsx_commands.c: in the [rsx-stats] line */
+/* A Crack in Time's racacit_walker_halt (its game/stubs.cpp, 0.2.0.56), RACACIT_WALKER_WFE (default on; 0 = off): the
+ * walker stopped on a word nobody has written yet -- a semaphore ACQUIRE's label, a park. FIFO work stays pending then,
+ * so the loop below neither spun nor slept: it drained again at once, over and over, at ~8 clock reads and a lock a
+ * round (58 % of this thread's samples, ~17 % of a core, Vendra's homeworld on the Thor, 2026-12-28). It halts on the
+ * word's line instead: any write to it ends the wait, as does the kernel's event stream within ~100 us, and a word that
+ * has changed already is not waited for. It halts again until the word has changed or <until> is there: every return from
+ * the kernel sets the core's event flag, and a round of the loop makes a system call, so one halt a round came back at
+ * once each time (8.5 million of them in one short run, the clock share unchanged at 58 %; 2026-12-29). */
+static void walker_halt(uint32_t ea, uint32_t seen, unsigned long long until)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("RACACIT_WALKER_WFE");
+        on = !(e && *e == '0') && (getauxval(AT_HWCAP) & (1ul << 2));   /* HWCAP_EVTSTRM */
+    }
+    if (!on || ea < 0x10000u) return;
+    const volatile uint32_t* const p = (const volatile uint32_t*)(vm_base + (ea & ~3u));
+    do {
+        uint32_t v;
+        __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"(p) : "memory");
+        if (__builtin_bswap32(v) != seen) { __asm__ volatile("clrex" ::: "memory"); return; }
+        __asm__ volatile("wfe" ::: "memory");
+        g_rsx_walker_halts++;
+    } while ((long long)(until - rt_now_us()) > 0);
+}
+#endif
 #ifdef __ANDROID__
 static void android_drain_startup_log();   /* android_host.inc */
 #endif
@@ -695,6 +725,18 @@ static DWORD WINAPI frame_clock(LPVOID)
                 else               Sleep(s_poll_ms);
             }
         }
+#if defined(__ANDROID__) && defined(__aarch64__)
+        /* Work, but the last drain stopped on a word nobody has written yet (walker_halt). Not within 150 us of the
+         * vblank beat, which this thread also keeps. */
+        else {
+            uint32_t bea_, bseen_;
+            if (cellGcm_fifo_blocked(&bea_, &bseen_)) {
+                const unsigned long long t_ = rt_now_us();
+                const long long left_ = (long long)(next_tick - t_) - 150;
+                if (left_ > 0) walker_halt(bea_, bseen_, t_ + (unsigned long long)(left_ < 200 ? left_ : 200));
+            }
+        }
+#endif
 #else
         Sleep(4);
 #endif

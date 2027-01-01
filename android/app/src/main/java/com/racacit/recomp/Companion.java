@@ -160,6 +160,8 @@ final class Companion implements DisplayManager.DisplayListener {
             pres = next;
             next.show();
             nativeActive(next.isShowing());
+            if (!preview && next.isShowing() && !"0".equals(store.setting("RACACIT_COMPANION_COVER", "1")))
+                CoverActivity.show(act, side == null ? CoverActivity.class : side == TodStore.QFB ? CoverActivity.Qfb.class : CoverActivity.Tod.class, d);   /* the app under the page stops drawing */
         } catch (WindowManager.InvalidDisplayException | SecurityException e) {
             nativeActive(false);
             pres = null; view = null;
@@ -171,6 +173,7 @@ final class Companion implements DisplayManager.DisplayListener {
         Presentation previous = pres;
         pres = null; view = null;
         if (previous != null) previous.dismiss();
+        if (!preview) CoverActivity.hide();
     }
 
     @Override public void onDisplayAdded(int id) { show(); }

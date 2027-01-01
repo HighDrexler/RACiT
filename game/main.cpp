@@ -1415,6 +1415,8 @@ extern "C" { extern volatile int g_racacit_fibers_live; extern volatile unsigned
 extern "C" { extern volatile unsigned long g_racacit_fiber_k[3][9]; }   /* spu_drain.c: the same by job (v113-android.44) */
 /* 0.2.0.13 "[collwait]": stubs.cpp's split of the main thread's waits; spu_drain.c's main-thread fiber
  * runs by kind and the slices the lanes ran. */
+extern "C" { extern unsigned long g_spu_coh_writes, g_ppu_coh_stores; }   /* spu_coherency.c: writes into lines an SPU has reserved, and the PPU's of them */
+extern "C" { extern volatile unsigned long long g_racacit_mainwake[3][2]; extern unsigned long g_racacit_ll_sleeps; }   /* spu_drain.c: the main thread's wakes and their cost */
 extern "C" { extern volatile unsigned long long g_racacit_wake[3][4][2]; }   /* spu_drain.c: how the main thread's fiber resumes were woken */
 extern "C" { extern volatile unsigned long long g_racacit_waker[2][7], g_racacit_waker_guid[8][2]; }   /* spu_drain.c: who broke their reservations */
 extern "C" { extern volatile unsigned long long g_racacit_cw[2][9], g_racacit_cw_run[3], g_racacit_lanerun[3][7];
@@ -1714,7 +1716,7 @@ static void* racacit_sched_thread(void*)
         struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b);
         const double secs = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
         a = b;
-        char msg[2200]; int o = snprintf(msg, sizeof msg, "[sched] %.0f s, ms a second on a core / waiting for one (nice):", secs);
+        char msg[2700]; int o = snprintf(msg, sizeof msg, "[sched] %.0f s, ms a second on a core / waiting for one (nice):", secs);
         const int n = __atomic_load_n(&s_sched_n, __ATOMIC_ACQUIRE);
         int shown = 0;
         for (int i = 0; i < n && i < 16 && o < (int)sizeof msg - 64; i++) {
@@ -1814,6 +1816,22 @@ static void* racacit_sched_thread(void*)
               o += snprintf(msg + o, sizeof msg - o, " | lane waits: %.0f/s ended by a write, %.0f/s ran out, %u jobs found without a wake",
                             (double)(np[0] - np0[0]) / secs, (double)(np[1] - np0[1]) / secs, np[2] - np0[2]);
           for (int k = 0; k < 3; k++) np0[k] = np[k]; }
+        /* 2026-12-29: whom the main thread wakes, and its time in those calls */
+        { static unsigned long long mw0[3][2]; unsigned long long mw[3][2];
+          for (int k = 0; k < 3; k++) for (int i = 0; i < 2; i++) mw[k][i] = __atomic_load_n(&g_racacit_mainwake[k][i], __ATOMIC_RELAXED);
+          const double ms = (double)racacit_lane_ticks(1000) * secs;
+          if (secs > 0 && o < (int)sizeof msg - 170)
+              o += snprintf(msg + o, sizeof msg - o, " | main thread wakes: collision lanes %.0f/s %.1f ms/s, other lanes %.0f/s %.1f ms/s, line lock %.0f/s %.1f ms/s",
+                            (double)(mw[0][0] - mw0[0][0]) / secs, (double)(mw[0][1] - mw0[0][1]) / ms,
+                            (double)(mw[1][0] - mw0[1][0]) / secs, (double)(mw[1][1] - mw0[1][1]) / ms,
+                            (double)(mw[2][0] - mw0[2][0]) / secs, (double)(mw[2][1] - mw0[2][1]) / ms);
+          for (int k = 0; k < 3; k++) for (int i = 0; i < 2; i++) mw0[k][i] = mw[k][i];
+          static unsigned long cw0, cp0; const unsigned long cw = g_spu_coh_writes, cp = g_ppu_coh_stores;
+          if (secs > 0 && o < (int)sizeof msg - 110)
+              o += snprintf(msg + o, sizeof msg - o, " | writes into SPU-reserved lines: PPU %.0f/s, SPU %.0f/s", (double)(cp - cp0) / secs, (double)((cw - cw0) - (cp - cp0)) / secs);
+          static unsigned long ls0; const unsigned long ls = __atomic_load_n(&g_racacit_ll_sleeps, __ATOMIC_RELAXED);
+          if (secs > 0 && o < (int)sizeof msg - 60) o += snprintf(msg + o, sizeof msg - o, ", lock sleeps %.0f/s", (double)(ls - ls0) / secs);
+          cw0 = cw; cp0 = cp; ls0 = ls; }
         /* 0.6.0: the game's lwcond waits (runtime/ppu/lwc_quiet.h): ended by a signal or timeout, and looks that no
          * signal asked for (5,000 a second before RACACIT_LWC_QUIET). */
         { extern volatile unsigned long g_racacit_lwc_n[2];

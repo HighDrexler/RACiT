@@ -284,7 +284,7 @@ public final class LauncherActivity extends Activity {
                 + "Nothing is downloaded or installed without your OK, and Android asks again before installing.",
                 "1:On", "0:Off"),
         new Def("Controls", "RACACIT_TOUCH_FIRE", "Fire and aim button", "1",
-                "A crosshair button by your right thumb: hold it to fire, and slide the same thumb to turn the camera while you shoot.",
+                "A crosshair button by your right thumb: hold it to fire, and push the same thumb to one side, like a stick, to keep turning the camera while you shoot.",
                 "1:Shown", "0:Hidden"),
         new Def("Controls", "RACACIT_TOUCH_DPAD", "D-pad", "1",
                 "The on-screen d-pad (weapon and gadget shortcuts).", "1:Shown", "0:Hidden"),
@@ -451,7 +451,7 @@ public final class LauncherActivity extends Activity {
             showGuide(0);
         } else showHome();
         if (b == null) takeRelaunch(getIntent());
-        if (b == null && "nexus".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GAME, null))) openNexus();
+        if (b == null && !takePlay(getIntent()) && "nexus".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_GAME, null))) openNexus();
         if (!busy) new Thread(() -> {
             Importer.cleanupInterruptedCopy(store.base, () -> busy);
             Importer.cleanupInterruptedCopy(todStore.gameDir(), () -> busy);
@@ -1006,7 +1006,7 @@ public final class LauncherActivity extends Activity {
         top.addView(what);
         col.addView(top);
 
-        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Import your game first", this::play);
+        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Import your game first", this::pressPlay);
         play.accent = ok;
         play.glyph = glyph(GlyphCore.START);
         play.setLayoutParams(rowParams(84));
@@ -1055,6 +1055,7 @@ public final class LauncherActivity extends Activity {
                 tile("Mods", nm == 0 ? "None on" : nm + " on", this::showMods)));
         heading(info, "More");
         info.addView(tiles(
+                shortcutTile(),
                 tile("Help", "Tips, problems", () -> showHelp(0)),
                 ok ? tile("Diagnostics", store.debugFlag().exists() ? "Logging on" : "Logs", this::showLogs)
                    : tile("Setup guide", "Step by step", () -> showGuide(0)),
@@ -1094,7 +1095,7 @@ public final class LauncherActivity extends Activity {
     private void play() {
         if (todGame) { todPlay(); return; }
         String st = store.gameStatus();
-        if (!st.equals("ok")) { toast("Game not ready", st + "\n\nUse Import game first."); return; }
+        if (!st.equals("ok")) { fromShortcut = false; toast("Game not ready", st + "\n\nUse Import game first."); return; }
         long now = System.currentTimeMillis();
         if (busy || now - lastPlay < 3000) return;
         lastPlay = now;
@@ -1237,8 +1238,7 @@ public final class LauncherActivity extends Activity {
                  * a frontend opened this launcher on the second screen, so the
                  * companion gets the other one. Its own task (taskAffinity) lets
                  * it sit on a different screen from the launcher. */
-                startActivity(new Intent(this, RecompActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+                openGame(RecompActivity.class);
             });
         }).start();
     }
@@ -1333,7 +1333,7 @@ public final class LauncherActivity extends Activity {
     private void finishGuide(boolean play) {
         try { setupFlag().createNewFile(); } catch (Exception ignored) { }
         showHome();
-        if (play) play();
+        if (play) pressPlay();
     }
 
     /* ---- import ------------------------------------------------------------- */
@@ -2377,8 +2377,11 @@ public final class LauncherActivity extends Activity {
     }
 
     /** Into the Nexus has its own pages (com.racacit.nexus, scripts/import_nexus.py) over this launcher. */
-    private void openNexus() {
-        startActivity(new Intent(this, com.racacit.nexus.LauncherActivity.class));
+    private void openNexus() { openNexus(false); }
+    private void openNexus(boolean play) {
+        Intent i = new Intent(this, com.racacit.nexus.LauncherActivity.class);
+        if (play) i.putExtra(Shortcuts.EXTRA_PLAY, "nexus");
+        startActivity(i);
         overridePendingTransition(0, 0);
     }
 
@@ -2489,6 +2492,7 @@ public final class LauncherActivity extends Activity {
     private void takeRelaunch(Intent i) {
         if (i == null || !i.getBooleanExtra(TodActivity.EXTRA_TOD_RELAUNCH, false)) return;
         i.removeExtra(TodActivity.EXTRA_TOD_RELAUNCH);
+        fromShortcut = i.getBooleanExtra(Shortcuts.EXTRA_FROM_SHORTCUT, false);
         if (!todGame || tod != todStore) switchGame("tod");
         waitGone(":tod", this::todLaunch);
     }
@@ -2498,7 +2502,68 @@ public final class LauncherActivity extends Activity {
         setIntent(i);
         String g = i.getStringExtra("game");   /* back from Into the Nexus's pages: that game, or "" = the one shown here */
         if (g != null) { i.removeExtra("game"); switchGame(g.isEmpty() ? gameKey() : g); return; }
-        takeRelaunch(i);
+        if (!takePlay(i)) takeRelaunch(i);
+    }
+
+    /* ---- shortcuts (Shortcuts.java) ------------------------------------------------------------------- */
+
+    private boolean fromShortcut;   /* the start under way came from a game's shortcut: the launcher closes once the game is up */
+
+    /** A game's shortcut: that game, started as Play starts it. False: this intent is not one. */
+    private boolean takePlay(Intent i) {
+        String g = i == null ? null : i.getStringExtra(Shortcuts.EXTRA_PLAY);
+        if (g == null || !java.util.Arrays.asList(GAMES).contains(g)) return false;
+        i.removeExtra(Shortcuts.EXTRA_PLAY);
+        if ((i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false;   /* reopened from Recents, not from the shortcut */
+        updateChecked = true;   /* no update question over a game that is starting; the next plain start asks */
+        if (busy) return true;  /* an import or another start: its page is on screen */
+        closeDialog();
+        if (g.equals("nexus")) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_GAME, g).apply();
+            openNexus(true);
+            return true;
+        }
+        if (!g.equals(gameKey())) switchGame(g); else showHome();
+        if (gamePid(todGame ? ":" + g : ":game") >= 0
+                && Shortcuts.resume(this, !todGame ? RecompActivity.class : tod.spec == TodStore.QFB ? QfbActivity.class : TodActivity.class)) {
+            Shortcuts.closeLauncher(this);
+            return true;
+        }
+        fromShortcut = true;
+        lastPlay = 0;
+        play();
+        return true;
+    }
+
+    /** Play on a page of the launcher: it stays open behind the game (a shortcut's start may have been cancelled before). */
+    private void pressPlay() { fromShortcut = false; play(); }
+
+    /** Starts the game's screen on the main display; a shortcut's launcher then closes. */
+    private void openGame(Class<?> game) {
+        final boolean shortcut = fromShortcut;
+        fromShortcut = false;
+        startActivity(new Intent(this, game).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(Shortcuts.EXTRA_FROM_SHORTCUT, shortcut),
+                android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+        if (shortcut) Shortcuts.closeLauncher(this);
+    }
+
+    private Acit.Button shortcutTile() { return tile("Shortcut", "Add to home screen", this::askShortcut); }
+
+    private void askShortcut() {
+        final boolean t = todGame;
+        final TodStore game = tod;
+        final String key = gameKey(), name = GAME_NAMES[gameIndex()];
+        if (!(t ? game.gameStatus() : store.gameStatus()).equals("ok")) { toast("Add shortcut", "Set up " + name + " first."); return; }
+        dialog("Add shortcut", "A shortcut to " + name + " on your home screen starts the game without stopping here. It always uses the settings, "
+                        + "mods and saves you have in this launcher, also after you change them.",
+                new String[] { "Add it", "Cancel" }, new Runnable[] { () -> new Thread(() -> {
+                    final Bitmap icon = Shortcuts.icon(key, t ? game.keyArt(1080) : Art.keyArt(store, 1080));
+                    ui.post(() -> {
+                        if (gone()) return;
+                        String no = Shortcuts.add(this, key, name, icon);
+                        if (no != null) toast("Add shortcut", no);
+                    });
+                }, "launcher-shortcut").start(), null });
     }
 
     private void showTodHome() {
@@ -2538,7 +2603,7 @@ public final class LauncherActivity extends Activity {
         top.addView(what);
         col.addView(top);
 
-        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Set up your game first", this::todPlay);
+        Acit.Button play = button("Play", ok ? "Your saves are backed up first" : "Set up your game first", this::pressPlay);
         play.accent = ok;
         play.glyph = glyph(GlyphCore.START);
         play.setLayoutParams(rowParams(84));
@@ -2573,6 +2638,7 @@ public final class LauncherActivity extends Activity {
                 tile("Game files", ok ? "Re-import, EBOOT.elf" : "Start here", this::showTodImport)));
         heading(info, "More");
         info.addView(tiles(
+                shortcutTile(),
                 tile("Diagnostics", store.debugFlag().exists() ? "Logging on" : "Logs", this::showTodLogs),
                 tile("Credits", "Who made this port", this::showTodCredits),
                 tile("Update app", "Check, install", this::showUpdate),
@@ -2583,7 +2649,7 @@ public final class LauncherActivity extends Activity {
 
     private void todPlay() {
         String st = tod.gameStatus();
-        if (!st.equals("ok")) { toast("Game not ready", st + "\n\nUse Game files first."); return; }
+        if (!st.equals("ok")) { fromShortcut = false; toast("Game not ready", st + "\n\nUse Game files first."); return; }
         long now = System.currentTimeMillis();
         if (busy || now - lastPlay < 3000) return;
         lastPlay = now;
@@ -2603,12 +2669,14 @@ public final class LauncherActivity extends Activity {
                 return;
             }
             try { Store.writeText(tod.lastPlay(), Long.toString(System.currentTimeMillis())); } catch (Exception ignored) { }
+            final boolean converts = tod.convertsFirst();
             ui.post(() -> {
                 busy = false;
                 if (gone()) return;
+                if (converts) android.widget.Toast.makeText(getApplicationContext(), "First start with this disc version: some of its files are converted now. "
+                        + "The screen stays black for a while.", android.widget.Toast.LENGTH_LONG).show();
                 /* on the main screen (the Thor's top one), its own task: the companion gets the other screen */
-                startActivity(new Intent(this, tod.spec == TodStore.QFB ? QfbActivity.class : TodActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle());
+                openGame(tod.spec == TodStore.QFB ? QfbActivity.class : TodActivity.class);
             });
         }).start();
     }
@@ -2632,7 +2700,7 @@ public final class LauncherActivity extends Activity {
                 + tod.spec.titleId + "): its folder, the one with PARAM.SFO and USRDIR (or a folder that contains PS3_GAME). Then its "
                 + "decrypted EBOOT.elf, unless it is in USRDIR already; either can come first. Nothing from the game is included in this app.", Acit.TEXT);
         else infoLine(info, "What to pick", "Your own decrypted dump of " + tod.spec.fullName + ", " + tod.spec.release + " ("
-                + tod.spec.titleId + "): the folder that contains PS3_GAME, or a .iso. Then its decrypted EBOOT.elf (version 1.00), "
+                + tod.spec.titleId + "): the folder that contains PS3_GAME, or a .iso. Then its decrypted EBOOT.elf (disc version 01.00 or 02.00), "
                 + "unless it is in PS3_GAME/USRDIR already; either can come first. Nothing from the game is included in this app.", Acit.TEXT);
         infoLine(info, "Copy into the app", "Safest; needs as much free space as the game takes, and a few minutes.", DIM);
         infoLine(info, "Use where it is", "No copy, but needs \"All files access\" for this app.", DIM);
@@ -2753,10 +2821,10 @@ public final class LauncherActivity extends Activity {
                     busy = false;
                     if (gone()) { candidate.close(); return; }
                     pendingEboot = candidate;
-                    if (tod.spec.elfSha256.equals(candidate.sha256)) installTodEboot(candidate);
+                    if (tod.spec.plays(candidate.sha256)) installTodEboot(candidate);
                     else {
                         dialog("Check this EBOOT.elf", "This is a PS3 program, but not the decrypted " + tod.spec.release + " " + tod.spec.titleId
-                                + (tod.spec.psn ? "" : " version 1.00") + " EBOOT.elf this port was made from. Another region or an updated program will not run.\n\nSHA-256: " + candidate.sha256,
+                                + (tod.spec.psn ? "" : " version 01.00 or 02.00") + " EBOOT.elf this port was made from. Another region or an updated program will not run.\n\nSHA-256: " + candidate.sha256,
                                 new String[] { "Cancel", "Use this file" }, new Runnable[] { this::discardEboot, () -> installTodEboot(candidate) });
                         back = () -> { closeDialog(); discardEboot(); };
                     }
@@ -3588,7 +3656,7 @@ public final class LauncherActivity extends Activity {
             case KeyEvent.KEYCODE_BUTTON_B: if (back != null) back.run(); break;
             case KeyEvent.KEYCODE_BUTTON_L1: if (prevTab != null) prevTab.run(); break;
             case KeyEvent.KEYCODE_BUTTON_R1: if (nextTab != null) nextTab.run(); break;
-            case KeyEvent.KEYCODE_BUTTON_START: if (back == null && guideStep < 0) play(); break;
+            case KeyEvent.KEYCODE_BUTTON_START: if (back == null && guideStep < 0) pressPlay(); break;
             case KeyEvent.KEYCODE_BUTTON_SELECT: if (!busy && modal == null) showHelp(0); break;
             case KeyEvent.KEYCODE_BUTTON_Y: { View f = getCurrentFocus(); if (modal == null && f instanceof SettingRow) ((SettingRow) f).explain(); break; }
         }

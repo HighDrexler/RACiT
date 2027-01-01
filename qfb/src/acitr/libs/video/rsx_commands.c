@@ -447,21 +447,31 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
  * unanswerable from the log -- and a capped count reads exactly like a stall. */
 extern u32 cellGcm_flip_request_count(void);
 static volatile unsigned long long s_st_draws, s_st_flips, s_st_clears, s_st_methods;
+/* RACiT Android: running totals the Vulkan backend's draw path adds to (its thread only): pipeline binds,
+ * render passes begun, cull/front-face sets (RACACIT_DYN_CULL). At the end of the line, so the scripts
+ * that read it still match. */
+unsigned long g_rsx_vk_binds, g_rsx_vk_passes, g_rsx_vk_culls;
+/* 0.2.0.56: ...draws, vertex and index buffer binds, descriptor set binds, draws with everything but their
+ * vertices and indices as the draw before, those of them with its base vertex too */
+unsigned long g_rsx_vk_n[5];
+unsigned long g_rsx_walker_halts;   /* 0.2.0.56: times the walker halted on a word it had to wait for (stubs.cpp) */
 static void rsx_stats_tick(void)
 {
     /* GetTickCount64 is a memory read; time() per 1024 methods was 2% of the
      * render thread in a draw-heavy level. */
     static unsigned long long s_t0;
-    if ((s_st_methods & 1023) != 0) return;
+    if ((s_st_methods & 8191) != 0) return;     /* 0.2.0.56: per 8192 (not a memory read on Linux: ~340 a frame in a city) */
     const unsigned long long now = GetTickCount64() / 1000ull;
     if (!s_t0) { s_t0 = now; return; }
     if (now - s_t0 < 5) return;
     s_t0 = now;
     extern volatile unsigned long g_eng_tex_uploads, g_eng_tex_upload_bytes;
     extern unsigned long long ps3_qpc_us(void);
-    fprintf(stderr, "[rsx-stats] methods=%llu draws=%llu flips=%llu gcmflips=%u clears=%llu texups=%lu texMB=%lu us=%llu\n",
+    fprintf(stderr, "[rsx-stats] methods=%llu draws=%llu flips=%llu gcmflips=%u clears=%llu texups=%lu texMB=%lu us=%llu binds=%lu passes=%lu culls=%lu gpudraws=%lu bufbinds=%lu setbinds=%lu samestate=%lu samebase=%lu halts=%lu\n",
             s_st_methods, s_st_draws, s_st_flips, cellGcm_flip_request_count(), s_st_clears,
-            g_eng_tex_uploads, g_eng_tex_upload_bytes >> 20, ps3_qpc_us());
+            g_eng_tex_uploads, g_eng_tex_upload_bytes >> 20, ps3_qpc_us(),
+            g_rsx_vk_binds, g_rsx_vk_passes, g_rsx_vk_culls,
+            g_rsx_vk_n[0], g_rsx_vk_n[1], g_rsx_vk_n[2], g_rsx_vk_n[3], g_rsx_vk_n[4], g_rsx_walker_halts);
 }
 
 /* The bookkeeping rsx_process_method does for every method, alone: what a
@@ -470,8 +480,8 @@ static void rsx_stats_tick(void)
 void rsx_stats_add(u32 methods, u32 draws, u32 clears)
 {
     s_st_methods += methods; s_st_draws += draws; s_st_clears += clears;
-    if (((s_st_methods - methods) >> 10) != (s_st_methods >> 10)) {   /* crossed a 1024 boundary */
-        const u64 keep = s_st_methods; s_st_methods &= ~(u64)1023; rsx_stats_tick(); s_st_methods = keep;
+    if (((s_st_methods - methods) >> 13) != (s_st_methods >> 13)) {   /* crossed an 8192 boundary */
+        const u64 keep = s_st_methods; s_st_methods &= ~(u64)8191; rsx_stats_tick(); s_st_methods = keep;
     }
 }
 

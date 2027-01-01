@@ -48,6 +48,19 @@
  *              a core, the game finished 98-130 of the 187.5 sound blocks a second and the late writer stretched the
  *              sound 69-97 % of the time. The step line gives "stretched %" and "finished blocks/s" for each setting.
  *
+ * 2048  HALT       (2026-12-28, default) the main thread's waits for SPU jobs halt its core (WFE) on the cache line the answer is
+ *              written to instead of asking for it some ten million times a second: a third of the main thread's time was
+ *              reading the clock in these waits, at full power on the fastest core, next to the SPU lanes it waits for. Any
+ *              write to the line ends the halt at once, the kernel's event stream after ~100 us in any case. The thread
+ *              still counts as running (its core stays its own and at speed), so its CPU share does not change: compare
+ *              cycles (simpleperf stat -e cpu-cycles) and heat. "[perf-ab] halts" counts them.
+ *
+ * 4096  LONG       (2026-12-28) LEND only at the places whose waits last TOD_LEND_LONG (900) us or more on average. A lend moves
+ *              two threads there and back: 0.2-0.3 ms of the main thread's time, for a job that then runs about a third
+ *              faster, so a wait of half a millisecond costs more than it gives.
+ * 8192  NAP        (testing) the main thread is not moved: it sleeps TOD_LEND_NAP (40) us at a time on the fastest core while the
+ *              lane runs there.
+ *
  * TOD_CPU_HIDE=<mask> (testing): those cores count as absent and no game thread runs on them, so another phone's layout can
  * be tried on this one (on the Thor, 0x40 = 1 fast + 3 mid + 3 small).
  *
@@ -68,6 +81,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -84,13 +98,16 @@ void audio_lw_totals(unsigned long long* stretched, unsigned long long* steps, u
 }
 
 enum { P_PLACE = 1, P_HELP = 2, P_RAW = 4, P_PACE = 8, P_LEND = 16, P_PIN = 32, P_SPILL = 64, P_RAWLITTLE = 128, P_PRIO = 256,
-       P_LIGHT = 512, P_AUDIO = 1024 };
+       P_LIGHT = 512, P_AUDIO = 1024, P_HALT = 2048, P_LONG = 4096, P_NAP = 8192 };
 static int s_prio_lane = -4, s_prio_other = 0;   /* PRIO: TOD_PRIO_LANE / TOD_PRIO_OTHER */
 static int s_prio_audio = -4, s_audio_was;       /* AUDIO: TOD_PRIO_AUDIO; the bit was on in an earlier sweep */
 /* The Thor, 15/12, Metropolis start, all in one run (5 s steps, six rounds): 0 = 27.1 fps, 1 = 35.3, 11 = 34.4, 27 = 35.4,
  * 43 = 34.8, 15 = 32.7 (the long spin takes mid-core time the job lanes need: off). Sound gaps in 5 s: 9 without PACE, 4 with
  * only PLACE, none with PACE. */
-static const int kDefaultBits = P_PLACE | P_HELP | P_PACE | P_LEND | P_LIGHT | P_AUDIO;
+/* LONG on: Quest for Booty's large fight on the Thor, 2026-12-28 (runs/p_qfbab, one run, 8 s steps taken in turn, heat rising): 1563 = 43.4,
+ * 39.7, 39.6, 44.0 fps; + HALT 52.9, 45.1, 42.1; + LONG 45.4, 45.5, 48.0, 48.0; + NAP 46.2, 43.3, 37.7, 39.8. HALT and LONG together: not
+ * measured. TOD_PERF = 1563 in qfb.ini: as before. (Tools of Destruction: no gain from any of them.) */
+static const int kDefaultBits = P_PLACE | P_HELP | P_PACE | P_LEND | P_LIGHT | P_AUDIO | P_LONG;
 
 static cpu_set_t s_all, s_fast, s_mid, s_little, s_one;   /* every core, the fast ones, those without the fastest, the small ones, the fastest */
 static int s_top = -1, s_can_place, s_can_place3, s_have_little, s_few;
@@ -156,6 +173,16 @@ static void sets_init(void)
            s_hide ? ", some hidden by TOD_CPU_HIDE" : "", s_top,
            s_can_place ? ", which the main thread can have to itself" : s_can_place3 ? ", which the main thread can have to itself (three mid cores for the rest)" :
            s_few ? " (the main thread on the fast ones, the rest anywhere)" : "");
+}
+
+/* A pipeline-build thread of the renderer (src/acitr/acitr_bridge.c): the mid cores alone while a draw waits for its work, else
+ * every core but the fastest. Sets the sweep below leaves as they are. */
+extern "C" void tod_helper_cores(int tid, int fast)
+{
+    if (!s_can_place && !s_can_place3) return;
+    cpu_set_t set = s_mid;
+    if (!fast && s_have_little) CPU_OR(&set, &s_mid, &s_little);
+    set_aff(tid, &set);
 }
 
 /* the main thread's waits (below) */
@@ -228,7 +255,8 @@ static void sweep(int bits)
     if (!d) return;
     const long self = (long)gettid();
     /* a wait that never ended (the game left the loop another way) must not leave the main thread on the small cores */
-    { const uint64_t t0 = s_t0; if (s_main_off && (!t0 || ticks() - t0 > s_tps / 4)) set_aff(s_main_tid, main_set()); }
+    { const uint64_t t0 = s_t0; if (s_main_off && (!t0 || ticks() - t0 > s_tps / 4)) set_aff(s_main_tid, main_set());
+      if (const long l = s_lent_tid) if (!t0 || ticks() - t0 > s_tps / 4) { cpu_set_t o; others_set(&o); set_aff(l, &o); } }
     while (struct dirent* e = readdir(d)) {
         const long tid = atol(e->d_name);
         if (tid <= 0 || tid == s_main_tid || tid == self || tid == s_lent_tid) continue;
@@ -275,10 +303,12 @@ static void sweep(int bits)
  * that is, is learnt: the module on a lane at the moment a wait of the same place ended. */
 struct Site {
     uint32_t lr; unsigned n, lent; uint64_t sum;
+    uint64_t mean;              /* LONG: of the last waits (1/16 each), in ticks */
     unsigned ends; struct { int job; unsigned n; } hit[10];
 };
 static Site s_sites[24];
 static unsigned s_lend_n; static uint64_t s_lend_cost;
+static uint64_t s_lend_long = 900; static long s_nap_us = 40;   /* TOD_LEND_LONG, TOD_LEND_NAP */
 
 static Site* site_of(uint32_t lr)
 {
@@ -322,12 +352,25 @@ static void lend_try(const Site* s)
     }
     if (best < 0) return;
     const uint64_t a = ticks();
-    if (!s_main_off) { set_aff(0, &s_little); s_main_off = 1; }
+    if (!s_main_off && !(s_bits & P_NAP)) { set_aff(0, &s_little); s_main_off = 1; }
     s_lent = best; s_lent_tid = g_spurs_lane_tid[best];
     set_aff(g_spurs_lane_tid[best], &s_one);
     s_lends++; s_lend_n++;
     s_lend_cost += ticks() - a;
 }
+/* HALT. halt_arm watches the line of p (load exclusive), halt_now stops the core until that line is written, an interrupt
+ * comes or the event stream ticks. The answer has to be looked at in between: a write before halt_arm is seen by that look, one
+ * after it ends the halt. HWCAP_EVTSTRM: without the event stream nothing would bound the halt but the next interrupt. */
+static bool s_halt_ok = (getauxval(AT_HWCAP) & (1ul << 2)) != 0;
+static unsigned s_halts;
+static inline bool halt_on(void) { return s_halt_ok && (s_bits & P_HALT) && (s_lent < 0 || s_main_off); }   /* (not on the core the lane was lent) */
+static inline void halt_arm(const void* p)
+{
+    uint32_t v;
+    __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"((uintptr_t)p & ~(uintptr_t)3) : "memory");
+}
+static inline void halt_off(void) { __asm__ volatile("clrex" ::: "memory"); }
+static inline void halt_now(void) { __asm__ volatile("wfe" ::: "memory"); s_halts++; }
 static bool claim_main(ppu_context* ctx)
 {
     static __thread int t_main = -1;
@@ -339,19 +382,25 @@ static void wait_tick(uint32_t site)
 {
     const uint64_t t = ticks();
     if (!s_t0 || site != s_site) {
-        if (s_main_off) lend_end();
+        if (s_main_off || s_lent >= 0) lend_end();
         s_t0 = t; s_site = site; s_polls = 0; s_lends = 0; s_checked = 0;
         return;
     }
     s_polls++;
     if (!s_checked || !(s_bits & P_LEND) || !s_have_little) return;   /* (LEND is off where placement is not allowed: place_mask) */
-    if (s_lent >= 0 && (s_polls & 7) == 0) {
+    const bool often = halt_on();      /* a halt between two looks: every one of them, not one in eight */
+    if (s_lent >= 0 && (often || !s_main_off || (s_polls & 7) == 0)) {
         int running = 0; const int job = spurs_lane_job(s_lent, &running);
         if (!running || hit_pct(site_of(site), job) < 40) lane_back();
+        else if (!s_main_off) {   /* NAP */
+            static bool s_slack; if (!s_slack) { s_slack = true; prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0); }
+            const struct timespec d = { 0, s_nap_us * 1000 };
+            clock_nanosleep(CLOCK_MONOTONIC, 0, &d, nullptr);
+        }
     }
-    if (s_lent < 0 && s_lends < 3 && t - s_t0 > s_lend_after * s_tps / 1000000u && (s_polls & 7) == 1) {
+    if (s_lent < 0 && s_lends < 3 && t - s_t0 > s_lend_after * s_tps / 1000000u && (often || (s_polls & 7) == 1)) {
         Site* s = site_of(site);
-        if (s) { lend_try(s); if (s_lent >= 0) s->lent++; }
+        if (s && !((s_bits & P_LONG) && s->mean < s_lend_long * s_tps / 1000000u)) { lend_try(s); if (s_lent >= 0) s->lent++; }
     }
 }
 static void wait_done(void)
@@ -360,6 +409,7 @@ static void wait_done(void)
     s_t0 = 0;
     if (Site* s = site_of(s_site)) {
         s->n++; s->sum += d;
+        s->mean += (d >> 4) - (s->mean >> 4);
         if (s->ends >= 4096) { s->ends /= 2; for (auto& h : s->hit) h.n /= 2; }
         s->ends++;
         int seen[6], ns = 0;
@@ -377,7 +427,7 @@ static void wait_done(void)
             if (!done) { s->hit[low].job = job; s->hit[low].n = 1; }
         }
     }
-    if (s_main_off) lend_end();
+    if (s_main_off || s_lent >= 0) lend_end();
 }
 
 void QFB_FN_JOB_TICK_LIFTED(ppu_context* ctx);
@@ -387,13 +437,20 @@ void QFB_FN_JOB_TICK(ppu_context* ctx)
     if (s_wait_on && (ctx == s_main_ctx || (!s_main_ctx && claim_main(ctx)))) wait_tick((uint32_t)ctx->lr);
     QFB_FN_JOB_TICK_LIFTED(ctx);
 }
+/* r3 -> [r3 + 4] = the job queue's header; "done" is decided by its halfwords at 0x10..0x1F (the lanes' tags), all in one
+ * line, which the lane that ends the job writes. Halted only from the second look of a wait on, with nothing but a tick
+ * between the looks and the same header both times, so no other work of the loop is held up. */
+static uint32_t s_halt_q; static unsigned s_halt_polls;
 void QFB_FN_JOB_DONE(ppu_context* ctx)
 {
+    if (!(s_t0 && ctx == s_main_ctx)) { QFB_FN_JOB_DONE_LIFTED(ctx); return; }
+    const uint32_t q = halt_on() ? vm_read32((uint32_t)ctx->gpr[3] + 4u) : 0;
+    const bool arm = q >= 0x10000u && s_checked && q == s_halt_q && s_polls == s_halt_polls + 1u;
+    s_halt_q = q; s_halt_polls = s_polls;
+    if (arm) halt_arm(vm_base + q + 0x10u);
     QFB_FN_JOB_DONE_LIFTED(ctx);
-    if (s_t0 && ctx == s_main_ctx) {
-        if (ctx->gpr[3] & 0xFF) wait_done();
-        else s_checked = 1;
-    }
+    if (ctx->gpr[3] & 0xFF) { if (arm) halt_off(); wait_done(); }
+    else { s_checked = 1; if (arm) halt_now(); }
 }
 
 /* ---- RACiT Android 0.3.39: the main thread's two long job waits (US only) ------------------------------------------
@@ -442,7 +499,7 @@ static bool lw_period_on(void)
 }
 /* The wait: the status polled with a spin hint, the tick's bookkeeping every 16 polls (it lends once the wait is older than
  * TOD_LEND_US and a lane runs the job this site has ended on before), wait_done at the end (figures, learning, core back). */
-template <class Done> static void long_wait(int which, uint32_t site, Done done)
+template <class Done> static void long_wait(int which, uint32_t site, const void* word, Done done)
 {
     const bool lend = lw_period_on();
     s_t0 = 0;
@@ -452,7 +509,10 @@ template <class Done> static void long_wait(int which, uint32_t site, Done done)
     bool ok = false;
     for (;;) {
         for (int i = 0; i < 16; i++) {
-            if (done()) { ok = true; break; }
+            const bool h = halt_on();
+            if (h) halt_arm(word);
+            if (done()) { if (h) halt_off(); ok = true; break; }
+            if (h) { halt_now(); break; }      /* up to ~100 us have gone by: the tick next */
             __asm__ volatile("yield" ::: "memory");
         }
         if (ok || ticks() - t0 > cap) break;
@@ -465,7 +525,7 @@ template <class Done> static void long_wait(int which, uint32_t site, Done done)
         wait_done();
     } else {                               /* 2 s: the lifted function takes over (and reports it) */
         s_t0 = 0;
-        if (s_main_off) lend_end();
+        if (s_main_off || s_lent >= 0) lend_end();
     }
 }
 static inline bool lw_main(ppu_context* ctx)
@@ -479,7 +539,7 @@ void func_004FA508(ppu_context* ctx)
     const uint32_t ea = (uint32_t)ctx->gpr[3];
     if (ea && vm_read8(ea) != 4 && lw_main(ctx)) {
         const uint8_t* b = vm_base + ea;
-        long_wait(0, 0x004FA509u, [b] { return __atomic_load_n(b, __ATOMIC_ACQUIRE) == 4; });
+        long_wait(0, 0x004FA509u, b, [b] { return __atomic_load_n(b, __ATOMIC_ACQUIRE) == 4; });
     }
     func_004FA508_lifted(ctx);
 }
@@ -496,7 +556,7 @@ void func_004A8DF0(ppu_context* ctx)
         const uint32_t w = vm_read32(ea);
         if (w != 0 && w != 3 && w != 4 && !(ea & 3u) && lw_main(ctx)) {
             const uint32_t* p = (const uint32_t*)(vm_base + ea);
-            long_wait(1, 0x004A8DF1u, [p] { const uint32_t v = __builtin_bswap32(__atomic_load_n(p, __ATOMIC_ACQUIRE)); return v == 3 || v == 4; });
+            long_wait(1, 0x004A8DF1u, p, [p] { const uint32_t v = __builtin_bswap32(__atomic_load_n(p, __ATOMIC_ACQUIRE)); return v == 3 || v == 4; });
         }
     }
     func_004A8DF0_lifted(ctx);
@@ -550,23 +610,34 @@ static int snapshot(Seen* v, int cap)
     closedir(d);
     return n;
 }
+static double up_s(void) { struct timespec t; clock_gettime(CLOCK_BOOTTIME, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }   /* as /proc/uptime */
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 /* Before each sweep: the share of the time since the last one that the main thread ran. In a level it is 80-95 % (its waits for
- * SPU jobs poll), in a movie or on the title screen about 20 %. */
+ * SPU jobs poll), in a movie or on the title screen about 20 %.
+ * 2026-12-28: the time it spent ready to run but waiting for one counts too. Without it there was a trap (both games, since
+ * 0.3.21; seen in Cobalia: 33 fps, "ppu main 475/498", 15 ms a frame "spent moving"): one dip under 45 % opened the fastest core
+ * to the job lanes, a lent lane then stayed on it, the main thread queued behind it, ran 45-49 % of the time and so never came
+ * back over 60 %. */
 static void main_busy(void)
 {
     static unsigned long long r0; static double t0;
     char path[64]; snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", s_main_tid);
-    unsigned long long r = 0;
+    unsigned long long r = 0, w = 0;
     FILE* f = fopen(path, "r");
     if (!f) return;
-    const int ok = fscanf(f, "%llu", &r);
+    const int ok = fscanf(f, "%llu %llu", &r, &w) == 2;
     fclose(f);
+    static int s_old = -1;   /* TOD_BUSY_RUN=1: the running time only, as before (for a comparison) */
+    if (s_old < 0) { const char* e = getenv("TOD_BUSY_RUN"); s_old = e && *e == '1'; }
+    if (!s_old) r += w;
     const double t = now_s();
     if (ok != 1 || t - t0 < 0.1) return;
     if (t0 > 0) {
         const double share = (double)(r - r0) * 1e-9 / (t - t0);
+        const int was = s_busy;
         if (share < 0.45) s_busy = 0; else if (share > 0.6) s_busy = 1;
+        static int s_told;
+        if (s_busy != was && s_told < 40) { s_told++; fprintf(stderr, "[cpus] main thread wants %.0f %% of a core: the fastest one is %s\n", share * 100, s_busy ? "its own" : "everyone's"); }
     }
     r0 = r; t0 = t;
 }
@@ -583,8 +654,8 @@ static void report(int step, int bits, const Seen* a, int na, double secs, unsig
 {
     static Seen b[24];
     const int nb = snapshot(b, 24);
-    char line[900]; int o = snprintf(line, sizeof line, "[perf-ab] step %d TOD_PERF %d: %u flips in %.2f s = %.1f fps | ms a second on a core / waiting for one:",
-                                     step, bits, flips, secs, flips / secs);
+    char line[900]; int o = snprintf(line, sizeof line, "[perf-ab] step %d TOD_PERF %d (up %.1f): %u flips in %.2f s = %.1f fps | ms a second on a core / waiting for one:",
+                                     step, bits, up_s(), flips, secs, flips / secs);
     for (int i = 0; i < nb && o < 820; i++)
         for (int j = 0; j < na; j++) if (a[j].tid == b[i].tid) {
             const double r = (double)(b[i].run - a[j].run) / 1e6 / secs, w = (double)(b[i].wait - a[j].wait) / 1e6 / secs;
@@ -620,6 +691,7 @@ static void report_waits(unsigned flips)
     const unsigned ln = __atomic_exchange_n(&s_lend_n, 0u, __ATOMIC_RELAXED);
     const double lc = (double)__atomic_exchange_n(&s_lend_cost, (uint64_t)0, __ATOMIC_RELAXED) * 1000.0 / (double)s_tps / flips;
     fprintf(stderr, "%s all %.2f", line, all);
+    if (const unsigned h = __atomic_exchange_n(&s_halts, 0u, __ATOMIC_RELAXED)) fprintf(stderr, "; halts %.0f a frame", (double)h / flips);
     if (ln) fprintf(stderr, "; core lent %.1f times a frame, %.2f ms a frame spent moving", (double)ln / flips, lc);
     fprintf(stderr, "\n");
     lw_report(flips);
@@ -673,6 +745,8 @@ static void settings_read(void)
     const char* p = getenv("TOD_PERF");
     int bits = p && *p ? (int)strtol(p, nullptr, 0) : kDefaultBits;
     if (off) bits &= ~(P_PLACE | P_HELP | P_LEND | P_PIN);
+    if (const char* u = getenv("TOD_LEND_LONG")) if (atoi(u) >= 0) s_lend_long = (uint64_t)atoi(u);
+    if (const char* u = getenv("TOD_LEND_NAP")) if (atoi(u) > 0 && atoi(u) < 1000) s_nap_us = atoi(u);
     if (const char* u = getenv("TOD_LEND_US")) if (atoi(u) > 0) s_lend_after = (uint64_t)atoi(u);
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(s_tps));
     if (!s_tps) s_tps = 19200000;
@@ -681,11 +755,12 @@ static void settings_read(void)
     g_spu_raw_pause_us = (bits & (P_RAW | P_RAWLITTLE)) ? 300 : -1;
     g_audio_pace_clock = (bits & P_PACE) ? 1 : 0;
     const bool stats = getenv("TOD_PERF_AB") || getenv("TOD_PERF_STATS");
-    s_wait_on = (bits & P_LEND) || stats;
+    s_wait_on = (bits & (P_LEND | P_HALT)) || stats;
     if (stats) setenv("AUDIO_GAPS", "40", 0);   /* counts them; 40 of them logged one by one */
     printf("[android] TOD_PERF %d:%s%s%s%s%s%s\n", bits, bits & P_PLACE ? " fastest core for the main thread," : "",
            bits & P_HELP ? " helpers on the small cores," : "", bits & P_RAW ? " long collision spin," : "",
            bits & P_PACE ? " sound read by the clock," : "", bits & P_LEND ? " core lent to the awaited job," : "", bits & P_PIN ? " main thread pinned," : "");
+    if (bits & P_HALT) printf("[android] TOD_PERF: the main thread's waits for jobs %s\n", s_halt_ok ? "halt its core" : "poll (no event stream here)");
     if (bits & P_LIGHT) printf("[android] TOD_PERF: light threads (other PPU threads, SPURS kernels) may use the small cores too\n");
     if (bits & P_SPILL) printf("[android] TOD_PERF: the other busy threads may use the small cores too\n");
     if (bits & P_RAWLITTLE) printf("[android] TOD_PERF: raw collision SPUs on the small cores, long spin\n");
