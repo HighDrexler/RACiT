@@ -26,8 +26,8 @@
  *   HUD          the game's own HUD hide / show, as for its menus, plus the
  *                HUD elements and objective banner it leaves (hud_hide).
  *
- * Only the USA disc 1.00 lift has the hooks: elsewhere (1.20, the European
- * disc) they are never called, photo mode says it is not available, and
+ * The disc 1.00 lifts have the hooks (USA, and Europe through retarget.py):
+ * in 1.20 they are never called, photo mode says it is not available, and
  * nothing here writes to the game.
  */
 #include <atomic>

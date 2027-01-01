@@ -30,8 +30,11 @@
 
 #include "gfx.h"
 #include "store.h"
+#ifdef _WIN32
+#include "shortcut.h"
+#endif
 
-static const char* kLauncherVersion = "1.6.1";
+static const char* kLauncherVersion = "1.7";
 const char* g_launcher_version = kLauncherVersion;
 // Frame pacing's default, as the game's (rsx_be_proxy.c PX_PACE_DEFAULT): on for Windows,
 // where unpaced presents at a steady 60 spread 14-21 ms; off on macOS (update 1.20 on Macs
@@ -41,7 +44,7 @@ static const char* const kPaceDefault = "0";
 #else
 static const char* const kPaceDefault = "1";
 #endif
-enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, WM_APP_PAD, WM_APP_GAME_NEXT, TIMER_TICK = 1 };
+enum { WM_APP_TASK = WM_APP + 1, WM_APP_GAME_EXIT, WM_APP_UPDATE, WM_APP_PAD, WM_APP_GAME_NEXT, WM_APP_PLAY, TIMER_TICK = 1 };
 
 // ---- screen model ------------------------------------------------------------------------
 enum Kind { K_BUTTON, K_OPTION, K_HEADER, K_FIELD };
@@ -305,12 +308,12 @@ static const std::vector<Opt>& opts()
         { "Image", "RACACIT_TEX_QUALITY", "Texture quality", "high", { { "high", "High (original)" }, { "medium", "Medium" }, { "low", "Low" } } },
         { "Performance", "RACACIT_PRESENT_PACE", "Frame pacing", kPaceDefault, { { "0", "Off" }, { "1", "On (even 60 Hz, turn on if motion stutters)" } } },
         // Into the Nexus only (add_options): the game's own 30 fps mode, as on the PS3. The game
-        // reads NEXUS_FPS=30 at start (rac-nexus patch_lift_nexus.py fps60); unset = 60 fps.
-        { "Performance", "NEXUS_FPS", "Frame rate", "", { { "", "60 fps" }, { "30", "30 fps (as the PS3)" } } },
+        // reads NEXUS_FPS=30 at start (rac-nexus patch_lift_nexus.py fps60); unset = 60 fps; 120 = game/stubs.cpp nexus_fps.
+        { "Performance", "NEXUS_FPS", "Frame rate", "", { { "", "60 fps" }, { "30", "30 fps (as the PS3)" }, { "120", "120 fps" } } },
         // A Crack in Time only (add_options): RACACIT_FPS_CAP=30 runs the game's frame limiter at a
         // steady 30 (game/stubs.cpp racacit_frame_limit; USA disc and update 1.20). Above 60 is the
-        // frame-rate unlock, set by hand; it shows as "(custom)".
-        { "Performance", "RACACIT_FPS_CAP", "Frame rate", "", { { "", "60 fps" }, { "30", "Steady 30 fps (for slower PCs)" } } },
+        // frame-rate unlock (120 here; another value set by hand shows as "(custom)"); Store::launch adds its vblank rate.
+        { "Performance", "RACACIT_FPS_CAP", "Frame rate", "", { { "", "60 fps" }, { "30", "Steady 30 fps (for slower PCs)" }, { "120", "120 fps" } } },
         { "Performance", "RACACIT_CPU_MODE", "CPU usage", "efficient", { { "efficient", "Efficient" }, { "max", "Maximum (spin on all cores)" } } },
         // Which exe Play starts (Store::launch): RaCACiT.exe (AVX2, FMA, BMI2) or RaCACiT_compat.exe
         // (SSE4.2, for older processors). Automatic: by what this PC's processor has.
@@ -369,10 +372,27 @@ static std::vector<std::pair<std::string, std::string>> percent_choices(int step
     return v;
 }
 
+// The languages past the ones in the option's own list, by what the game's files hold (voices and texts both):
+// Into the Nexus's USA disc has a sound bank for each of these, though its box names only English, French and Spanish.
+// Quest for Booty's PlayStation Store release (USA) has voices in English, French and Spanish only; the European disc
+// in these too. Japanese, Korean and Chinese are left out: not all of them have voices, and none was seen in a game yet.
+static void language_choices(const Opt& o, std::vector<std::pair<std::string, std::string>>* choices)
+{
+    auto add = [&](std::initializer_list<std::pair<const char*, const char*>> l) { for (auto& c : l) choices->push_back({ c.first, c.second }); };
+    if (g_prof == &kNexusProfile && !strcmp(o.key, "RACACIT_LANGUAGE"))
+        add({ { "pt", "Português (Portuguese)" }, { "ru", "Russian" }, { "pl", "Polski (Polish)" }, { "sv", "Svenska (Swedish)" },
+              { "no", "Norsk (Norwegian)" }, { "da", "Dansk (Danish)" }, { "fi", "Suomi (Finnish)" } });
+    if (g_prof == &kQfbProfile && !strcmp(o.key, "PS3_LANG") && S->game().title_id == "BCES00301")
+        add({ { "german", "Deutsch (German)" }, { "italian", "Italiano (Italian)" }, { "dutch", "Nederlands (Dutch)" },
+              { "portuguese", "Português (Portuguese)" }, { "swedish", "Svenska (Swedish)" }, { "norwegian", "Norsk (Norwegian)" },
+              { "danish", "Dansk (Danish)" }, { "finnish", "Suomi (Finnish)" } });
+}
+
 static void option_value(const Opt& o, std::string* value, std::string* label, int* index, std::vector<std::pair<std::string, std::string>>* choices)
 {
     *choices = o.ch;
     if (choices->empty()) *choices = percent_choices(!strcmp(o.key, "RACACIT_DS_RUMBLE") ? 10 : 5, !strcmp(o.key, "RACACIT_DS_RUMBLE"));
+    language_choices(o, choices);
     *value = S->settings.get(o.key, o.def);
     *index = -1;
     for (size_t i = 0; i < choices->size(); i++) {
@@ -448,7 +468,7 @@ static void add_elf_picked(const fs::path& p)
     };
     if (known) put();
     else confirm("A different EBOOT.elf", "This is not the exact EBOOT.elf of a disc this build is made from (" + S->prof->disc_list() +
-                 ", version 1.00), though its layout does not rule it out: it may be a changed copy. The game may not start with it.", "Use it anyway", put);
+                 ", version " + S->prof->disc_version() + "), though its layout does not rule it out: it may be a changed copy. The game may not start with it.", "Use it anyway", put);
 }
 
 // An earlier launcher's folder (Store::migrate_from_launcher).
@@ -473,6 +493,15 @@ static void pick_old_launcher()
         return;
     }
     bring_over_launcher(p);
+}
+
+// After an import (an .iso, or a disc in a drive).
+static void imported(const std::string& summary, const std::string& r)
+{
+    if (!r.empty()) message("Could not import", r);
+    else if (S->game().ok) { message("Ready to play", summary + "\nPress Play."); set_screen(home); }
+    else { message("Game imported", summary + "\nNow add EBOOT.elf (step 2)."); set_screen(import_screen); }
+    ::g.forget_images(); refresh();
 }
 
 static void import_screen()
@@ -500,8 +529,8 @@ static void import_screen()
     else if (gi.wrong_elf) scr.info.push_back({ "Problem", gi.status + ". " + gi.fix, col::TEXT_BAD });
     else if (have_game) scr.info.push_back({ "Game found", (gi.title.empty() ? std::string() : gi.title + " " + gi.app_ver + "\n") + u8(gi.root), col::TEXT_GOOD });
     scr.info.push_back({ "What you need", "Your own copy of " + std::string(P.name) + " (" + discs + "):\n"
-                                          "1. The game: its disc image (.iso), or the dumped game's folder -- pick "
-                                          "its USRDIR. A Redump .iso is encrypted: keep its .dkey file beside it, "
+                                          "1. The game: its disc image (.iso), the dumped game's folder (pick "
+                                          "its USRDIR), or a disc drive with the mounted .iso. A Redump .iso is encrypted: keep its .dkey file beside it, "
                                           "with the same name, and the launcher unlocks it.\n" + std::string(store_release ?
                                           "   The USA release came out on the PlayStation Store only, never on disc: pick the game's "
                                           "folder with PARAM.SFO and USRDIR (RPCS3 installs it to dev_hdd0/game/" + std::string(P.discs[0].id) +
@@ -522,12 +551,7 @@ static void import_screen()
         if (p.empty()) return;
         std::string* sum = new std::string();
         run_task("Importing the game", [p, sum](Progress* pr) { return S->import_iso(p, pr, sum); },
-                 [sum](const std::string& r) {
-                     if (!r.empty()) message("Could not import", r);
-                     else if (S->game().ok) { message("Ready to play", *sum + "\nPress Play."); set_screen(home); }
-                     else { message("Game imported", *sum + "\nNow add EBOOT.elf (step 2)."); set_screen(import_screen); }
-                     delete sum; ::g.forget_images(); refresh();
-                 });
+                 [sum](const std::string& r) { imported(*sum, r); delete sum; });
     });
     iso.accent = !have_game;
     scr.items.push_back(iso);
@@ -538,6 +562,17 @@ static void import_screen()
         const fs::path p = pick_folder(g_hwnd, has_store_release(*S->prof) ? L"Pick your game's USRDIR folder (in PS3_GAME, or in the Store game's folder)"
                                                                         : L"Pick your game's USRDIR folder (in PS3_GAME)");
         if (p.empty()) return;
+        // A disc in a drive, or an .iso Windows has mounted: read-only (EBOOT.elf cannot go beside EBOOT.BIN)
+        // and gone after a restart, so it is unpacked into the launcher like an .iso.
+        if (on_disc_drive(p)) {
+            confirm("Import from the disc", "This folder is on a disc, or on an .iso that Windows has mounted. The game is copied into the launcher"
+                    + std::string(S->prof == &kRacitProfile ? " (about 25 GB)" : "") + ", so it plays without the disc.", "Import it", [p] {
+                std::string* sum = new std::string();
+                run_task("Importing the game", [p, sum](Progress* pr) { return S->import_disc(p, pr, sum); },
+                         [sum](const std::string& r) { imported(*sum, r); delete sum; });
+            });
+            return;
+        }
         const std::string r = S->use_game_in_place(p);
         ::g.forget_images();   // its art (refresh_art), not the picture cached from the last disc
         std::error_code ec;
@@ -633,11 +668,11 @@ static Item ds_plus_item()
 }
 
 /* Game build set to Older processors by hand on a PC whose processor has AVX2: Play starts the
- * slower exe (Store::launch reads the setting the same way). A Crack in Time only: Into the
- * Nexus has no older-processor build. */
+ * slower exe (Store::launch reads the setting the same way). A Crack in Time and Into the Nexus;
+ * the other two pick by the processor alone. */
 static bool compat_on_avx2()
 {
-    return S->prof == &kRacitProfile && lower(trim(S->settings.get("RACACIT_GAME_BUILD"))) == "compat" && cpu_has_avx2();
+    return (S->prof == &kRacitProfile || S->prof == &kNexusProfile) && lower(trim(S->settings.get("RACACIT_GAME_BUILD"))) == "compat" && cpu_has_avx2();
 }
 
 static int s_bind_tab = 0;   // Key bindings: 0 by button, 1 by key
@@ -653,6 +688,7 @@ static const std::vector<Opt>& qfb_opts()
         { "Display", "RACACIT_DISPLAY_MODE", "Display mode", "windowed", { { "windowed", "Windowed" }, { "borderless", "Borderless fullscreen" }, { "fullscreen", "Exclusive fullscreen" } } },
         { "Display", "RACACIT_WINDOW_SIZE", "Window size", "", { { "", "Default" }, { "1280x720", "1280 x 720" }, { "1600x900", "1600 x 900" }, { "1920x1080", "1920 x 1080" }, { "2560x1440", "2560 x 1440" }, { "3840x2160", "3840 x 2160" } } },
         { "Display", "RACACIT_PRESENT_MODE", "VSync", "fifo", { { "fifo", "On" }, { "immediate", "Off" } } },
+        { "Display", "RACACIT_FPS_CAP", "Frame rate", "", { { "", "60 fps" }, { "120", "120 fps" } } },
         { "Display", "RACACIT_ASPECT", "Aspect ratio", "keep", { { "keep", "16:9" }, { "stretch", "Stretch to window" } } },
         { "Display", "RACACIT_CROP_BARS", "Crop black bars", "0", { { "0", "Off" }, { "1", "On" } } },
         { "Display", "RACACIT_FOV", "Field of view", "100", { { "75", "75%" }, { "80", "80%" }, { "85", "85%" }, { "90", "90%" }, { "95", "95%" }, { "100", "100% (as the game has it)" },
@@ -679,6 +715,9 @@ static const std::vector<Opt>& qfb_opts()
         { "DualSense controller", "RACACIT_DS_HAPTIC_VOL", "Haptic strength", "100", {} },
         { "DualSense controller", "RACACIT_DS_LIGHT", "Light bar", "1", { { "1", "On" }, { "0", "Off" } } },
         { "DualSense controller", "RACACIT_DS_MOTION", "Motion sensors", "1", { { "1", "On" }, { "0", "Off" } } },
+        // The console language the game is told (rac-qfb cellSysutil.c PS3_LANG). Every release has these three; the
+        // European disc's others are added in language_choices.
+        { "Game", "PS3_LANG", "Language", "", { { "", "English" }, { "french", "Français (French)" }, { "spanish", "Español (Spanish)" } } },
         { "Game", "RACACIT_FPS", "FPS counter", "0", { { "0", "Off" }, { "1", "On" } } },
         { "Game", "RACACIT_DISCORD", "Discord status", "1", { { "1", "On" }, { "0", "Off" } } },
     };
@@ -693,7 +732,7 @@ static void add_options(const std::vector<std::string>& sections)
         if (!plus && ds_plus_only(o.key)) continue;
         if (!strncmp(o.key, "NEXUS_", 6) && g_prof != &kNexusProfile) continue;   /* Into the Nexus's own */
         if (!strcmp(o.key, "RACACIT_GAME_UPDATE") && g_prof != &kRacitProfile) continue;   /* A Crack in Time's own */
-        if (!strcmp(o.key, "RACACIT_FPS_CAP") && g_prof != &kRacitProfile) continue;
+        if (!strcmp(o.key, "RACACIT_FPS_CAP") && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* Into the Nexus has NEXUS_FPS */
         if (!strcmp(o.key, "RACACIT_MSAA") && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* not in Into the Nexus yet */
         if ((!strcmp(o.key, "RACACIT_FOV") || !strcmp(o.key, "RACACIT_CAM_DIST")) && g_prof != &kRacitProfile && g_prof != &kQfbProfile) continue;   /* only those two games have the camera hooks (Quest for Booty's list has no camera distance) */
         if (section != o.section) {
@@ -725,15 +764,18 @@ static void add_options(const std::vector<std::string>& sections)
                         "older-processor build gave about 15% fewer frames in our tests.\n\n"
                         "It does not help a low frame rate. It only exists so processors without AVX2 (before "
                         "Intel 2013 / AMD Ryzen) can start the game at all. Automatic picks the right build.");
+            if ((!strcmp(op->key, "RACACIT_FPS_CAP") || !strcmp(op->key, "NEXUS_FPS")) && ch[idx].first == "120")
+                message("120 fps",
+                        std::string("Up to 120 frames a second, for a display of 120 Hz or more. On a 60 Hz display VSync holds the game "
+                        "at 60.\n\nIt needs about twice the processor and graphics power of 60 fps. Where the PC cannot "
+                        "keep 120, the frame rate drops but the game keeps its speed.")
+                        + std::string(g_prof == &kRacitProfile ? "\n\nIf it stays between 60 and 100, turn Frame pacing off: "
+                                                                 "it is made for 60." : ""));
             if (!strcmp(op->key, "RACACIT_FPS_CAP") && ch[idx].first == "30") {
-                const GameInfo gi = S->game();
                 message("Steady 30 fps",
                         std::string("The game holds an even 30 frames a second: every frame stays on screen for two refreshes of "
                         "a 60 Hz display. For PCs that cannot keep 60, where the frame rate swings between 25 and 50 and "
-                        "feels uneven. Game speed stays right.") +
-                        (gi.ok && gi.title_id != "BCUS98124"
-                             ? "\n\nThis needs the USA disc (BCUS98124); your game is " + gi.title_id + ", so it stays at 60 for now."
-                             : std::string()));
+                        "feels uneven. Game speed stays right."));
             }
             if (!strcmp(op->key, "RACACIT_CHEATS") && ch[idx].first == "1")
                 message("Cheat menu on",
@@ -1057,7 +1099,7 @@ static const std::vector<TodOpt>& tod_opts()
         { "Display", "RSX_DISPLAY", "Window mode", 0, { { "windowed", "Windowed" }, { "borderless", "Borderless" }, { "fullscreen", "Fullscreen" } } },
         { "Display", "RSX_WINDOW", "Window size", 0, { { "", "1280 x 720" }, { "1600x900", "1600 x 900" }, { "1920x1080", "1920 x 1080" }, { "2560x1440", "2560 x 1440" } } },
         { "Display", "RSX_VSYNC", "VSync", 0, { { "1", "On" }, { "0", "Off (more fps than the screen, tearing)" } } },
-        { "Display", "TOD_FPS", "Frame rate limit", 0, { { "", "Original (30)" }, { "30", "30 fps" }, { "60", "60 fps" }, { "120", "120 fps" }, { "1000", "Unlimited" } } },
+        { "Display", "TOD_FPS", "Frame rate", 0, { { "", "Original (30)" }, { "30", "30 fps" }, { "60", "60 fps" }, { "120", "120 fps" } } },   // no Unlimited: the game holds 120 (rac-tod main.cpp kTodFpsMax)
         { "Display", "TOD_ASPECT", "Aspect ratio (experimental)", 0, { { "", "16:9 (original)" }, { "21:9", "21:9" }, { "43:18", "3440 x 1440 (43:18)" }, { "32:9", "32:9" }, { "auto", "Auto (the window's)" } } },
         { "Display", "RSX_CROP_BARS", "Crop black bars", 0, { { "", "Off" }, { "8", "On" } } },
         { "Image", "RSX_SCALE", "Internal resolution", 0, { { "1", "720p (native)" }, { "1.5", "1080p" }, { "2", "1440p" }, { "3", "4K" } } },
@@ -1093,8 +1135,7 @@ static const std::vector<TodOpt>& tod_opts()
                                                { "german", "Deutsch" }, { "spanish", "Español" }, { "dutch", "Nederlands" }, { "portuguese", "Português" },
                                                { "finnish", "Suomi" }, { "swedish", "Svenska" }, { "danish", "Dansk" }, { "norwegian", "Norsk" },
                                                { "korean", "Korean" }, { "chinese_t", "Chinese (Traditional)" }, { "japanese", "Japanese" } } },
-        { "Game", "TOD_DIFFICULTY", "Difficulty", 2, { { "story", "Story" }, { "easy", "Easy" }, { "", "Medium (the game's)" }, { "hard", "Hard" }, { "extreme", "Extreme" } } },
-        { "Game", "TOD_DIFF_LOCK", "Hold the difficulty", 0, { { "", "On" }, { "0", "Off (the game's dynamic difficulty)" } } },
+        { "Game", "TOD_DIFFICULTY", "Difficulty", 0, { { "", "Original (changes with your pace)" }, { "story", "Story" }, { "easy", "Easy" }, { "medium", "Medium" }, { "hard", "Hard" }, { "extreme", "Extreme" } } },
         { "Game", "PS3_NO_FMV", "Movies", 0, { { "", "Play" }, { "1", "Skip" } } },
         { "Game", "TOD_ARMOR_LOOK", "Armor look", 0, { { "", "Shown" }, { "hidden", "Hidden (normal suit)" } } },
         { "Game", "TOD_REMOVE_HELMET", "Remove helmet", 0, { { "", "Off" }, { "1", "On" } } },
@@ -1505,7 +1546,16 @@ static void updates_screen();
  * The 0.9 launchers' installer did not know Into the Nexus at all: a 0.9 install updated to 1.x
  * has no Into the Nexus build, and until 1.3.1 nothing offered one (players: "the updater only
  * works for A Crack in Time"). nexus_missing() offers the release again for that too. */
-static const int kNexusBuild = 112;
+static const int kNexusBuild = 114;
+/* What the newest published release holds. A launcher made between two releases still has that release's version
+ * number but knows newer builds: that release cannot bring those, and putting its builds in again would replace
+ * newer programs (2026-12-30: "Finish the update: RACiT v1.6.1" in such a folder). A later release's tag does not
+ * match, so nothing here has to change for it. */
+static const struct { const char* tag; int nexus, tod, qfb; } kPublished = { "1.7", 114, 12, 6 };
+static int release_brings(const std::string& tag, int mine, int published)
+{
+    return Store::compare_versions(tag, kPublished.tag) == 0 ? std::min(mine, published) : mine;
+}
 #ifdef __APPLE__
 static const bool kReleaseHasNexus = false;   // macOS releases have no Into the Nexus build yet
 #else
@@ -1525,10 +1575,10 @@ static int newest_build_in(const fs::path& dir, const GameProfile& game)
     }
     return top;
 }
-static bool nexus_behind()
+static bool nexus_behind(const std::string& tag)
 {
     const int top = newest_build_in(g_games[1]->builds_dir(), kNexusProfile);
-    return top > 0 && top < kNexusBuild;
+    return top > 0 && top < release_brings(tag, kNexusBuild, kPublished.nexus);
 }
 static bool nexus_missing()
 {
@@ -1538,16 +1588,16 @@ static bool nexus_missing()
  * releases carry it from 1.4 (Store::install_release takes tod\builds). A 1.3 launcher's installer does
  * not, so an install updated from 1.3 has the Tools of Destruction tab but no build: tod_missing()
  * offers the same release once more, as nexus_missing() does (games_missing below). */
-static const int kTodBuild = 9;
+static const int kTodBuild = 12;
 #ifdef __APPLE__
 static const bool kReleaseHasTod = false;
 #else
 static const bool kReleaseHasTod = true;
 #endif
-static bool tod_behind()
+static bool tod_behind(const std::string& tag)
 {
     const int top = newest_build_in(g_games[2]->builds_dir(), kTodProfile);
-    return top > 0 && top < kTodBuild;
+    return top > 0 && top < release_brings(tag, kTodBuild, kPublished.tod);
 }
 static bool tod_missing()
 {
@@ -1557,7 +1607,7 @@ static bool tod_missing()
  * it and the 1.4 launcher's installer does not know it, so an install updated from 1.4 has the Quest for Booty tab but
  * no build: the same release is offered once more, as for the other two. Only for releases after 1.4 (release_has_qfb):
  * offering 1.4 again would never put it in. */
-static const int kQfbBuild = 4;
+static const int kQfbBuild = 6;
 static bool release_has_qfb(const std::string& tag)
 {
 #ifdef __APPLE__
@@ -1566,10 +1616,10 @@ static bool release_has_qfb(const std::string& tag)
     return Store::compare_versions(tag, "1.4") > 0;
 #endif
 }
-static bool qfb_behind()
+static bool qfb_behind(const std::string& tag)
 {
     const int top = newest_build_in(g_games[3]->builds_dir(), kQfbProfile);
-    return top > 0 && top < kQfbBuild;
+    return top > 0 && top < release_brings(tag, kQfbBuild, kPublished.qfb);
 }
 static bool qfb_missing() { return newest_build_in(g_games[3]->builds_dir(), kQfbProfile) == 0; }
 /* The other games' builds that downloading this release once more would put in: not installed, and older than
@@ -1585,9 +1635,9 @@ static std::vector<std::string> games_missing(const std::string& tag)
 static std::vector<std::string> games_behind(const std::string& tag)
 {
     std::vector<std::string> v;
-    if (nexus_behind()) v.push_back(kNexusProfile.name);
-    if (tod_behind()) v.push_back(kTodProfile.name);
-    if (release_has_qfb(tag) && qfb_behind()) v.push_back(kQfbProfile.name);
+    if (nexus_behind(tag)) v.push_back(kNexusProfile.name);
+    if (tod_behind(tag)) v.push_back(kTodProfile.name);
+    if (release_has_qfb(tag) && qfb_behind(tag)) v.push_back(kQfbProfile.name);
     return v;
 }
 static std::string and_list(const std::vector<std::string>& v)   // "A", "A and B", "A, B and C"
@@ -1948,6 +1998,83 @@ static void credits_screen()
     scr.items.push_back(button("Its third-party notices", tpn.empty() ? "Come with its build" : u8(tpn), [tpn] { shell_open(tpn); }, !tpn.empty()));
     scr.items.push_back(button("Back", "", [] { set_screen(home); }));
 }
+#ifdef _WIN32
+// ---- shortcuts: one for each game ---------------------------------------------------------------
+// "RaCACiT Launcher.exe" --play tod|qfb|racit|nexus (shortcut_play, below) starts the game the way Play does, with no
+// launcher window. The shortcut holds no settings of its own: they are read at every start, so it always plays with
+// what is set here.
+//
+// Its icon is made here from the player's own copy of the game (nothing of the games ships with the launcher): a square
+// of the key art around the heroes, and the game's logo on the larger sizes.
+struct IconCut { const GameProfile* game; float cx, cy, side; bool logo_on_top; };   // of PIC1.PNG, in fractions of its height
+static const IconCut kIconCuts[] = {
+    { &kTodProfile, 1.17f, 0.46f, 0.92f, false }, { &kQfbProfile, 1.36f, 0.46f, 0.74f, false },
+    { &kRacitProfile, 1.46f, 0.56f, 0.76f, false }, { &kNexusProfile, 1.31f, 0.62f, 0.72f, true },   // Ratchet stands at its lower edge
+};
+static fs::path shortcut_icon_file() { return S->assets() / L"shortcut.ico"; }
+static void draw_shortcut_icon(bool small)
+{
+    const float n = Gfx::kIconSide;
+    IconCut c = { nullptr, 0.89f, 0.5f, 1.0f, false };
+    for (auto& k : kIconCuts) if (k.game == S->prof) c = k;
+    // With the logo below them, the heroes sit a little higher and the cut is wider; with the logo above, lower.
+    const fs::path logo = small ? fs::path() : S->logo_art();
+    const bool with_logo = !logo.empty();
+    const float side = with_logo ? std::min(1.0f, c.side * (c.logo_on_top ? 1.28f : 1.12f)) : c.side;
+    g.fill({ 0, 0, n, n }, col::BG_BOTTOM);
+    g.image_square(S->background(), c.cx, with_logo ? c.cy + side * 0.10f : c.cy, side, { 0, 0, n, n });
+    if (with_logo) {
+        float w = 1, h = 1;
+        if (g.image_size(logo, &w, &h)) {
+            const float lw = n * 0.94f, lh = std::min(lw * h / w, n * (c.logo_on_top ? 0.42f : 0.46f)), rw = lh * w / h;
+            const float top = c.logo_on_top ? n * 0.02f : n - lh - n * 0.03f;
+            if (c.logo_on_top) g.vgradient({ 0, 0, n, lh + n * 0.12f }, 0xD0040B10, 0x00040B10);
+            else g.vgradient({ 0, top - n * 0.14f, n, n }, 0x00040B10, 0xE6040B10);
+            g.image(logo, { (n - rw) / 2, top, (n + rw) / 2, top + lh }, 1.0f, false);
+        }
+    }
+}
+// The icon file, made again each time (the title logo of Tools of Destruction comes with its first start); empty = the launcher's own.
+static fs::path make_shortcut_icon()
+{
+    std::error_code ec;
+    if (!fs::exists(S->background(), ec)) return {};
+    return g.save_icon(shortcut_icon_file(), { 256, 128, 96, 72, 64, 48, 40, 32, 24, 20, 16 }, 64, draw_shortcut_icon) ? shortcut_icon_file() : fs::path();
+}
+static fs::path shortcut_in(const fs::path& dir) { return dir.empty() ? fs::path() : dir / (widen(S->prof->name) + L".lnk"); }
+static void shortcut_screen();
+static void add_shortcut(const fs::path& dir, const std::string& where)
+{
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec)) { message("Add shortcut", "Windows did not name the folder for it. Use In another folder."); return; }
+    const std::string r = write_shortcut(shortcut_in(dir), exe_path(), L"--play " + widen(S->prof->key), make_shortcut_icon(),
+                                         widen(std::string(S->prof->full_name) + " (RACiT)"));
+    set_screen(shortcut_screen);
+    if (r.empty()) message("Shortcut added", std::string(S->prof->name) + " is " + where + ". It starts the game with the settings you have here.");
+    else message("Add shortcut", r);
+}
+static void shortcut_screen()
+{
+    std::error_code ec;
+    scr = Screen(); scr.title = "Add shortcut"; scr.subtitle = S->prof->name; scr.back = [] { set_screen(home); };
+    scr.info.push_back({ "What it does", "Starts " + std::string(S->prof->name) + " without opening the launcher first." });
+    scr.info.push_back({ "Settings", "The same as here. The shortcut reads your settings, mods and saves each time it starts the game, "
+                         "so whatever you change in the launcher counts for it too. Saves are backed up as with Play." });
+    scr.info.push_back({ "Start and taskbar", "Add it to the Start menu, then right-click it there to pin it." });
+    scr.info.push_back({ "Steam", "Add a Non-Steam Game: choose " + u8(exe_path().filename()) + ", then enter --play " + S->prof->key + " as its launch options." });
+    scr.info.push_back({ "If you move this folder", "Add the shortcut again: it points here." });
+    const fs::path desk = known_folder(FOLDERID_Desktop), menu = known_folder(FOLDERID_Programs);
+    auto there = [&](const fs::path& d) { return !d.empty() && fs::exists(shortcut_in(d), ec) ? "Added. Press to make it again" : ""; };
+    scr.items.push_back(button("On the desktop", there(desk), [desk] { add_shortcut(desk, "on your desktop"); }));
+    scr.items.push_back(button("In the Start menu", there(menu), [menu] { add_shortcut(menu, "in the Start menu"); }));
+    scr.items.push_back(button("In another folder", "", [] {
+        const fs::path d = pick_folder(g_hwnd, L"Where should the shortcut go?");
+        if (!d.empty()) add_shortcut(d, "in " + u8(d));
+    }));
+    scr.items.push_back(button("Back", "", [] { set_screen(home); }));
+}
+#endif
+
 static void home()
 {
     const GameInfo gi = S->game();
@@ -2002,6 +2129,10 @@ static void home()
     scr.items.push_back(button("Settings", "Display, graphics, controller", [] { set_screen(settings_screen); }));
     if (shaders_here() && gi.ok) scr.items.push_back(button("Shaders", k_sh_short[S->shader_status()], [] { set_screen(shaders_screen); }));
     scr.items.push_back(button("Saves", "Back up, export, restore", [] { set_screen(saves_screen); }));
+#ifdef _WIN32
+    scr.items.push_back(button("Add shortcut", gi.ok ? "Start this game without opening the launcher" : "Set up the game first",
+                               [] { set_screen(shortcut_screen); }, gi.ok && b.version != 0));
+#endif
     scr.items.push_back(button("More", "Your game, mods, logs", [] { set_screen(more_screen); }));
     if (S->prof == &kTodProfile) scr.items.push_back(button("Credits", "TeRo17's Tools of Destruction Recompiled, its license", [] { set_screen(credits_screen); }));
     if (S->prof == &kQfbProfile) scr.items.push_back(button("Credits", "RACiT's own port, and the code it uses", [] { set_screen(credits_screen); }));
@@ -2044,8 +2175,28 @@ static HANDLE tod_successor(const fs::path& pidfile, HANDLE old)
     HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
     if (!p) return nullptr;
     wchar_t img[MAX_PATH]; DWORD n = MAX_PATH;
-    if (!QueryFullProcessImageNameW(p, 0, img, &n) || _wcsicmp(fs::path(img).filename().c_str(), L"tod.exe") != 0) { CloseHandle(p); return nullptr; }
+    const bool known = QueryFullProcessImageNameW(p, 0, img, &n) && (_wcsicmp(fs::path(img).filename().c_str(), L"tod.exe") == 0 ||
+                                                                     _wcsicmp(fs::path(img).filename().c_str(), L"tod_compat.exe") == 0);
+    if (!known) { CloseHandle(p); return nullptr; }
     return p;
+}
+
+// Waits for the game on a thread of its own; its end comes back as WM_APP_GAME_EXIT.
+static void follow_game(HANDLE h, const fs::path& relaunch)
+{
+    game_proc = h;
+    std::thread([h, relaunch] {
+        HANDLE cur = h;
+        for (;;) {
+            WaitForSingleObject(cur, INFINITE);
+            HANDLE next = relaunch.empty() ? nullptr : tod_successor(relaunch, cur);
+            if (!next) break;
+            PostMessageW(g_hwnd, WM_APP_GAME_NEXT, 0, (LPARAM)next);   // game_proc becomes it (the old handle is closed there)
+            cur = next;
+        }
+        DWORD code = 0; GetExitCodeProcess(cur, &code);
+        PostMessageW(g_hwnd, WM_APP_GAME_EXIT, code, 0);
+    }).detach();
 }
 
 static void start_game(bool benchmark)
@@ -2057,21 +2208,8 @@ static void start_game(bool benchmark)
     const std::string r = S->launch(&h, false, benchmark);
     g_benchmark_run = benchmark && r.empty();
     if (!r.empty()) { pad_open(); message("Cannot start", r); return; }
-    game_proc = (HANDLE)h;
     game_start = GetTickCount64();
-    const fs::path relaunch = S->prof == &kTodProfile && !S->launched_dir.empty() ? S->launched_dir / L"teleport_pid.txt" : fs::path();
-    std::thread([h, relaunch] {
-        HANDLE cur = (HANDLE)h;
-        for (;;) {
-            WaitForSingleObject(cur, INFINITE);
-            HANDLE next = relaunch.empty() ? nullptr : tod_successor(relaunch, cur);
-            if (!next) break;
-            PostMessageW(g_hwnd, WM_APP_GAME_NEXT, 0, (LPARAM)next);   // game_proc becomes it (the old handle is closed there)
-            cur = next;
-        }
-        DWORD code = 0; GetExitCodeProcess(cur, &code);
-        PostMessageW(g_hwnd, WM_APP_GAME_EXIT, code, 0);
-    }).detach();
+    follow_game((HANDLE)h, S->prof == &kTodProfile && !S->launched_dir.empty() ? S->launched_dir / L"teleport_pid.txt" : fs::path());
     const std::string w = S->ini.get("while_playing", "minimize");
     if (w == "hide") ShowWindow(g_hwnd, SW_HIDE);
     else if (w != "stay") ShowWindow(g_hwnd, SW_MINIMIZE);
@@ -2080,18 +2218,22 @@ static void start_game(bool benchmark)
 static void play() { start_game(false); }
 static void benchmark() { start_game(true); }
 
-static void game_exited(DWORD code)
+static std::string session_text(uint64_t secs, DWORD code)
 {
-    S->collect_log();
-    const uint64_t secs = (GetTickCount64() - game_start) / 1000;
-    CloseHandle(game_proc); game_proc = nullptr;
     char hx[32]; snprintf(hx, sizeof hx, "0x%08lX", (unsigned long)code);
     // 0xC000001D, an illegal instruction: a CPU without AVX2 (the game's own check now says so
     // before it starts; builds before v96 died at start instead -- an i7-3770, v95).
-    last_session = format_duration(secs) + ", " + (code == 0 ? std::string("ended normally") :
+    return format_duration(secs) + ", " + (code == 0 ? std::string("ended normally") :
                    code == 1 ? std::string("stopped") :
                    code == 0xC000001Du ? std::string("this processor lacks AVX2, which the game needs (Intel 2013+ / AMD Ryzen)") :
                    std::string("ended with code ") + hx + " (send the log)");
+}
+
+static void game_exited(DWORD code)
+{
+    S->collect_log();
+    last_session = session_text((GetTickCount64() - game_start) / 1000, code);
+    CloseHandle(game_proc); game_proc = nullptr;
     ShowWindow(g_hwnd, SW_RESTORE);
     SetForegroundWindow(g_hwnd);
     pad_open();
@@ -2584,7 +2726,10 @@ static void draw_footer()
     draw_glyph_hint(x, y, 0, pad_ps ? "Select  (Enter)" : "Select  (Enter)"); x += 150;
     draw_glyph_hint(x, y, 1, "Back  (Esc)"); x += 140;
     g.text("Switch game  (Tab, L1 / R1)", { x, y - 12, x + 260, y + 12 }, F_HINT, col::TEXT_DIM);
-    g.text(std::string(S->prof->name) + "  v" + S->prof->version, { g.width() - 320, y - 12, g.width() - M, y + 12 }, F_HINT, col::TEXT_OFF, A_RIGHT);
+    /* The game's version, then the installed build Play starts (builds\\vN). */
+    static const Store* of = nullptr; static ULONGLONG at = 0; static int build = 0;
+    if (of != S || GetTickCount64() - at > 2000) { const auto bs = S->builds(); build = bs.empty() ? 0 : bs.front().version; of = S; at = GetTickCount64(); }
+    g.text(std::string(S->prof->name) + "  v" + S->prof->version + (build ? "   build " + std::to_string(build) : std::string()), { g.width() - 460, y - 12, g.width() - M, y + 12 }, F_HINT, col::TEXT_OFF, A_RIGHT);
 }
 
 static void draw_overlay()
@@ -2667,7 +2812,9 @@ static void draw_sidebar()
         float iw = 0, ih = 0;
         const Rect ir = { r.l + 8, r.t + 8, r.r - 8, r.t + 56 };
         bool drew = false;
+        g_prof = st->prof;   // logo_art() asks whether the disc is this tab's game, not the open one's (Tools of Destruction's logo was missing)
         const fs::path la = st->logo_art();
+        g_prof = S->prof;
         if (!la.empty() && g.image_size(la, &iw, &ih) && ih > 0) {
             const float h = ir.h(), w = std::min(ir.w(), h * iw / ih), cx = (ir.l + ir.r) / 2, lh = w * ih / iw;
             drew = g.image(la, { cx - w / 2, ir.t + (h - lh) / 2, cx + w / 2, ir.t + (h + lh) / 2 }, on ? 1.0f : 0.55f, false);
@@ -2801,8 +2948,39 @@ static int hit_item(float x, float y)
     return -1;
 }
 
+#ifdef _WIN32
+// A shortcut was started while this launcher is open (hand_to_launcher): it plays here, so the launcher knows its game.
+static UINT play_message() { static const UINT m = RegisterWindowMessageW(L"RaCACiT-Launcher-play"); return m; }
+static void front_game(DWORD pid);
+static void show_launcher()
+{
+    ShowWindow(g_hwnd, IsIconic(g_hwnd) || !IsWindowVisible(g_hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+}
+static void play_from_shortcut(int k)
+{
+    if (k < 0 || k >= kGames) return;
+    if (game_proc) {
+        if (g_games[k] == S) { front_game(GetProcessId(game_proc)); return; }
+        show_launcher();
+        message("One at a time", std::string(S->prof->name) + " is running. Close it first, then start " + g_games[k]->prof->name + ".");
+        return;
+    }
+    if (prog) { show_launcher(); return; }   // the job on screen says what it is doing
+    ov.type = Overlay::NONE;
+    if (g_games[k] != S) switch_game(k);
+    set_screen(home);
+    play();
+    if (!game_proc) show_launcher();         // why it did not start
+}
+#endif
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+#ifdef _WIN32
+    if (m == play_message()) { PostMessageW(h, WM_APP_PLAY, w, 0); return 1; }   // answered at once: a start can take a few seconds
+    if (m == WM_APP_PLAY) { play_from_shortcut((int)w); return 0; }
+#endif
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); paint(); EndPaint(h, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
@@ -3028,10 +3206,168 @@ static bool take_over_from_stuck_launcher(HANDLE mtx)
     return true;
 }
 
+// ---- a game's shortcut: --play <game> --------------------------------------------------------------
+static const GameProfile* const kProfiles[kGames] = { &kRacitProfile, &kNexusProfile, &kTodProfile, &kQfbProfile };   // as g_games
+static fs::path game_folder(int k) { return kProfiles[k]->folder[0] ? exe_dir() / kProfiles[k]->folder : exe_dir(); }
+
+// The game named by --play on the command line (its key: racit, nexus, tod, qfb), or -1.
+static int play_argument()
+{
+    int n = 0, k = -1;
+    wchar_t** a = CommandLineToArgvW(GetCommandLineW(), &n);
+    for (int i = 1; a && i + 1 < n; i++)
+        if (wcscmp(a[i], L"--play") == 0)
+            for (int j = 0; j < kGames; j++) if (_wcsicmp(a[i + 1], widen(kProfiles[j]->key).c_str()) == 0) k = j;
+    LocalFree(a);
+    return k;
+}
+
+static fs::path process_image(DWORD pid)
+{
+    fs::path p;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        std::wstring b(1024, L'\0'); DWORD n = (DWORD)b.size();
+        if (QueryFullProcessImageNameW(h, 0, b.data(), &n)) p = b.substr(0, n);
+        CloseHandle(h);
+    }
+    return p;
+}
+
+// This launcher folder's game that is running now, whoever started it: its index and process, or -1.
+static int running_game(DWORD* pid)
+{
+    std::wstring dirs[kGames];
+    for (int k = 0; k < kGames; k++) dirs[k] = widen(lower(u8(game_folder(k) / L"builds"))) + L"\\";
+    int found = -1;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    PROCESSENTRY32W e{}; e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(snap, &e); ok && found < 0; ok = Process32NextW(snap, &e)) {
+        const std::wstring img = widen(lower(u8(process_image(e.th32ProcessID))));
+        for (int k = 0; k < kGames && !img.empty(); k++) if (img.rfind(dirs[k], 0) == 0) { found = k; *pid = e.th32ProcessID; }
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static void front_game(DWORD pid)
+{
+    struct Find { DWORD pid; HWND w; } f = { pid, nullptr };
+    EnumWindows([](HWND w, LPARAM l) -> BOOL {
+        auto* q = (Find*)l; DWORD p = 0;
+        GetWindowThreadProcessId(w, &p);
+        if (p != q->pid || !IsWindowVisible(w) || GetWindow(w, GW_OWNER) || GetWindowTextLengthW(w) == 0) return TRUE;
+        q->w = w; return FALSE;
+    }, (LPARAM)&f);
+    if (!f.w) return;
+    if (IsIconic(f.w)) ShowWindowAsync(f.w, SW_RESTORE);
+    SetForegroundWindow(f.w);
+}
+
+// What each shortcut start did: data\shortcut_starts.txt (there is no window to see it in). Kept small.
+static void shortcut_note(const std::string& what)
+{
+    const fs::path p = exe_dir() / L"data" / L"shortcut_starts.txt";
+    std::error_code ec;
+    if (fs::file_size(p, ec) > 64 * 1024 && !ec) fs::remove(p, ec);
+    if (FILE* f = _wfopen(p.c_str(), L"ab")) {
+        SYSTEMTIME t; GetLocalTime(&t);
+        fprintf(f, "%s.%03d  %5lu  %s\r\n", stamp_now().c_str(), t.wMilliseconds, GetCurrentProcessId(), what.c_str());
+        fclose(f);
+    }
+}
+
+// This folder's launcher is open: it starts the game itself. False: none is, or it does not answer.
+static bool hand_to_launcher(int k)
+{
+    for (HWND o = FindWindowExW(nullptr, nullptr, L"RaCACiTLauncher", nullptr); o; o = FindWindowExW(nullptr, o, L"RaCACiTLauncher", nullptr)) {
+        DWORD pid = 0; GetWindowThreadProcessId(o, &pid);
+        if (_wcsicmp(process_image(pid).c_str(), exe_path().c_str()) != 0) continue;   // another RACiT folder's
+        AllowSetForegroundWindow(ASFW_ANY);
+        DWORD_PTR r = 0;
+        const bool taken = SendMessageTimeoutW(o, play_message(), (WPARAM)k, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &r) && r == 1;
+        shortcut_note(std::string(kProfiles[k]->key) + (taken ? ": given to the open launcher" : ": the open launcher does not answer"));
+        if (taken) return true;
+    }
+    return false;
+}
+
+// Plays game k with no launcher window, by Play's own way (Store::launch), and stays until it ends: Steam counts the
+// session by this process, and the log is collected as after Play. True: done. False: the launcher opens on that game
+// with *title and *text (it did not start), or with *ended as its last session (it crashed).
+static bool shortcut_play(int k, std::string* title, std::string* text, std::string* ended)
+{
+    // One start at a time in this folder: a second double click while the first one is still backing up the saves.
+    std::wstring name = widen(lower(u8(exe_dir())));
+    for (auto& c : name) if (c == L'\\') c = L'/';
+    HANDLE one = CreateMutexW(nullptr, TRUE, (L"RaCACiT-play " + name.substr(name.size() > 200 ? name.size() - 200 : 0)).c_str());
+    const bool first = one && GetLastError() != ERROR_ALREADY_EXISTS;
+    struct Close { HANDLE h; ~Close() { if (h) CloseHandle(h); } } closes{ one };
+    DWORD pid = 0;
+    const int running = running_game(&pid);
+    if (running == k) { shortcut_note(std::string(kProfiles[k]->key) + ": runs already, process " + std::to_string(pid)); front_game(pid); return true; }
+    if (running >= 0) {
+        shortcut_note(std::string(kProfiles[k]->key) + ": " + kProfiles[running]->key + " is running, process " + std::to_string(pid));
+        *title = "One at a time";
+        *text = std::string(kProfiles[running]->name) + " is running. Close it first, then start " + kProfiles[k]->name + ".";
+        MessageBoxW(nullptr, widen(*text).c_str(), widen(kProfiles[k]->name).c_str(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return true;
+    }
+    if (!first) { shortcut_note(std::string(kProfiles[k]->key) + ": another start is on its way"); return true; }
+
+    Store s(game_folder(k), kProfiles[k]);
+    g_prof = kProfiles[k];
+    void* h = nullptr;
+    const std::string r = s.launch(&h);
+    shortcut_note(std::string(kProfiles[k]->key) + (r.empty() ? ": started, process " + std::to_string(GetProcessId((HANDLE)h)) : ": not started: " + r));
+    if (!r.empty()) { *title = "Cannot start"; *text = r; return false; }
+    AllowSetForegroundWindow(GetProcessId((HANDLE)h));
+    const ULONGLONG t = GetTickCount64();
+    const fs::path relaunch = k == 2 && !s.launched_dir.empty() ? s.launched_dir / L"teleport_pid.txt" : fs::path();
+    HANDLE cur = (HANDLE)h;
+    for (;;) {
+        WaitForSingleObject(cur, INFINITE);
+        HANDLE next = relaunch.empty() ? nullptr : tod_successor(relaunch, cur);
+        if (!next) break;
+        CloseHandle(cur); cur = next;
+    }
+    DWORD code = 0; GetExitCodeProcess(cur, &code); CloseHandle(cur);
+    s.collect_log();
+    char hx[16]; snprintf(hx, sizeof hx, "0x%08lX", (unsigned long)code);
+    shortcut_note(std::string(kProfiles[k]->key) + ": ended after " + format_duration((GetTickCount64() - t) / 1000) + ", code " + hx);
+    if (code < 0xC0000000u) return true;
+    *ended = session_text((GetTickCount64() - t) / 1000, code);
+    return false;
+}
+
+// A game is running already (a shortcut's, or one that outlived the launcher that started it): it is this launcher's too.
+static bool adopt_running_game()
+{
+    DWORD pid = 0;
+    const int k = running_game(&pid);
+    HANDLE h = k < 0 ? nullptr : OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+    if (!h) return false;
+    S = g_games[k]; g_prof = S->prof;
+    FILETIME made{}, a, b, c, now;
+    GetSystemTimeAsFileTime(&now);
+    game_start = GetTickCount64();
+    if (GetProcessTimes(h, &made, &a, &b, &c)) {
+        const ULONGLONG t1 = (ULONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime, t2 = (ULONGLONG)made.dwHighDateTime << 32 | made.dwLowDateTime;
+        if (t1 > t2) game_start -= std::min(game_start, (t1 - t2) / 10000);
+    }
+    pad_want = false;   // the controller is the game's
+    follow_game(h, k == 2 ? process_image(pid).parent_path() / L"teleport_pid.txt" : fs::path());
+    return true;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 {
     // An update tries a new launcher this way before it replaces the running one.
     if (wcsstr(GetCommandLineW(), L" --self-test")) return 0;
+    // A game's shortcut: nothing of the launcher shows, unless the game did not start.
+    const int shortcut = play_argument();
+    std::string said_title, said_text;
+    if (shortcut >= 0 && (hand_to_launcher(shortcut) || shortcut_play(shortcut, &said_title, &said_text, &last_session))) return 0;
     // One launcher at a time.
     HANDLE mtx = getenv("RACACIT_LAUNCHER_SCRIPT") ? nullptr : CreateMutexW(nullptr, TRUE, L"RaCACiT-Launcher-single");   /* scripted test runs: any number */
     const bool took_over = mtx && GetLastError() == ERROR_ALREADY_EXISTS;
@@ -3062,6 +3398,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     if (store.ini.get("last_game") == kNexusProfile.key) { S = &nexus; g_prof = &kNexusProfile; }
     else if (store.ini.get("last_game") == kTodProfile.key) { S = &tod; g_prof = &kTodProfile; }
     else if (store.ini.get("last_game") == kQfbProfile.key) { S = &qfb; g_prof = &kQfbProfile; }
+    if (shortcut >= 0) { S = g_games[shortcut]; g_prof = S->prof; }
 
     WNDCLASSEXW wc{}; wc.cbSize = sizeof wc; wc.lpfnWndProc = wndproc; wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = L"RaCACiTLauncher";
@@ -3076,12 +3413,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     trace(g_hwnd ? "window made" : "no window");
     if (!g_hwnd || !g.init(g_hwnd)) { MessageBoxW(nullptr, L"Direct2D is not available.", L"RACiT Launcher", MB_ICONERROR); return 1; }
     trace("graphics ready");
+    if (adopt_running_game()) trace("a game is running");
 
     pad_th = CreateThread(nullptr, 0, pad_thread, nullptr, 0, nullptr);   // the controller, on its own thread
 
     if (!S->art_current()) { trace("art"); S->refresh_art(); }   // art from before 0.4, or left by another disc (assets/art_source.txt)
     set_screen(home);
     if (!S->game().ok) set_screen(import_screen);   // first run: where the game comes from
+    if (!said_text.empty()) message(said_title, said_text);   // a shortcut's game did not start
     trace("screen built");
     ShowWindow(g_hwnd, show == SW_HIDE ? SW_SHOWNORMAL : show);
     trace("window shown");

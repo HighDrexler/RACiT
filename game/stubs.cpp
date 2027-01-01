@@ -212,8 +212,9 @@ __attribute__((constructor)) static void racacit_register_npdrm(void)
  * English (US). This handler gives the chosen one instead and answers
  * every other id exactly as the runtime's table does (v91: LANG and
  * ENTER_BUTTON_ASSIGN 1 = Cross, 0x141 and 0x152 1, the rest of its known
- * ids 0, unknown ids logged and 0). It is registered only for a language
- * other than English, so an English game runs the runtime's own handler.
+ * ids 0, unknown ids logged and 0). It is registered for English too: the
+ * runtime's own answer is no longer 1 but the language of the PC, so a
+ * German Windows played in German with English chosen (public #229).
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write32(uint64_t a, uint32_t v);
 static uint32_t s_sys_lang = 1;   /* CELL_SYSUTIL_LANG_ENGLISH_US */
@@ -235,7 +236,7 @@ static void racacit_get_system_param_int(ppu_context* ctx)
 extern "C" void racacit_register_language(void)   /* main.cpp, after ppu_hle_init */
 {
     const char* e = getenv("RACACIT_LANGUAGE");
-    if (!e || !*e) return;
+    if (!e) e = "";
     char l[16] = {0};
     for (int i = 0; e[i] && i < 15; i++) l[i] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
     /* CELL_SYSUTIL_LANG_*, which the game's own language numbers match. */
@@ -249,7 +250,10 @@ extern "C" void racacit_register_language(void)   /* main.cpp, after ppu_hle_ini
         fprintf(stderr, "[racacit] language: %s (system language %u)\n", lang.name, s_sys_lang);
         return;
     }
-    /* English, or not one the disc has */
+    /* English (the setting's empty value), or not one the disc has: s_sys_lang stays 1. PS3_LANG still decides if set. */
+    if (const char* p = getenv("PS3_LANG"); p && *p) return;
+    ps3_hle_register_ctx(0x40E895D3u, "cellSysutilGetSystemParamInt", racacit_get_system_param_int);
+    fprintf(stderr, "[racacit] language: english\n");
 }
 
 /* ---------------------------------------------------------------------------
@@ -490,16 +494,51 @@ extern "C" void racacit_luac_trace(ppu_context* ctx, const char* name)
  * for as long as the game leaves it untouched. A box the game keeps current
  * is left exactly as computed. patch-lift calls this before the box is read.
  * RACACIT_KEEP_STALE_BOXES=1 turns it off.
+ *
+ * Not for a caster on the block's second light (public #223). func_005EDEE8
+ * takes the light at +0x150 instead of +0x100 when bit 0x1000 of the root
+ * moby's flags (+0x68) is set: a hero in the air, whose shadow then falls
+ * straight below. The game writes those boxes every frame in THAT light's
+ * space, far from the camera-space point worked out here, so each one looked
+ * stale, was replaced, and the hero had no shadow for the whole jump.
+ * RACACIT_JUMP_SHADOW=0 = the old way.
  * -----------------------------------------------------------------------*/
 extern "C" void vm_write32(uint64_t a, uint32_t v);
 static inline float racacit_rdf(uint32_t ea) { uint32_t u = vm_read32(ea); float f; memcpy(&f, &u, 4); return f; }
 static inline void  racacit_wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); vm_write32(ea, u); }
+
+/* The root of a moby's parent chain (word +0x58: slot in the low half, checked
+ * against the slot's own +0x44), walked as func_005EDEE8 does; is its shadow lit
+ * by the second light? */
+static bool racacit_second_light(uint32_t moby)
+{
+    const uint32_t base = vm_read32(0x00F5CD00), count = vm_read32(0x00F5CD18);
+    uint32_t root = moby;
+    for (int i = 0; i < 16; i++) {
+        const uint32_t link = vm_read32(root + 0x58), slot = link & 0xFFFFu;
+        if (!base || (int32_t)slot >= (int32_t)count) break;
+        const uint32_t up = base + slot * 0x180u;
+        if (vm_read32(up + 0x44) != link || up == root) break;
+        root = up;
+    }
+    return (vm_read32(root + 0x68) & 0x1000u) != 0;
+}
 
 extern "C" void racacit_caster_box(uint32_t moby)
 {
     static int off = -1;
     if (off < 0) { const char* e = getenv("RACACIT_KEEP_STALE_BOXES"); off = (e && *e == '1') ? 1 : 0; }
     if (off || !moby) return;
+    static int jump = -1;
+    if (jump < 0) { const char* e = getenv("RACACIT_JUMP_SHADOW"); jump = (e && *e == '0') ? 0 : 1; }
+    if (jump && racacit_second_light(moby)) {
+        static int lg = -1; if (lg < 0) { const char* e = getenv("RACACIT_CASTER_LOG"); lg = (e && *e == '1') ? 1 : 0; }
+        static unsigned n; if (lg && n < 400) { n++;
+            fprintf(stderr, "[caster-box] moby 0x%08X: second light, box left at (%.1f %.1f %.1f)%c", moby,
+                    0.5f * (racacit_rdf(moby + 0xA0) + racacit_rdf(moby + 0xB0)), 0.5f * (racacit_rdf(moby + 0xA4) + racacit_rdf(moby + 0xB4)),
+                    0.5f * (racacit_rdf(moby + 0xA8) + racacit_rdf(moby + 0xB8)), 10); }
+        return;
+    }
     const float sx = racacit_rdf(moby + 0x70), sy = racacit_rdf(moby + 0x74),
                 sz = racacit_rdf(moby + 0x78), r = racacit_rdf(moby + 0x7C);
     if (!(r > 0.0f) || r > 1.0e4f) return;

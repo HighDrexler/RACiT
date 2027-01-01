@@ -2473,7 +2473,7 @@ index 6b4cdbc7..c5093c3b 100644
      if (s_kb_initialized)
          return CELL_KB_ERROR_ALREADY_INITIALIZED;
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 5f8a2fa2..11ad7aec 100644
+index 5f8a2fa2..b33361f9 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -13,13 +13,19 @@
@@ -2496,7 +2496,7 @@ index 5f8a2fa2..11ad7aec 100644
  
  /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
   * wall-clock seconds. A loaded machine runs a title at a third of its usual
-@@ -91,6 +97,9 @@ typedef struct {
+@@ -91,23 +97,31 @@ typedef struct {
      u8   press_square;
      u8   press_l1;
      u8   press_r1;
@@ -2506,7 +2506,20 @@ index 5f8a2fa2..11ad7aec 100644
  } PadHostState;
  
  static int           s_pad_initialized = 0;
-@@ -101,13 +110,9 @@ static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
+ static u32           s_max_connect = 0;
+ static u32           s_port_setting[CELL_PAD_MAX_PORT_NUM];
+-static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
++static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];       /* what the title reads */
++/* What the poll fills. On Windows that is another array: the poll runs on a
++ * thread of its own there (pad_thread_main) and hands over whole states. */
++#if PAD_BACKEND_SDL2 && defined(_WIN32)
++  #define PAD_THREADED 1
++static PadHostState  s_poll_state[PAD_MAX_HOST_PORTS];
++#else
++  #define PAD_THREADED 0
++  #define s_poll_state s_host_state
++#endif
+ /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
  static int s_data_fresh[PAD_MAX_HOST_PORTS];
  
  #if PAD_BACKEND_SDL2
@@ -2521,7 +2534,7 @@ index 5f8a2fa2..11ad7aec 100644
  static int s_sdl_inited = 0;
  #endif
  
-@@ -133,7 +138,7 @@ static void pad_host_release(PadHostState* hs)
+@@ -133,7 +147,7 @@ static void pad_host_release(PadHostState* hs)
    #define pad_yield() Sleep(0)
  #else
    #include <sched.h>
@@ -2530,15 +2543,103 @@ index 5f8a2fa2..11ad7aec 100644
  #endif
  static volatile char s_poll_lock;
  static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
-@@ -487,6 +492,7 @@ static void pad_poll_xinput(void)
-         s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
-         s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+@@ -148,7 +162,7 @@ static int s_port_changed[PAD_MAX_HOST_PORTS];
+ static void pad_track_assign(void)
+ {
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        const int on = s_host_state[i].connected || i == 0;   /* port 0: the virtual pad */
++        const int on = s_poll_state[i].connected || i == 0;   /* port 0: the virtual pad */
+         if (on != s_port_reported[i]) { s_port_reported[i] = on; s_port_changed[i] = 1; }
+     }
+ }
+@@ -307,7 +321,7 @@ static void pad_poll_keyboard(void)
+     if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
+     if (off) return;
+ 
+-    PadHostState* hs = &s_host_state[0];
++    PadHostState* hs = &s_poll_state[0];
+     if (!pad_host_window_focused()) {
+         /* Release everything on focus loss, or a key held while alt-tabbing
+          * would stay down forever. */
+@@ -422,7 +436,7 @@ static void pad_poll_xinput(void)
+     const unsigned long long now = pad_now_ms();
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+         if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
+-            s_host_state[i].connected = 0;
++            s_poll_state[i].connected = 0;
+             continue;
+         }
+         XINPUT_STATE state;
+@@ -431,14 +445,14 @@ static void pad_poll_xinput(void)
+         DWORD result = p_xi_get_state ? p_xi_get_state((DWORD)i, &state)
+                                       : ERROR_DEVICE_NOT_CONNECTED;
+         if (result != ERROR_SUCCESS) {
+-            pad_host_release(&s_host_state[i]);
++            pad_host_release(&s_poll_state[i]);
+             s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
+                                  + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
+             continue;
+         }
+         s_pad_empty_until[i] = 0;
+ 
+-        s_host_state[i].connected = 1;
++        s_poll_state[i].connected = 1;
+         XINPUT_GAMEPAD* gp = &state.Gamepad;
+ 
+         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
+@@ -460,33 +474,34 @@ static void pad_poll_xinput(void)
+         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
+         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
+ 
+-        s_host_state[i].buttons = btns;
++        s_poll_state[i].buttons = btns;
+ 
+         /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Reflect about
+          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
+          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
+          * (via sagemono, PR #42) */
+-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
++        s_poll_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
++        s_poll_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
++        s_poll_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
++        s_poll_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+ 
+         /* Triggers */
+-        s_host_state[i].trigger_l2 = gp->bLeftTrigger;
+-        s_host_state[i].trigger_r2 = gp->bRightTrigger;
++        s_poll_state[i].trigger_l2 = gp->bLeftTrigger;
++        s_poll_state[i].trigger_r2 = gp->bRightTrigger;
+ 
+         /* Pressure-sensitive buttons: XInput has digital only, so 0 or 255 */
+-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
++        s_poll_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
++        s_poll_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
++        s_poll_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
++        s_poll_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
++        s_poll_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
++        s_poll_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
++        s_poll_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
++        s_poll_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
++        s_poll_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
++        s_poll_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
      }
 +
  }
  
  static void pad_init_backend(void)
-@@ -538,35 +544,42 @@ static void pad_sdl_rumble_send(int i)
+@@ -538,35 +553,42 @@ static void pad_sdl_rumble_send(int i)
  }
  
  /* ---- hot-plug ------------------------------------------------------------
@@ -2610,10 +2711,33 @@ index 5f8a2fa2..11ad7aec 100644
  }
  
  /* Close port p's controller (gone, or shutting down). */
-@@ -582,76 +595,754 @@ static void pad_sdl_close(int p, int gone)
+@@ -580,138 +602,1181 @@ static void pad_sdl_close(int p, int gone)
+     s_sdl_controllers[p] = NULL;
+     s_sdl_ids[p] = -1;
      memset(&s_rumble[p], 0, sizeof s_rumble[p]);
-     pad_host_release(&s_host_state[p]);
- }
+-    pad_host_release(&s_host_state[p]);
+-}
+-
+-/* Open every game controller SDL lists that no port has yet. */
+-static void pad_sdl_scan(void)
+-{
+-    const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+-    for (int idx = 0; idx < n; idx++) {
+-        if (!SDL_IsGameController(idx)) continue;
+-        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
+-        if (id < 0 || pad_sdl_port_of(id) >= 0) continue;
+-        const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(idx);
+-        int port = -1, back = 0;
+-        for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+-            if (!s_sdl_controllers[p] && s_sdl_had[p] && !memcmp(&s_sdl_last_guid[p], &guid, sizeof guid)) { port = p; back = 1; }
+-        for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+-            if (!s_sdl_controllers[p]) port = p;
+-        if (port < 0) return;                 /* every port has a controller */
+-        SDL_GameController* gc = SDL_GameControllerOpen(idx);
+-        if (!gc) {
+-            fprintf(stderr, "[cellPad] SDL controller %d: open failed: %s\n", idx, SDL_GetError());
++    pad_host_release(&s_poll_state[p]);
++}
 +/* ---------------------------------------------------------------------------
 + * DualSense / DualShock 4 extras (SDL's HID driver; main.cpp sets the hints)
 + *
@@ -2652,25 +2776,7 @@ index 5f8a2fa2..11ad7aec 100644
 +    rsx_host_options o; rsx_host_ui_options(&o);           /* "Fire button", live: every controller */
 +    return o.ds_swap && gc;
 +}
- 
--/* Open every game controller SDL lists that no port has yet. */
--static void pad_sdl_scan(void)
--{
--    const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
--    for (int idx = 0; idx < n; idx++) {
--        if (!SDL_IsGameController(idx)) continue;
--        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
--        if (id < 0 || pad_sdl_port_of(id) >= 0) continue;
--        const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(idx);
--        int port = -1, back = 0;
--        for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
--            if (!s_sdl_controllers[p] && s_sdl_had[p] && !memcmp(&s_sdl_last_guid[p], &guid, sizeof guid)) { port = p; back = 1; }
--        for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
--            if (!s_sdl_controllers[p]) port = p;
--        if (port < 0) return;                 /* every port has a controller */
--        SDL_GameController* gc = SDL_GameControllerOpen(idx);
--        if (!gc) {
--            fprintf(stderr, "[cellPad] SDL controller %d: open failed: %s\n", idx, SDL_GetError());
++
 +/* DualSense trigger effect blocks (11 bytes each; the formats SDL's
 + * testgamecontroller and the community trigger-effect documentation use). */
 +static void ds5_feedback(Uint8* d, int position, int strength)    /* resistance from position (0-9) on */
@@ -3050,11 +3156,11 @@ index 5f8a2fa2..11ad7aec 100644
 +    if (!gc) return;
 +    SDL_GameControllerSetPlayerIndex(gc, port);
 +    pad_ds_lightbar(gc);
-+    s_host_state[port].has_motion = 0;
++    s_poll_state[port].has_motion = 0;
 +    if (SDL_GameControllerHasSensor(gc, SDL_SENSOR_ACCEL) && SDL_GameControllerHasSensor(gc, SDL_SENSOR_GYRO)) {
 +        SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_ACCEL, SDL_TRUE);
 +        SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_GYRO, SDL_TRUE);
-+        s_host_state[port].has_motion = 1;
++        s_poll_state[port].has_motion = 1;
 +    }
 +    if (SDL_GameControllerGetType(gc) == SDL_CONTROLLER_TYPE_PS5 && pad_ds_plus()) {
 +        static int once;
@@ -3067,7 +3173,7 @@ index 5f8a2fa2..11ad7aec 100644
 +    fprintf(stderr, "[cellPad] controller %d: %s (%s)%s%s%c", port, SDL_GameControllerName(gc) ? SDL_GameControllerName(gc) : "?",
 +            drv == 'x' ? "XInput" : drv == 'h' ? "HIDAPI" : drv == 'r' ? "Raw Input" : drv == 'w' ? "Windows.Gaming.Input" :
 +            drv == 'v' ? "virtual" : "DirectInput",
-+            s_host_state[port].has_motion ? ", motion" : "",
++            s_poll_state[port].has_motion ? ", motion" : "",
 +            SDL_GameControllerGetType(gc) == SDL_CONTROLLER_TYPE_PS5 ? ", adaptive triggers" : "", 10);
 +}
 +static u16 pad_sensor10(float v)
@@ -3077,7 +3183,7 @@ index 5f8a2fa2..11ad7aec 100644
 +}
 +static void pad_ds_motion(int port, SDL_GameController* gc)
 +{
-+    PadHostState* hs = &s_host_state[port];
++    PadHostState* hs = &s_poll_state[port];
 +    hs->sensor_x = 512; hs->sensor_y = 399; hs->sensor_z = 512; hs->sensor_g = 512;
 +    if (!hs->has_motion) return;
 +    { rsx_host_options o; rsx_host_ui_options(&o); if (!o.ds_motion) return; }   /* "Motion sensors": a pad at rest */
@@ -3412,14 +3518,18 @@ index 5f8a2fa2..11ad7aec 100644
 -        if (!gc) {
 -            pad_host_release(&s_host_state[i]);
 +        if (!gc) {   /* no controller: a neutral pad (nothing held from one just unplugged); touch and keys add to it */
-+            PadHostState* hs = &s_host_state[i];
++            PadHostState* hs = &s_poll_state[i];
 +            memset(hs, 0, sizeof *hs);
 +            hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
 +            hs->sensor_x = hs->sensor_z = hs->sensor_g = 512; hs->sensor_y = 399;
              memset(&s_rumble[i], 0, sizeof s_rumble[i]);
              continue;
          }
-@@ -662,27 +1353,26 @@ static void pad_poll_sdl2(void)
+ 
+-        s_host_state[i].connected = 1;
++        s_poll_state[i].connected = 1;
+ 
+         /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
          if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
              pad_sdl_rumble_send(i);
  
@@ -3444,6 +3554,8 @@ index 5f8a2fa2..11ad7aec 100644
 -        int rt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
 -        if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
 -        if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
+-
+-        s_host_state[i].buttons = btns;
 +        /* The controller's inputs, then the game's buttons through the remap
 +         * (pad_map). Back is read through pad_select: held, it opens the menu. */
 +        unsigned char in[PIN_N] = {0}; int val[PIN_N] = {0};
@@ -3464,13 +3576,46 @@ index 5f8a2fa2..11ad7aec 100644
 +            else { const Uint64 nw = SDL_GetTicks64(); if (!tri_ms) tri_ms = nw;
 +                   g_racacit_ctx_quickselect = nw - tri_ms >= 150; } }
 +        btns = pad_map(in, val, swap, shoulders, g_racacit_ctx_quickselect, g_racacit_ctx_hoverboots, &lt, &rt);
++
++        s_poll_state[i].buttons = btns;
  
-         s_host_state[i].buttons = btns;
+         /* Analog sticks */
+-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
+-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
+-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
++        s_poll_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
++        s_poll_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
++        s_poll_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
++        s_poll_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
  
-@@ -707,11 +1397,377 @@ static void pad_poll_sdl2(void)
-         s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
-         s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
-         s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+         /* Triggers */
+-        s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
+-        s_host_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
++        s_poll_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
++        s_poll_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
+ 
+         /* Pressure: SDL has digital buttons, so 0 or 255 */
+-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
++        s_poll_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
++        s_poll_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
++        s_poll_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
++        s_poll_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
++        s_poll_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
++        s_poll_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
++        s_poll_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
++        s_poll_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
++        s_poll_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
++        s_poll_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
 +        pad_ds_motion(i, gc);
 +        const int ds_plus = SDL_GameControllerGetType(gc) == SDL_CONTROLLER_TYPE_PS5 && pad_ds_plus();
 +        if (ds_plus) pad_ds_apply(i, gc, 0);
@@ -3606,12 +3751,12 @@ index 5f8a2fa2..11ad7aec 100644
 +    float push[2] = { 0.0f, 0.0f };
 +    racit_mouse_feed(now_ns, dx, dy, 1, (float)opt->mouse_sens, opt->mouse_invert, 1, push);
 +    if (push[0] || push[1]) {
-+        PadHostState* hs = &s_host_state[0];
++        PadHostState* hs = &s_poll_state[0];
 +        hs->analog_rx = (u8)racit_stick_byte(0.0f, push[0]);
 +        hs->analog_ry = (u8)racit_stick_byte(0.0f, push[1]);
-     }
- }
- 
++    }
++}
++
 +static void pad_poll_kbm(int ignore_real)
 +{
 +    kb_init(ignore_real);
@@ -3650,7 +3795,7 @@ index 5f8a2fa2..11ad7aec 100644
 +                else if ((key == 520 && wheel > 0) || (key == 521 && wheel < 0)) held[k] = 1;
 +                if (by_key && !s_kb_is_qs[key]) held_open[k] = 1;
 +            }
-+    PadHostState* hs = &s_host_state[0];
++    PadHostState* hs = &s_poll_state[0];
 +    hs->connected = 1;   /* with no controller the keyboard is the pad (pad_poll_sdl2 left it neutral) */
 +    /* Quick select by mouse or trackpad. The ring is open while TRIANGLE is
 +     * held (150 ms, as the controller poll tells it); the game picks a slot
@@ -3779,7 +3924,7 @@ index 5f8a2fa2..11ad7aec 100644
 +                if (s_aspect < 1.0f) s_aspect = 1.0f / s_aspect;   /* landscape */
 +            } else s_aspect = 16.0f / 9.0f;
 +        }
-+        PadHostState* hs = &s_host_state[0];
++        PadHostState* hs = &s_poll_state[0];
 +        u16 b = 0; u8 lx = 128, ly = 128, rx = 128, ry = 128;
 +        /* A finger down shows the game's own controller prompts, not keycaps. */
 +        if (touch_controls_poll(s_aspect, &b, &lx, &ly, &rx, &ry)) SDL_AtomicSet(&s_racit_keyboard_prompts, 0);
@@ -3798,9 +3943,9 @@ index 5f8a2fa2..11ad7aec 100644
 +        /* Hidden (Settings open or a controller in): a finger held through it
 +         * starts over afterwards instead of jumping from where it was. */
 +        touch_controls_reset();
-+    }
-+}
-+
+     }
+ }
+ 
 +/* Extra controller mappings: gamecontrollerdb.txt (SDL's format, e.g. the
 + * community SDL_GameControllerDB file) next to the exe, in the working folder,
 + * or RACACIT_CONTROLLER_DB=<file>. SDL_GAMECONTROLLERCONFIG works too. SDL
@@ -3845,7 +3990,7 @@ index 5f8a2fa2..11ad7aec 100644
      if (!s_sdl_inited) {
          if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
              /* The game is not always the focused app: on macOS its window
-@@ -729,12 +1785,14 @@ static void pad_init_backend(void)
+@@ -729,12 +1794,14 @@ static void pad_init_backend(void)
              SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
          }
          s_sdl_inited = 1;
@@ -3863,7 +4008,7 @@ index 5f8a2fa2..11ad7aec 100644
  }
  
  static void pad_shutdown_backend(void)
-@@ -776,6 +1834,95 @@ static unsigned long long pad_now_ms(void)
+@@ -776,25 +1843,274 @@ static unsigned long long pad_now_ms(void)
  #endif
  }
  
@@ -3877,7 +4022,7 @@ index 5f8a2fa2..11ad7aec 100644
 +static void pad_note_human(void)
 +{
 +    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-+        const PadHostState* hs = &s_host_state[i];
++        const PadHostState* hs = &s_poll_state[i];
 +        if (!hs->connected) continue;
 +        if (hs->buttons || hs->trigger_l2 > 30 || hs->trigger_r2 > 30 ||
 +            abs((int)hs->analog_lx - 128) > 40 || abs((int)hs->analog_ly - 128) > 40 ||
@@ -3944,7 +4089,7 @@ index 5f8a2fa2..11ad7aec 100644
 +    if (!hold) return;
 +    int any = 0;
 +    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-+        PadHostState* hs = &s_host_state[i];
++        PadHostState* hs = &s_poll_state[i];
 +        if (hs->buttons || hs->trigger_l2 > 30 || hs->trigger_r2 > 30) any = 1;
 +        hs->buttons = 0;
 +        hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
@@ -3956,15 +4101,16 @@ index 5f8a2fa2..11ad7aec 100644
 +    if (!cap && !any) hold = 0;
 +}
 +
- static void pad_poll_backend(void)
- {
-     static unsigned long long s_last_ms = 0;
-@@ -793,7 +1940,33 @@ static void pad_poll_backend(void)
- #elif PAD_BACKEND_SDL2
-     pad_poll_sdl2();
- #endif
++/* One sweep of every port into s_poll_state. */
++static void pad_poll_now(void)
++{
 +#if PAD_BACKEND_XINPUT
-     if (!s_host_state[0].connected) pad_poll_keyboard();
++    pad_poll_xinput();
++#elif PAD_BACKEND_SDL2
++    pad_poll_sdl2();
++#endif
++#if PAD_BACKEND_XINPUT
++    if (!s_poll_state[0].connected) pad_poll_keyboard();
 +#endif
 +    /* PAD_IGNORE_REAL=1 (agent test runs, scripts/dev/play.sh): the real
 +     * controller reads as idle, so scripted input drives alone -- a pad left
@@ -3973,15 +4119,15 @@ index 5f8a2fa2..11ad7aec 100644
 +    static int ign = -1;
 +    if (ign < 0) { const char* e = getenv("PAD_IGNORE_REAL"); ign = e && *e == '1'; }
 +    { if (ign) for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-+          const int c = s_host_state[i].connected;
-+          memset(&s_host_state[i], 0, sizeof s_host_state[i]);
-+          s_host_state[i].connected = c;
-+          s_host_state[i].analog_lx = s_host_state[i].analog_ly = s_host_state[i].analog_rx = s_host_state[i].analog_ry = 128;
-+          s_host_state[i].sensor_x = s_host_state[i].sensor_y = s_host_state[i].sensor_z = s_host_state[i].sensor_g = 512;
++          const int c = s_poll_state[i].connected;
++          memset(&s_poll_state[i], 0, sizeof s_poll_state[i]);
++          s_poll_state[i].connected = c;
++          s_poll_state[i].analog_lx = s_poll_state[i].analog_ly = s_poll_state[i].analog_rx = s_poll_state[i].analog_ry = 128;
++          s_poll_state[i].sensor_x = s_poll_state[i].sensor_y = s_poll_state[i].sensor_z = s_poll_state[i].sensor_g = 512;
 +      } }
 +#if PAD_BACKEND_SDL2
 +    if (!ign) {
-+        const PadHostState* h = &s_host_state[0];
++        const PadHostState* h = &s_poll_state[0];
 +        if (h->connected && (h->buttons || h->analog_lx < 100 || h->analog_lx > 156 ||
 +            h->analog_ly < 100 || h->analog_ly > 156 || h->analog_rx < 100 || h->analog_rx > 156 ||
 +            h->analog_ry < 100 || h->analog_ry > 156)) SDL_AtomicSet(&s_racit_keyboard_prompts, 0);
@@ -3990,10 +4136,197 @@ index 5f8a2fa2..11ad7aec 100644
 +#endif
 +    pad_note_human();
 +    pad_ui_capture();
-     pad_track_assign();
++    pad_track_assign();
++}
++
++/* ---------------------------------------------------------------------------
++ * The controller thread (Windows)
++ *
++ * SDL_GameControllerUpdate also runs every driver's device detection: when
++ * Windows reports a device change (a controller, a headset, a USB hub waking
++ * up), SDL lists the HID and DirectInput devices again on the thread that
++ * polls, for 100 ms and more. That thread was the game's main thread: each
++ * search was a 117-166 ms frame, five of them within four seconds in one run
++ * (2026-12-27). So the whole poll, the rumble and the trigger effects run on a
++ * thread of their own. The game's read asks it for a fresh poll and waits for
++ * the answer (some 50 us, as late as the poll itself used to be); an answer
++ * that takes longer than PAD_THREAD_WAIT_MS is a search, and the game goes on
++ * with the last state until it is done. One poll a read, as before: the mouse
++ * motion a poll takes is never lost to a poll nobody read.
++ *   PAD_THREAD=0          polled on the game's threads, as before
++ *   PAD_TEST_SEARCH=<ms>  a test: every 120th poll takes that long
++ * -------------------------------------------------------------------------*/
++#if PAD_THREADED
++#define PAD_THREAD_WAIT_MS 2
++static HANDLE        s_pt_ev, s_pt_done_ev;      /* to the thread: something to do; from it: a poll is done */
++static volatile LONG s_pt_on;                    /* the thread serves the reads */
++static volatile LONG s_pt_ask, s_pt_done;        /* polls asked for, the last one answered */
++static volatile LONG s_pt_guest;                 /* one reader asks at a time */
++static volatile LONG s_pt_cmd;                   /* 1 start the backend, 2 close it */
++static volatile LONG s_pt_act[PAD_MAX_HOST_PORTS];   /* 0x10000 | large << 8 | small: a rumble request */
++static LONG          s_pt_taken;                 /* the answer s_host_state holds (the reader's) */
++static SRWLOCK       s_pt_lk = SRWLOCK_INIT;
++static PadHostState  s_pt_state[PAD_MAX_HOST_PORTS]; /* the last finished poll; under s_pt_lk */
++static void pad_act_apply(u32 port_no, unsigned mot_lg, unsigned mot_sm);
++
++static DWORD WINAPI pad_thread_main(LPVOID arg)
++{
++    (void)arg;
++    int open = 0, slow = 0; unsigned n = 0;
++    const char* te = getenv("PAD_TEST_SEARCH"); const int test_ms = te ? atoi(te) : 0;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++    for (;;) {
++        const LONG ask = InterlockedCompareExchange(&s_pt_ask, 0, 0);
++        const LONG cmd = InterlockedExchange(&s_pt_cmd, 0);
++        if (cmd == 1) { pad_init_backend(); open = 1; }
++        if (cmd == 2) { pad_shutdown_backend(); open = 0; }
++        if (ask != s_pt_done) {
++            if (open) {
++                const unsigned long long t0 = pad_now_ms();
++                MSG m;   /* SDL's device windows, when this thread started the subsystem */
++                while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
++                if (test_ms > 0 && ++n % 120 == 0) Sleep((DWORD)test_ms);
++                pad_poll_now();
++                const unsigned long long el = pad_now_ms() - t0;
++                if (cmd != 1 && el >= 40 && slow < 20) {
++                    slow++;
++                    fprintf(stderr, "[cellPad] the controller poll took %llu ms (a device search); the game did not wait for it%c", el, 10);
++                }
++            }
++            AcquireSRWLockExclusive(&s_pt_lk);
++            memcpy(s_pt_state, s_poll_state, sizeof s_pt_state);
++            ReleaseSRWLockExclusive(&s_pt_lk);
++            InterlockedExchange(&s_pt_done, ask);
++            SetEvent(s_pt_done_ev);
++        }
++        for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
++            const LONG a = InterlockedExchange(&s_pt_act[p], 0);
++            if (a && open) pad_act_apply((u32)p, (unsigned)(a >> 8) & 255u, (unsigned)a & 255u);
++        }
++        WaitForSingleObject(s_pt_ev, INFINITE);
++    }
++}
++
++/* A fresh poll into s_host_state, waiting up to `ms` for it. One caller at a time. */
++static void pad_thread_ask(DWORD ms)
++{
++    const LONG last = s_pt_ask;
++    LONG done = InterlockedCompareExchange(&s_pt_done, 0, 0);
++    if (done == last) {              /* else the thread is still at the poll before: the last state serves */
++        const LONG ask = last + 1;
++        InterlockedExchange(&s_pt_ask, ask);
++        SetEvent(s_pt_ev);
++        while ((done = InterlockedCompareExchange(&s_pt_done, 0, 0)) != ask)
++            if (WaitForSingleObject(s_pt_done_ev, ms) != WAIT_OBJECT_0) {
++                done = InterlockedCompareExchange(&s_pt_done, 0, 0);
++                break;
++            }
++    }
++    if (done != s_pt_taken) {
++        AcquireSRWLockShared(&s_pt_lk);
++        memcpy(s_host_state, s_pt_state, sizeof s_host_state);
++        ReleaseSRWLockShared(&s_pt_lk);
++        s_pt_taken = done;
++    }
++}
++
++/* Start the backend on the thread (made on the first call) and wait for its first poll. */
++static int pad_thread_start(void)
++{
++    const char* e = getenv("PAD_THREAD");
++    if (e && *e == '0') return 0;
++    if (!s_pt_ev) {
++        s_pt_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
++        s_pt_done_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
++        HANDLE h = s_pt_ev && s_pt_done_ev ? CreateThread(NULL, 0, pad_thread_main, NULL, 0, NULL) : NULL;
++        if (!h) { fprintf(stderr, "[cellPad] no controller thread (error %lu): polled on the game's threads%c", GetLastError(), 10); return 0; }
++        CloseHandle(h);
++    }
++    InterlockedExchange(&s_pt_cmd, 1);
++    pad_thread_ask(20000);
++    InterlockedExchange(&s_pt_on, 1);
++    return 1;
++}
++static void pad_thread_close(void)
++{
++    InterlockedExchange(&s_pt_on, 0);
++    InterlockedExchange(&s_pt_cmd, 2);
++    pad_thread_ask(2000);
++}
++#endif
++
+ static void pad_poll_backend(void)
+ {
+     static unsigned long long s_last_ms = 0;
+     unsigned long long now = pad_now_ms();
+     if (s_last_ms && now - s_last_ms < PAD_POLL_INTERVAL_MS) return;
++#if PAD_THREADED
++    if (s_pt_on) {
++        if (InterlockedCompareExchange(&s_pt_guest, 1, 0)) return;   /* another thread is asking: its result serves this read */
++        s_last_ms = now;
++        pad_thread_ask(PAD_THREAD_WAIT_MS);
++        for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
++        InterlockedExchange(&s_pt_guest, 0);
++        return;
++    }
++#endif
+     if (!pad_lock_try()) return;   /* another thread is polling: its result serves this read */
+     s_last_ms = now;
+     /* A real pad streams reports at roughly this rate whether or not anything
+      * changed, and libpad buffers them; a fresh sweep is a fresh report for
+      * every port. cellPadGetData hands each one out exactly once. */
+     for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
+-
+-#if PAD_BACKEND_XINPUT
+-    pad_poll_xinput();
+-#elif PAD_BACKEND_SDL2
+-    pad_poll_sdl2();
++    pad_poll_now();
++#if PAD_THREADED
++    memcpy(s_host_state, s_poll_state, sizeof s_host_state);
+ #endif
+-    if (!s_host_state[0].connected) pad_poll_keyboard();
+-    pad_track_assign();
      pad_unlock();
  }
-@@ -867,6 +2040,103 @@ void cellPad_poll(void)
+ 
+@@ -822,9 +2138,14 @@ s32 cellPadInit(u32 max_connect)
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
+         pad_host_release(&s_host_state[i]);
+ 
+-    pad_lock();
+-    pad_init_backend();
+-    pad_unlock();
++#if PAD_THREADED
++    if (!pad_thread_start())
++#endif
++    {
++        pad_lock();
++        pad_init_backend();
++        pad_unlock();
++    }
+ 
+     /* Do an initial poll to detect connected controllers */
+     pad_poll_backend();
+@@ -845,9 +2166,14 @@ s32 cellPadEnd(void)
+     if (!s_pad_initialized)
+         return CELL_PAD_ERROR_NOT_OPENED;
+ 
+-    pad_lock();
+-    pad_shutdown_backend();
+-    pad_unlock();
++#if PAD_THREADED
++    if (s_pt_on) pad_thread_close(); else
++#endif
++    {
++        pad_lock();
++        pad_shutdown_backend();
++        pad_unlock();
++    }
+ 
+     s_pad_initialized = 0;
+     s_max_connect = 0;
+@@ -867,6 +2193,103 @@ void cellPad_poll(void)
   * were fixed.) These used to be redeclared here with a 64-bit address
   * parameter, which conflicts with the header now that it is included. */
  
@@ -4097,7 +4430,7 @@ index 5f8a2fa2..11ad7aec 100644
  s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  {
      { static int _once = 0;
-@@ -883,6 +2153,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+@@ -883,6 +2306,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  
      /* Poll fresh state */
      pad_poll_backend();
@@ -4105,7 +4438,7 @@ index 5f8a2fa2..11ad7aec 100644
  
      /* YDKJ_INJECT_PAD: the game's wait loop polls the pad (cellPadSetActDirect /
       * GetData) -- if it's parked on a "press button" prompt after loading, no
-@@ -977,7 +2248,7 @@ skip_inject: ;
+@@ -977,7 +2401,7 @@ skip_inject: ;
       * human at the pad. Env-gated test scaffolding, off by default. */
      { static int s_ap = -1; static unsigned s_apn = 0;
        if (s_ap < 0) s_ap = getenv("PAD_AUTOPRESS") ? 1 : 0;
@@ -4114,7 +4447,7 @@ index 5f8a2fa2..11ad7aec 100644
            unsigned ph = s_apn++ % 240;
            if (ph < 12)
                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x40;   /* CROSS */
-@@ -1013,7 +2284,7 @@ skip_inject: ;
+@@ -1013,7 +2437,7 @@ skip_inject: ;
                       *p ? " -- TRUNCATED at 256, the rest are ignored" : "");
            }
        }
@@ -4123,7 +4456,7 @@ index 5f8a2fa2..11ad7aec 100644
            double now = pad_clock(t0);
            /* Latch, do not window. A fixed time window is missed whenever the
             * title stops polling the pad for longer than the window (it does
-@@ -1050,31 +2321,121 @@ skip_inject: ;
+@@ -1050,31 +2474,121 @@ skip_inject: ;
       */
      { static int s_pf = -1; static char pf_path[512];
        static unsigned held_mask = 0; static int held_n = 0;
@@ -4256,7 +4589,7 @@ index 5f8a2fa2..11ad7aec 100644
      /* Analog sticks */
      /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
       * fixed positions. Rubber Ducky drives its camera from the sticks and never
-@@ -1093,7 +2454,7 @@ skip_inject: ;
+@@ -1093,7 +2607,7 @@ skip_inject: ;
                   sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
                   s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
                   s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
@@ -4265,7 +4598,7 @@ index 5f8a2fa2..11ad7aec 100644
                    hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
                    hs->connected = 1; }
        /* PAD_SWEEP=<seconds per step>: walk the sticks through a fixed set of
-@@ -1104,7 +2465,7 @@ skip_inject: ;
+@@ -1104,7 +2618,7 @@ skip_inject: ;
        { static int sw = -1; static clock_t t0 = 0;
          if (sw < 0) { const char* e = getenv("PAD_SWEEP");
                        sw = e ? atoi(e) : 0; if (sw < 0) sw = 0; }
@@ -4274,7 +4607,7 @@ index 5f8a2fa2..11ad7aec 100644
              static const unsigned char steps[9][4] = {
                  {128,128,128,128},
                  {128,  0,128,128}, {128,255,128,128},
-@@ -1172,10 +2533,40 @@ skip_inject: ;
+@@ -1172,10 +2686,40 @@ skip_inject: ;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
          data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
@@ -4315,13 +4648,18 @@ index 5f8a2fa2..11ad7aec 100644
      /* A non-zero len means "here is a CHANGE packet" -- the constant is literally
       * named CELL_PAD_LEN_CHANGE_DEFAULT. Hardware reports len = 0 once the port
       * has nothing new, and titles DRAIN on that: The Simpsons Arcade Game's
-@@ -1496,9 +2887,64 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
- #endif
+@@ -1466,6 +3010,75 @@ s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info)
+     return CELL_OK;
+ }
  
- #if PAD_BACKEND_SDL2
--    pad_lock();
--    pad_sdl_rumble_send((int)port_no);
--    pad_unlock();
++#if PAD_BACKEND_SDL2
++/* The motors the title asked for (0-255 each), to port_no's controller: on the controller thread where there is one. */
++static void pad_act_apply(u32 port_no, unsigned mot_lg, unsigned mot_sm)
++{
++    u16 lo, hi;
++    pad_rumble_levels((u8)mot_sm, (u8)mot_lg, &lo, &hi);
++    s_rumble[port_no].lo = lo;
++    s_rumble[port_no].hi = hi;
 +    /* DualSense, Rift Apart layout: while the fire trigger is held and the game
 +     * rumbles (a shot, a hit), the trigger itself kicks -- a vibration in R2
 +     * scaled by the rumble -- and goes back to the weapon resistance when
@@ -4333,9 +4671,9 @@ index 5f8a2fa2..11ad7aec 100644
 +        rsx_host_options o; rsx_host_ui_options(&o);
 +        const int s_trig_off = !o.ds_triggers;
 +        /* large motor 0-255; the small one is on/off */
-+        const int lg = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], sm = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] ? 255 : 0;
++        const int lg = (int)mot_lg, sm = mot_sm ? 255 : 0;
 +        const int m = lg > sm ? lg : sm;
-+        const int firing = (s_host_state[port_no].buttons & CELL_PAD_CTRL_R1) != 0;
++        const int firing = (s_poll_state[port_no].buttons & CELL_PAD_CTRL_R1) != 0;
 +        const int want = (!s_trig_off && firing && m) ? 1 + (m * 7) / 255 : 0;   /* amplitude 1-8, 0 = none */
 +        if (!s_dsw_events && want != s_kick[port_no]) {
 +            s_kick[port_no] = want;
@@ -4353,11 +4691,11 @@ index 5f8a2fa2..11ad7aec 100644
 +        extern volatile unsigned long long g_racacit_rumble_ms;
 +        if (port_no == 0 && g_racacit_ds_haptics && s_sdl_controllers[0] &&
 +            SDL_GameControllerGetType(s_sdl_controllers[0]) == SDL_CONTROLLER_TYPE_PS5) {
-+            g_racacit_rumble_lg = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE];
-+            g_racacit_rumble_sm = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL];
++            g_racacit_rumble_lg = mot_lg;
++            g_racacit_rumble_sm = mot_sm;
 +            g_racacit_rumble_ms = SDL_GetTicks64();
 +            s_rumble[0].sent_ms = 0;   /* no SDL rumble to renew while haptics carry it */
-+            return CELL_OK;
++            return;
 +        }
 +    }
 +    if (port_no < PAD_MAX_HOST_PORTS && s_sdl_controllers[port_no]) {
@@ -4375,10 +4713,49 @@ index 5f8a2fa2..11ad7aec 100644
 +         * kick above, the fire trigger rumbles while held and the game rumbles. */
 +        if (o.ds_triggers && pad_swap(s_sdl_controllers[port_no]) &&
 +            SDL_GameControllerHasRumbleTriggers(s_sdl_controllers[port_no])) {
-+            const unsigned lg = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], sm = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] ? 255u : 0u;
-+            const int firing = (s_host_state[port_no].buttons & CELL_PAD_CTRL_R1) != 0;
++            const unsigned lg = mot_lg, sm = mot_sm ? 255u : 0u;
++            const int firing = (s_poll_state[port_no].buttons & CELL_PAD_CTRL_R1) != 0;
 +            SDL_GameControllerRumbleTriggers(s_sdl_controllers[port_no], 0, (Uint16)(firing ? (lg > sm ? lg : sm) * k / 2u : 0u), 100);
 +        }
++    }
++}
++#endif
++
+ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ {
+     if (!s_pad_initialized)
+@@ -1479,13 +3092,12 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+     if (port_no >= PAD_MAX_HOST_PORTS)
+         return CELL_OK;
+ 
++#if PAD_BACKEND_XINPUT
+     u16 lo, hi;
+     pad_rumble_levels(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+                       param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], &lo, &hi);
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
+-
+-#if PAD_BACKEND_XINPUT
+     /* XInput keeps the motors at what they were last set to: no renewal. */
+     if (s_host_state[port_no].connected) {
+         XINPUT_VIBRATION vib;
+@@ -1496,9 +3108,17 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ #endif
+ 
+ #if PAD_BACKEND_SDL2
+-    pad_lock();
+-    pad_sdl_rumble_send((int)port_no);
+-    pad_unlock();
++    if (port_no < PAD_MAX_HOST_PORTS) {
++        const unsigned mot_lg = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE] & 255u, mot_sm = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] & 255u;
++  #if PAD_THREADED
++        if (s_pt_on) {
++            InterlockedExchange(&s_pt_act[port_no], (LONG)(0x10000u | mot_lg << 8 | mot_sm));
++            SetEvent(s_pt_ev);
++            return CELL_OK;
++        }
++  #endif
++        pad_act_apply(port_no, mot_lg, mot_sm);
 +    }
  #endif
  
@@ -37712,6 +38089,84 @@ index 30538f14..996552df 100644
  static inline UINT  timeBeginPeriod(UINT period)      { (void)period; return TIMERR_NOERROR; }
  static inline UINT  timeEndPeriod(UINT period)        { (void)period; return TIMERR_NOERROR; }
  
+diff --git a/runtime/platform/x86_no_avx2.h b/runtime/platform/x86_no_avx2.h
+new file mode 100644
+index 00000000..bdce16cf
+--- /dev/null
++++ b/runtime/platform/x86_no_avx2.h
+@@ -0,0 +1,72 @@
++/* x86_no_avx2.h -- what the older-CPU build (x86-64-v2: SSE4.2, no AVX2, no FMA) uses in place of a few
++ * instructions: per-lane shifts and four fused multiply-adds (fma() for the lifted code: fast_libc_win64.c).
++ * The same bits as the AVX2/FMA instructions (runtime/spu/tests/test_x86_no_avx2.c checks them against the
++ * hardware). Everything is empty in the normal build. From rac-tod. */
++#ifndef X86_NO_AVX2_H
++#define X86_NO_AVX2_H
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_1__) && !defined(__AVX2__) && !defined(__FMA__)
++#define X86_NO_AVX2 1
++#include <stdint.h>
++#include <string.h>
++#include <smmintrin.h>
++#define XNA static inline __attribute__((always_inline, unused))
++
++/* ---- vpsllvd / vpsrlvd / vpsravd: each lane by its own count, 32 and more gives 0 (or the sign) ---- */
++XNA __m128i xna_pow2(__m128i n) {                        /* 2^n for n < 32 (2^31 converts to 0x80000000) */
++    return _mm_cvttps_epi32(_mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(n, 23), _mm_set1_epi32(0x3F800000))));
++}
++XNA __m128i xna_sllv(__m128i x, __m128i n) {
++    const __m128i ok = _mm_cmpeq_epi32(_mm_srli_epi32(n, 5), _mm_setzero_si128());
++    return _mm_and_si128(_mm_mullo_epi32(x, xna_pow2(_mm_and_si128(n, _mm_set1_epi32(31)))), ok);
++}
++#define XNA_EACH(shift, x, n) \
++    const __m128i r0 = shift(x, _mm_cvtepu32_epi64(n)), r1 = shift(x, _mm_srli_epi64(n, 32)), \
++                  r2 = shift(x, _mm_unpackhi_epi32(n, _mm_setzero_si128())), r3 = shift(x, _mm_srli_si128(n, 12)); \
++    return _mm_blend_epi16(_mm_blend_epi16(r0, r1, 0x0C), _mm_blend_epi16(r2, r3, 0xC0), 0xF0)
++XNA __m128i xna_srlv(__m128i x, __m128i n) { XNA_EACH(_mm_srl_epi32, x, n); }
++XNA __m128i xna_srav(__m128i x, __m128i n) { XNA_EACH(_mm_sra_epi32, x, n); }
++XNA __m128i xna_rotlv(__m128i x, __m128i n) {            /* n < 32: x * 2^n in 64 bits, the high half put back below */
++    const __m128i p = xna_pow2(n);
++    const __m128 e = _mm_castsi128_ps(_mm_mul_epu32(x, p));
++    const __m128 o = _mm_castsi128_ps(_mm_mul_epu32(_mm_srli_epi64(x, 32), _mm_srli_epi64(p, 32)));
++    const __m128i lo = _mm_castps_si128(_mm_shuffle_ps(e, o, _MM_SHUFFLE(2, 0, 2, 0)));
++    const __m128i hi = _mm_castps_si128(_mm_shuffle_ps(e, o, _MM_SHUFFLE(3, 1, 3, 1)));
++    return _mm_shuffle_epi32(_mm_or_si128(lo, hi), _MM_SHUFFLE(3, 1, 2, 0));
++}
++
++/* ---- four singles fused, in the truncating mode only (every SPU routine runs in it): the product of two
++ * singles is exact in double, the sum is truncated at 53 bits and then at 24, which is one truncation ---- */
++XNA __m128 xna_fmadd_rz(__m128 x, __m128 y, __m128 z) {
++    const __m128d lo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)), _mm_cvtps_pd(z));
++    const __m128d hi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(y, y))),
++                                  _mm_cvtps_pd(_mm_movehl_ps(z, z)));
++    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
++}
++XNA __m128 xna_neg(__m128 v) { return _mm_xor_ps(v, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))); }
++
++/* ---- four singles fused, round to nearest (the PPU's vector unit): the sum is rounded to odd in double (the
++ * dropped part, from Knuth's TwoSum, sets the last bit), so the second rounding cannot go wrong ---- */
++XNA __m128d xna_add_odd(__m128d p, __m128d z) {
++    const __m128d s = _mm_add_pd(p, z), bb = _mm_sub_pd(s, p);
++    const __m128d err = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(z, bb));
++    const __m128d inexact = _mm_or_pd(_mm_cmplt_pd(err, _mm_setzero_pd()), _mm_cmpgt_pd(err, _mm_setzero_pd()));
++    const __m128i opp = _mm_shuffle_epi32(_mm_srai_epi32(_mm_castpd_si128(_mm_xor_pd(err, s)), 31), _MM_SHUFFLE(3, 3, 1, 1));
++    const __m128i odd = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(s), opp), _mm_set1_epi64x(1));
++    return _mm_blendv_pd(s, _mm_castsi128_pd(odd), inexact);
++}
++XNA __m128 xna_fmadd_rn(__m128 x, __m128 y, __m128 z) {
++    const __m128d lo = xna_add_odd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)), _mm_cvtps_pd(z));
++    const __m128d hi = xna_add_odd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(y, y))),
++                                   _mm_cvtps_pd(_mm_movehl_ps(z, z)));
++    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
++}
++
++/* Out of line, for the rare case beside an inline fast form. */
++#if defined(_WIN32)
++static __attribute__((noinline, unused, vectorcall))
++#else
++static __attribute__((noinline, unused))
++#endif
++__m128 xna_fmadd_rn_ool(__m128 x, __m128 y, __m128 z) { return xna_fmadd_rn(x, y, z); }
++#endif /* older-CPU build */
++#endif /* X86_NO_AVX2_H */
 diff --git a/runtime/ppu/lwc_quiet.h b/runtime/ppu/lwc_quiet.h
 new file mode 100644
 index 00000000..0370ac1b
@@ -38472,7 +38927,7 @@ index 5148b384..b8852395 100644
       * call it makes. WAITBT_EVERY only samples threads that are blocking on an
       * event queue, which misses a thread that stops looping while it is BUSY --
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index ea7de18a..d89500c3 100644
+index ea7de18a..f1610d0a 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -40,6 +40,14 @@
@@ -38549,15 +39004,15 @@ index ea7de18a..d89500c3 100644
  static uint32_t s_t2_id[SAMP_TIDS2];
  static uint64_t s_t2_guest[SAMP_TIDS2], s_t2_ntdll[SAMP_TIDS2], s_t2_other[SAMP_TIDS2];
 +static uintptr_t s_t2_rip[SAMP_TIDS2];   /* the last non-guest, non-ntdll pc: names a busy host thread */
- 
--static void samp_tid2(uint32_t tid, int guest, int ntdll)
++
 +/* PS3_SAMPLE_STACK=1: per thread, which guest functions (innermost lifted
 + * frame on the stack, so a wait inside a syscall is charged to its caller).
 + * "Thread X is busy" says nothing; "thread X is in func_Y" names the job. */
 +#define SAMP_T2FN 24
 +static uint32_t s_t2_fn[SAMP_TIDS2][SAMP_T2FN];
 +static uint64_t s_t2_fc[SAMP_TIDS2][SAMP_T2FN];
-+
+ 
+-static void samp_tid2(uint32_t tid, int guest, int ntdll)
 +static uintptr_t s_samp_last_rip;
 +static void samp_tid2(uint32_t tid, int guest, int ntdll, uint32_t fn)
  {
@@ -39755,6 +40210,28 @@ index ea7de18a..d89500c3 100644
      fn(&ctx);
      while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
      return 0;
+@@ -4341,3 +5088,21 @@ extern "C" void ppu_guest_callstack(const char* tag)
+ #endif
+ }
+ 
++
++/* The Cell's "or r31,r31,r31" inside a busy-wait (scripts/patch_lift.py step 17; from Into the Nexus): one pause a run
++ * of hints, and every 256th time the core goes to a thread that is ready. PPU_SPIN_HINT=0: nothing, as before. */
++extern "C" void ppu_spin_hint(void)
++{
++    static int s_on = -1;
++    if (__builtin_expect(s_on < 0, 0)) { const char* e = getenv("PPU_SPIN_HINT"); s_on = !(e && *e == '0'); }
++    if (!s_on) return;
++#if defined(__x86_64__) || defined(_M_X64)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__)
++    __asm__ volatile("yield");
++#endif
++#ifdef _WIN32
++    static PPU_THREAD_LOCAL uint32_t t_n;
++    if ((++t_n & 255u) == 0) SwitchToThread();
++#endif
++}
 diff --git a/runtime/ppu/ppu_stack_read.h b/runtime/ppu/ppu_stack_read.h
 new file mode 100644
 index 00000000..7ca6c157
@@ -40255,16 +40732,17 @@ index fd2c2078..8a30ac25 100644
  }
  
 diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
-index f1646788..7af069df 100644
+index f1646788..c1dbb251 100644
 --- a/runtime/ppu/ppu_vmx.h
 +++ b/runtime/ppu/ppu_vmx.h
-@@ -19,6 +19,13 @@
+@@ -19,6 +19,14 @@
  #include <string.h>
  #include <math.h>
  
 +#if defined(__SSE4_1__) && !defined(VMX_SCALAR)
 +#define VMX_X86 1
 +#include <immintrin.h>   /* (outside extern "C": it brings in <stdlib.h>) */
++#include "../platform/x86_no_avx2.h"
 +#else
 +#define VMX_X86 0
 +#endif
@@ -40272,7 +40750,7 @@ index f1646788..7af069df 100644
  #ifdef __cplusplus
  extern "C" {
  #endif
-@@ -89,16 +96,16 @@ VMX_INL void vmx_sb(uint8_t* v, int i, uint8_t x) { v[i] = x; }
+@@ -89,16 +97,16 @@ VMX_INL void vmx_sb(uint8_t* v, int i, uint8_t x) { v[i] = x; }
  /* rotates / shifts: count from the low bits of the matching element of B */
  VMX_BIN(vmx_vrlb, 16, vmx_b, vmx_sb, (uint8_t)((x << (y & 7)) | (x >> ((8 - (y & 7)) & 7))))
  VMX_BIN(vmx_vrlh, 8, vmx_h, vmx_sh, (uint16_t)((x << (y & 15)) | (x >> ((16 - (y & 15)) & 15))))
@@ -40293,7 +40771,7 @@ index f1646788..7af069df 100644
  
  /* averages: (a + b + 1) >> 1 without overflow */
  VMX_BIN(vmx_vavgub, 16, vmx_b, vmx_sb, (uint8_t)((x + y + 1) >> 1))
-@@ -231,7 +238,7 @@ VMX_INL void vmx_vupkpx(VMX_D, VMX_B, int lo) { const uint8_t* b = (const uint8_
+@@ -231,7 +239,7 @@ VMX_INL void vmx_vupkpx(VMX_D, VMX_B, int lo) { const uint8_t* b = (const uint8_
          r[4 * i + 2] = (h >> 5) & 0x1F; r[4 * i + 3] = h & 0x1F; } VMX_OUT; }
  VMX_INL void vmx_vupksb(VMX_D, VMX_B, int lo) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
      for (int i = 0; i < 8; i++) vmx_sh(r, i, (uint16_t)(int16_t)(int8_t)b[i + 8 * lo]); VMX_OUT; }
@@ -40302,7 +40780,7 @@ index f1646788..7af069df 100644
      for (int i = 0; i < 4; i++) vmx_sw(r, i, (uint32_t)(int32_t)(int16_t)vmx_h(b, i + 4 * lo)); VMX_OUT; }
  
  /* ---- whole-vector shifts ---- */
-@@ -270,10 +277,10 @@ VMX_INL float vmx_minf(float x, float y) {
+@@ -270,10 +278,10 @@ VMX_INL float vmx_minf(float x, float y) {
      if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
      return x < y ? x : y;
  }
@@ -40317,7 +40795,7 @@ index f1646788..7af069df 100644
  
  /* Fused multiply-add without a libm call per lane. Without -mfma, fmaf is a
   * software routine on MinGW, and vmaddfp/vnmsubfp called it once per lane. The
-@@ -285,8 +292,8 @@ VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
+@@ -285,8 +293,8 @@ VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
   * ASSUMPTION: the host rounding mode is round-to-nearest (nothing in the
   * runtime changes MXCSR). */
  VMX_INL float vmx_fmaf(float x, float z, float y) {
@@ -40328,7 +40806,7 @@ index f1646788..7af069df 100644
  #else
      const double s = (double)x * (double)z + (double)y;
      uint64_t u; memcpy(&u, &s, sizeof u);
-@@ -296,49 +303,101 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
+@@ -296,49 +304,101 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
      return fmaf(x, z, y);
  #endif
  }
@@ -40442,7 +40920,7 @@ index f1646788..7af069df 100644
      for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_pow2((int)(uimm & 31u)); uint32_t v;
          if (f != f) v = 0;
          else if (f < 0.0f) { v = 0; *vscr |= VMX_SAT; }
-@@ -354,24 +413,216 @@ VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none =
+@@ -354,24 +414,229 @@ VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none =
  VMX_INL void vmx_sb64(uint8_t* v, int i, uint64_t x) { v[i] = (uint8_t)x; }
  VMX_INL void vmx_sh64(uint8_t* v, int i, uint64_t x) { vmx_sh(v, i, (uint16_t)x); }
  VMX_INL void vmx_sw64(uint8_t* v, int i, uint64_t x) { vmx_sw(v, i, (uint32_t)x); }
@@ -40537,7 +41015,13 @@ index f1646788..7af069df 100644
 +}
 +#else
 +/* No FMA: the sum in double, rounded to float, where that is the fused result (vmx_fmaf above says when);
-+ * *ok = 0 when some lane is not such a case, and the reference does all four. */
++ * *ok = 0 when some lane is not such a case (a result of zero is the common one), and all four are done again
++ * with the sum rounded to odd, or by the reference. */
++#ifdef X86_NO_AVX2
++#define VMX_XFMA_REDO(x, z, y, neg, ref) vmx_xst(d_, vmx_xflush(vmx_xfix(_mm_xor_si128(VMX_XI(xna_fmadd_rn_ool(VMX_XF(x), VMX_XF(z), VMX_XF(y))), neg)), nj))
++#else
++#define VMX_XFMA_REDO(x, z, y, neg, ref) ref
++#endif
 +VMX_INL __m128 vmx_xfma(__m128 x, __m128 z, __m128 y, int* ok) {
 +    __m128d s[2]; int good = 1;
 +    for (int k = 0; k < 2; k++) {
@@ -40555,14 +41039,14 @@ index f1646788..7af069df 100644
 +VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
 +    const __m128i nj = vmx_xnj(vscr), x = vmx_xflush(vmx_xld(a_), nj), y = vmx_xflush(vmx_xld(b_), nj), z = vmx_xflush(vmx_xld(c_), nj);
 +    int ok; const __m128 r = vmx_xfma(VMX_XF(x), VMX_XF(z), VMX_XF(y), &ok);
-+    if (__builtin_expect(!ok, 0)) { vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); return; }
++    if (__builtin_expect(!ok, 0)) { VMX_XFMA_REDO(x, z, y, _mm_setzero_si128(), vmx_vmaddfp_ref(d_, a_, b_, c_, vscr)); return; }
 +    vmx_xst(d_, VMX_XI(r));   /* (every lane is a normal number) */
 +}
 +VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
 +    const __m128i s = _mm_set1_epi32((int)0x80000000u);
 +    const __m128i nj = vmx_xnj(vscr), x = vmx_xflush(vmx_xld(a_), nj), y = _mm_xor_si128(vmx_xflush(vmx_xld(b_), nj), s), z = vmx_xflush(vmx_xld(c_), nj);
 +    int ok; const __m128 r = vmx_xfma(VMX_XF(x), VMX_XF(z), VMX_XF(y), &ok);
-+    if (__builtin_expect(!ok, 0)) { vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr); return; }
++    if (__builtin_expect(!ok, 0)) { VMX_XFMA_REDO(x, z, y, s, vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr)); return; }
 +    vmx_xst(d_, _mm_xor_si128(VMX_XI(r), s));
 +}
 +#endif
@@ -40621,6 +41105,13 @@ index f1646788..7af069df 100644
 +VMX_XSH(vmx_vsrw, _mm_srlv_epi32(x, n))
 +VMX_XSH(vmx_vsraw, _mm_srav_epi32(x, n))
 +VMX_XSH(vmx_vrlw, _mm_or_si128(_mm_sllv_epi32(x, n), _mm_srlv_epi32(x, _mm_sub_epi32(_mm_set1_epi32(32), n))))
++#undef VMX_XSH
++#elif defined(X86_NO_AVX2)
++#define VMX_XSH(name, op) VMX_INL void name(VMX_D, VMX_A, VMX_B) { const __m128i x = vmx_xld(a_), n = _mm_and_si128(vmx_xld(b_), _mm_set1_epi32(31)); vmx_xst(d_, op); }
++VMX_XSH(vmx_vslw, xna_sllv(x, n))
++VMX_XSH(vmx_vsrw, xna_srlv(x, n))
++VMX_XSH(vmx_vsraw, xna_srav(x, n))
++VMX_XSH(vmx_vrlw, xna_rotlv(x, n))
 +#undef VMX_XSH
 +#else
 +#define vmx_vslw  vmx_vslw_ref
@@ -40731,13 +41222,21 @@ index 00000000..61e1a1c3
 +}
 diff --git a/runtime/ppu/tests/test_vmx_x86.c b/runtime/ppu/tests/test_vmx_x86.c
 new file mode 100644
-index 00000000..b52c90ab
+index 00000000..607e8732
 --- /dev/null
 +++ b/runtime/ppu/tests/test_vmx_x86.c
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,75 @@
 +/* The SSE4.1 / AVX2 forms in ppu_vmx.h must be bit-identical to their _ref loops for every input, with
 + * VSCR[NJ] on and off: result, CR6 nibble and VSCR[SAT]. Build once with -mavx2 -mfma and once with -msse4.1:
 + *   cc -O2 -mavx2 -mfma -ffp-contract=off test_vmx_x86.c -o t && ./t [rounds] [seed] */
++#if defined(__SSE4_1__) && !defined(__FMA__)
++/* The references' fmaf, from this processor (it needs FMA): zig's MinGW fmaf is wrong where x*y is half way
++ * between two floats and z is far smaller. */
++#include <math.h>
++#include <immintrin.h>
++__attribute__((target("fma"), noinline)) static float hw_fmaf(float x, float y, float z) { return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(x), _mm_set_ss(y), _mm_set_ss(z))); }
++#define fmaf(x, y, z) hw_fmaf((x), (y), (z))
++#endif
 +#include "../ppu_vmx.h"
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -40803,7 +41302,7 @@ index 00000000..b52c90ab
 +    return bad != 0;
 +}
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 84b7ac96..c2e8ca11 100644
+index 84b7ac96..488526de 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -23,7 +23,7 @@
@@ -41300,7 +41799,37 @@ index 84b7ac96..c2e8ca11 100644
            static int _n = 0, s_cap = -1;
            /* SPU_ATOM_EA_MAX=<n>: lines to print (default 48, 0 = unlimited). */
            if (s_cap < 0) { const char* m = getenv("SPU_ATOM_EA_MAX"); s_cap = m ? atoi(m) : 48; }
-@@ -766,6 +1086,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+@@ -720,9 +1040,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         yz_lockstep_tick(ctx);
+         /* A registered holder re-reading an already marked line -- every
+          * policy-module poll -- publishes its reservation and copies without
+-         * the lock; any write the copy misses ends that reservation (see
+-         * spu_coh_reserve_fast). Anything else takes the lock as before. */
+-        const int llar_fast = spu_coh_reserve_fast(ctx, ea);
++         * the lock; a copy a writer was in is made again, and a later write ends the reservation (see
++         * spu_coh_getllar_fast). Anything else takes the lock as before. */
++        const int llar_fast = spu_coh_getllar_fast(ctx, ea, mem, ls, (uint8_t*)ctx->resv_line);
+         if (!llar_fast) {
+             spu_lockline_lock();
+             /* Tell the PPU store paths this line is live, so a store into it goes
+@@ -748,7 +1068,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * same instant. Copying the snapshot from `ls` restores that property,
+          * and a store that lands after the read now leaves BOTH stale -- which
+          * is what makes the lost-reservation event fire. */
+-        memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
++        if (!llar_fast) memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
+         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
+          * single atomic 128-byte read, so the reserved data and the reservation
+          * come from the same instant. Reading guest memory twice lets a PPU store
+@@ -759,13 +1079,14 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * the new value, finds no difference, and never raises the event. Nobody
+          * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
+          * stale, which is exactly what makes the lost-reservation event fire. */
+-        memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
++        if (!llar_fast) memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
+         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
+          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
+          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
          if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
          ctx->atomic_stat = 4;
          ctx->dbg_getllar++;
@@ -42828,10 +43357,15 @@ index 84b7ac96..c2e8ca11 100644
 +    }
 +}
 diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
-index 10a9f119..369b8fa0 100644
+index 10a9f119..9f76093b 100644
 --- a/runtime/spu/spu_coherency.c
 +++ b/runtime/spu/spu_coherency.c
-@@ -12,6 +12,7 @@
+@@ -8,10 +8,11 @@
+  * so the read-modify-write on a shared bitmap byte is serialized. Only
+  * spu_coh_is_reserved reads without the lock, which is the entire point: it is
+  * on every PPU store. The one other unlocked path is a GETLLAR that re-reserves
+- * a marked line (spu_coh_reserve_fast); its ordering argument is there.
++ * a marked line (spu_coh_getllar_fast); its ordering argument is there.
   */
  
  #include <stdlib.h>
@@ -42839,13 +43373,14 @@ index 10a9f119..369b8fa0 100644
  #include "spu_coherency.h"
  #include "spu_coh_bitmap.h"
  
-@@ -32,60 +33,161 @@ extern "C" {
+@@ -32,60 +33,175 @@ extern "C" {
   * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
   * POSIX spins briefly and then parks on a mutex (see below).
   * ===========================================================================*/
 -#if defined(_MSC_VER)
 -#include <intrin.h>
 -#include <windows.h>   /* SwitchToThread */
+-static volatile long g_lockline = 0;
 +/* Wakes after the lock, not under it. spu_coh_notify_write runs with the lock
 + * held and wakes every SPU whose reservation it took; a wake is a lock/unlock of
 + * the SPU's channel lock and a condition-variable broadcast, a system call when
@@ -42860,20 +43395,31 @@ index 10a9f119..369b8fa0 100644
 +#include <stdatomic.h>
 +#define SPU_LL_WAKE_MAX 16
 +static spu_context* g_ll_wake[SPU_LL_WAKE_MAX];   /* guarded by g_lockline */
-+static unsigned g_ll_wake_n;                      /* guarded by g_lockline */
 +/* The list holds contexts that can live on a job's stack. Each one taken from it
 + * counts in that context's ll_wake_refs until its wake has run, and
 + * spu_coh_unregister waits for its own context's count after it leaves the
 + * registry, so no wake runs on a context that is gone, and an unregister never
 + * waits on other contexts' wakes. */
-+static _Atomic(uintptr_t) g_ll_owner;
++/* The three words every holder writes share one cache line and nothing else is in it: the DMA hooks and the
++ * flags every lane reads lay beside them (2026-12-28), so each lock took those from every lane.
++ * gen: odd while the lock is held: the holder raises it before it touches anything and again when it is done
++ * (spu_coh_getllar_fast reads it). */
++static struct { uint32_t gen; unsigned wake_n; _Atomic(uintptr_t) owner; } __attribute__((aligned(64))) s_ll_word __attribute__((used));   /* used: or clang splits the struct up and the layout is lost */
++#define g_ll_gen    s_ll_word.gen
++#define g_ll_wake_n s_ll_word.wake_n   /* guarded by g_lockline */
++#define g_ll_owner  s_ll_word.owner
 +#if defined(_WIN32)
 +static inline uintptr_t spu_ll_self(void);
 +#else
 +#include <pthread.h>
 +static inline uintptr_t spu_ll_self(void) { return (uintptr_t)pthread_self(); }
 +#endif
-+static inline void spu_ll_owned(void) { atomic_store_explicit(&g_ll_owner, spu_ll_self(), memory_order_relaxed); }
++static inline void spu_ll_owned(void)
++{
++    __atomic_store_n(&g_ll_gen, g_ll_gen + 1u, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);   /* before every store the holder makes */
++    atomic_store_explicit(&g_ll_owner, spu_ll_self(), memory_order_relaxed);
++}
 +static inline unsigned spu_ll_take_wakes(spu_context** out)
 +{
 +    const unsigned n = g_ll_wake_n;
@@ -42883,6 +43429,7 @@ index 10a9f119..369b8fa0 100644
 +    }
 +    g_ll_wake_n = 0;
 +    atomic_store_explicit(&g_ll_owner, 0, memory_order_relaxed);
++    __atomic_store_n(&g_ll_gen, g_ll_gen + 1u, __ATOMIC_RELEASE);   /* after every store the holder made */
 +    return n;
 +}
 +static inline void spu_ll_run_wakes(spu_context* const* w, unsigned n)
@@ -42912,8 +43459,10 @@ index 10a9f119..369b8fa0 100644
 +#include <windows.h>   /* SwitchToThread, WaitOnAddress */
 +static inline uintptr_t spu_ll_self(void) { return (uintptr_t)GetCurrentThreadId(); }
 +static inline void spu_ll_pause(void) { YieldProcessor(); }
- static volatile long g_lockline = 0;
-+static volatile long g_lockline_waiters = 0;
++/* On a cache line of their own, like s_ll_word. */
++static struct { volatile long lock, waiters; } __attribute__((aligned(64))) s_lockline_word __attribute__((used));
++#define g_lockline         s_lockline_word.lock
++#define g_lockline_waiters s_lockline_word.waiters
 +typedef BOOL (WINAPI* woa_fn)(volatile VOID*, PVOID, SIZE_T, DWORD);
 +typedef VOID (WINAPI* wba_fn)(PVOID);
 +static woa_fn s_woa; static wba_fn s_wba; static volatile int s_ll_init;
@@ -43044,7 +43593,7 @@ index 10a9f119..369b8fa0 100644
  {
  #if defined(__APPLE__)
      return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-@@ -95,26 +197,35 @@ static inline uint64_t spu_lockline_now_ns(void)
+@@ -95,26 +211,35 @@ static inline uint64_t spu_lockline_now_ns(void)
      return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
  #endif
  }
@@ -43095,7 +43644,7 @@ index 10a9f119..369b8fa0 100644
  #endif
  
  /* ===========================================================================
-@@ -132,14 +243,40 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
+@@ -132,14 +257,40 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
  #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
  #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
  
@@ -43138,7 +43687,7 @@ index 10a9f119..369b8fa0 100644
  
  /* Every live virtual context may retain a reservation between scheduling
   * quanta; physical SPU count is not a bound on this set. All access is under
-@@ -160,6 +297,14 @@ static spu_coh_watch* s_coh_watches;
+@@ -160,6 +311,14 @@ static spu_coh_watch* s_coh_watches;
  
  unsigned long g_spu_lr_raise = 0;
  
@@ -43153,7 +43702,7 @@ index 10a9f119..369b8fa0 100644
  void spu_coh_reserve(spu_context* ctx, uint32_t ea)
  {
      /* Read before writing. The kernel reserves the same few lines over and
-@@ -168,10 +313,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+@@ -168,10 +327,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
       * the bitmap byte. */
      uint32_t line = ea >> SPU_COH_LINE_SHIFT;
      const unsigned char bit = (unsigned char)(1u << (line & 7));
@@ -43170,7 +43719,7 @@ index 10a9f119..369b8fa0 100644
  
      if (!ctx) return;
      for (unsigned i = 0; i < s_coh_n; i++)
-@@ -246,6 +396,7 @@ void spu_coh_unregister(spu_context* ctx)
+@@ -246,6 +410,7 @@ void spu_coh_unregister(spu_context* ctx)
      }
      __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
      spu_lockline_unlock();
@@ -43178,7 +43727,7 @@ index 10a9f119..369b8fa0 100644
  }
  
  /* Drop every registered context that lies in [lo, hi) -- a host thread's
-@@ -256,27 +407,61 @@ void spu_coh_unregister(spu_context* ctx)
+@@ -256,27 +421,65 @@ void spu_coh_unregister(spu_context* ctx)
   * spu_coh_unregister if it keeps firing. */
  void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
  {
@@ -43229,9 +43778,13 @@ index 10a9f119..369b8fa0 100644
  {
 -    return spu_coh_line_reserved(addr);
 +    uint32_t line = ea & ~127u;
++    /* The other side of spu_coh_getllar_fast's fence: g_ll_gen went odd when this lock was taken, so a reader
++     * without the lock sees that (or, later, the mark gone), or its reservation is seen here. */
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 +    for (unsigned i = 0; i < s_coh_n; i++) {
 +        spu_context* c = s_coh_ctxs[i];
-+        if (c && c->resv_valid && (c->resv_ea & ~127u) == line) return;
++        if (c && __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED) &&
++            (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line) return;
 +    }
 +    line >>= SPU_COH_LINE_SHIFT;
 +    if (s_coh_bitmap[line >> 3] & (1u << (line & 7))) g_spu_coh_lines--;
@@ -43245,7 +43798,119 @@ index 10a9f119..369b8fa0 100644
  /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own
   * reservation away for its own MFC write -- the MFC is part of the same SPE.
   * Our notify had no way to say "everyone but me", so an SPU that reserved a
-@@ -380,13 +565,29 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
+@@ -306,42 +509,44 @@ __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
+  *
+  * Every SPURS policy module polls its workload lines with GETLLAR, so taking
+  * the one global lock for each poll serialized every SPU on a 128-byte copy.
+- * A poll is almost always a context that is already in s_coh_ctxs
+- * re-reading a line that is already marked, and for that case the lock buys
+- * nothing the reservation itself does not:
++ * A poll is almost always a context that is already in s_coh_ctxs re-reading a
++ * line that is already marked. Such a reader publishes its reservation and
++ * copies the line with no lock, and has to get the two things the lock gave it:
+  *
+- *   reader (spu_coh_reserve_fast + caller)    writer (any notifier caller)
+- *     resv_valid = 0, resv_ea = ea,             store the new line data
+- *     resv_valid = 1                            spu_coh_writer_fence()
+- *     seq_cst fence                             load resv_valid / resv_ea
+- *     copy the line                             if they cover the line:
++ * 1. A write after the copy ends the reservation.
++ *   reader (spu_coh_getllar_fast)             writer (any notifier caller)
++ *     resv_ea = ea, resv_valid = 1              store the new line data
++ *     seq_cst fence                             spu_coh_writer_fence()
++ *     copy the line                             load resv_valid / resv_ea
++ *                                               if they cover the line:
+  *                                                 LR, resv_valid = 0
++ * With a seq_cst fence between the store and the load on both sides at least
++ * one side sees the other: the copy holds the write, or the writer ends the
++ * reservation.
++ *
++ * 2. The copy is one instant of the line. Hardware reads the 128 bytes at once,
++ * and there is code that only looks and never does a PUTLLC (a command ring:
++ * the count says there is a new command, the command is in the same line), so
++ * "a torn copy is followed by an LR event" is not enough: until 2026-12-27 the
++ * new count could arrive with the old command. g_ll_gen is odd while the lock is
++ * held, and every writer of a marked line holds it. A reader copies only when
++ * it is even and keeps the copy only if it has not moved: no writer was in there.
++ * After a few tries it takes the lock. Readers never change the count, so they
++ * do not disturb each other.
+  *
+- * This is the store-buffering (Dekker) shape: with a seq_cst fence between the
+- * store and the load on both sides, the two fences are ordered, so at least
+- * one side sees the other. Either the reader's copy already holds the write
+- * (an ordinary GETLLAR after the store), or the writer sees the reservation
+- * and ends it -- the reader may then hold a stale or torn copy, but its
+- * PUTLLC fails and it has SPU_EVENT_LR, exactly as for a write landing just
+- * after a locked GETLLAR. A writer that loads stale resv_valid/resv_ea is one
+- * whose fence came first, so the copy already holds its data; at worst it
+- * ends the new reservation spuriously. What the reader gives up is a copy
+- * atomic against a writer's multi-store critical section, but such a copy is
+- * always followed by that writer's notify, so the reservation is ended.
++ * The mark is looked at again inside those two looks: spu_coh_unreserve_line
++ * takes it away under the lock when it sees no holder. Either that is over and
++ * the reader finds the line unmarked, or it comes later and finds the holder.
+  *
+- * Two preconditions keep every writer of the line on that right-hand side:
+- *  - the line is already marked. Marks are never cleared, so every store path
+- *    that checks spu_coh_is_reserved takes the notifier for this line.
+- *  - ctx is already in s_coh_ctxs (coh_listed). The entry was added under the
+- *    lock by an earlier GETLLAR of this same thread, so any writer whose
+- *    critical section could overlap this read walks past it.
+- * Anything else takes the lock and spu_coh_reserve as before.
++ * ctx is in s_coh_ctxs (coh_listed): the entry was added under the lock by an
++ * earlier GETLLAR of this same thread, so every later writer walks past it.
++ * Anything else takes the lock and spu_coh_reserve as before. A failed try can
++ * leave an LR event for a reservation nobody uses, which costs the SPU one look.
+  *
+  * Writers still hold the lock-line lock, so they stay serialized with each
+- * other and with PUTLLC's compare-and-commit; only the reader stopped
+- * waiting. resv_valid and resv_ea are accessed atomically on both sides of
+- * the race; everything else about a reservation is still only touched by the
+- * owning thread or under the lock.
++ * other and with PUTLLC's compare-and-commit. resv_valid and resv_ea are
++ * accessed atomically on both sides of the race; everything else about a
++ * reservation is still only touched by the owning thread or under the lock.
+  * ===========================================================================*/
+ static inline void spu_coh_writer_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+ 
+@@ -351,18 +556,26 @@ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
+            (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
+ }
+ 
+-int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
++uint32_t spu_lockline_generation(void) { return __atomic_load_n(&g_ll_gen, __ATOMIC_ACQUIRE); }
++
++int spu_coh_getllar_fast(spu_context* ctx, uint32_t ea, const uint8_t* mem, uint8_t* ls, uint8_t* snap)
+ {
+-    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
+-        !spu_coh_is_reserved(ea))
+-        return 0;
+-    /* Retire any older reservation before retargeting it. The fence is what
+-     * the argument above rests on. */
++    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) || !spu_coh_is_reserved(ea)) return 0;
++    for (int tries = 0; tries < 4; tries++) {
++        /* Retire any older reservation before retargeting it. */
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
++        __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
++        __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        const uint32_t gen = __atomic_load_n(&g_ll_gen, __ATOMIC_ACQUIRE);
++        if (gen & 1u) { for (int i = 0; i < 8; i++) spu_ll_pause(); continue; }
++        if (!spu_coh_is_reserved(ea)) break;
++        memcpy(snap, mem, 128);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        if (__atomic_load_n(&g_ll_gen, __ATOMIC_RELAXED) == gen) { memcpy(ls, snap, 128); return 1; }
++    }
+     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
+-    __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
+-    __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
+-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-    return 1;
++    return 0;
+ }
+ 
+ void spu_coh_notify_write_except(uint32_t ea, const void* self)
+@@ -380,13 +593,29 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
              SPU_EVENT_SET(c, SPU_EVENT_LR);
              __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
              g_spu_lr_raise++;
@@ -43276,7 +43941,7 @@ index 10a9f119..369b8fa0 100644
      uint32_t line = ea & ~127u;
      ppu_resv_break_line(ea);
      spu_coh_writer_fence();
-@@ -412,11 +613,44 @@ void spu_coh_notify_write(uint32_t ea)
+@@ -412,11 +641,44 @@ void spu_coh_notify_write(uint32_t ea)
              /* The event_status store has to be visible before the wake. The
               * waiter re-polls its predicate on a timeout as well, so a
               * straggling store costs latency and not the wakeup itself. */
@@ -43323,10 +43988,25 @@ index 10a9f119..369b8fa0 100644
  }
  #endif
 diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
-index ea2e8351..305e4594 100644
+index ea2e8351..469657f8 100644
 --- a/runtime/spu/spu_coherency.h
 +++ b/runtime/spu/spu_coherency.h
-@@ -59,7 +59,28 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea);
+@@ -51,15 +51,38 @@ void spu_lockline_unlock(void);
+  * mark costs one locked PPU store to a line the kernel owns anyway. */
+ void spu_coh_reserve(spu_context* ctx, uint32_t ea);
+ 
+-/* GETLLAR fast path: publish ctx's reservation of ea WITHOUT the lock-line
+- * lock, when ctx is already a registered holder and ea's line already marked.
+- * Returns 0 when the caller must take the lock and call spu_coh_reserve
+- * instead. On 1 the caller copies the line, also without the lock. */
+-int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea);
++/* GETLLAR fast path: publish ctx's reservation of ea and copy the line (mem) to local store and the reservation's
++ * snapshot, all WITHOUT the lock-line lock, when ctx is already a registered holder and ea's line already marked.
++ * The copy is one instant of the line, as under the lock. Returns 0 when the caller must take the lock, call
++ * spu_coh_reserve and copy instead. */
++int spu_coh_getllar_fast(spu_context* ctx, uint32_t ea, const uint8_t* mem, uint8_t* ls, uint8_t* snap);
++/* The lock's generation: odd while held, up by 2 for each time it was taken (tests). */
++uint32_t spu_lockline_generation(void);
  
  /* Is `addr`'s line marked? The PPU store fast path -- a range-free O(1) bitmap
   * lookup guarded by a global that is zero until the first GETLLAR. */
@@ -44474,10 +45154,18 @@ index 49bc2b94..2e4025cf 100644
 +#undef SPU_DRAIN_AT_RETURN
  }
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 9691a152..7a26133c 100644
+index 9691a152..3a425424 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
-@@ -193,15 +193,21 @@ static inline void spu_unsupported(uint32_t pc, const char* mnemonic)
+@@ -83,6 +83,7 @@ static inline uint8x16_t spu__iota(void) {
+     !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+ #define SPU_X86 1
+ #include <immintrin.h>
++#include "../platform/x86_no_avx2.h"
+ #define SPU__XI static inline __attribute__((always_inline))
+ SPU__XI __m128i spu__xl(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
+ SPU__XI u128 spu__xs(__m128i v) { u128 r; memcpy(&r, &v, 16); return r; }
+@@ -193,15 +194,21 @@ static inline void spu_unsupported(uint32_t pc, const char* mnemonic)
      }
  }
  
@@ -44503,7 +45191,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_splat_u16(uint16_t v) {
      u128 r; for (int i=0;i<8;i++) r._u16[i]=v; return r;
  }
-@@ -463,6 +469,33 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
+@@ -463,6 +470,33 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
   *   otherwise           -> concat{a,b}[sel & 0x1F] */
  #if defined(__SSE4_1__)
  #include <smmintrin.h>
@@ -44537,7 +45225,7 @@ index 9691a152..7a26133c 100644
  /* pshufb version: one of the hottest SPU ops (~11% of GH3's FMOD mixer task
   * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
   * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
-@@ -481,8 +514,31 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+@@ -481,8 +515,31 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
      r = _mm_shuffle_epi8(_mm_blendv_epi8(r, special, m80), sw);
      u128 out; memcpy(&out, &r, 16); return out;
  }
@@ -44569,7 +45257,7 @@ index 9691a152..7a26133c 100644
  /* NEON version: tbl over the 32-byte {a,b} concatenation. SPU byte P lives at
   * host byte P^3 (each word's bytes reversed), so rev32 into SPU order,
   * select, and rev32 back. */
-@@ -501,6 +557,7 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+@@ -501,6 +558,7 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
      u128 out; vst1q_u8(out._u8, r); return out;
  }
  #endif
@@ -44577,7 +45265,7 @@ index 9691a152..7a26133c 100644
  #if defined(__SSE4_1__) || defined(__ARM_NEON)
  /* The byte loop stays as the reference (tests/test_spu_shufb.c checks both). */
  static inline u128 spu_shufb_ref(u128 a, u128 b, u128 c) {
-@@ -552,13 +609,33 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+@@ -552,13 +610,33 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
  #endif
  
  /* ---- shift / rotate immediate (word lanes) ---- */
@@ -44615,7 +45303,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_shlqbyi_ref(u128 a, int sh) { u128 r=spu_zero(); sh&=0x1F; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
  #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
  static inline u128 spu_shlqbyi(u128 a, int sh) {
-@@ -588,14 +665,33 @@ static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh);
+@@ -588,14 +666,33 @@ static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh);
   * word1<<32, but SPU's MS half is word0<<32 | word1), so native shifts on them
   * corrupt any bits crossing a 32-bit boundary. Assemble the logical hi/lo halves
   * with _u32[0] as most-significant, shift, then disassemble. */
@@ -44651,7 +45339,7 @@ index 9691a152..7a26133c 100644
  
  /* ---- SPU floating point --------------------------------------------------------------
   * Written from the Cell BE SPU ISA v1.2 (section 9 and the instruction pages).
-@@ -787,6 +883,186 @@ SPU__SF_V2(spu__fm_s, spu__fm_any(x, y))
+@@ -787,6 +884,227 @@ SPU__SF_V2(spu__fm_s, spu__fm_any(x, y))
  SPU__SF_V3(spu__fma_s,  spu__fma_any(x, y, z, 0, 0))
  SPU__SF_V3(spu__fms_s,  spu__fma_any(x, y, z, 0, 0x80000000u))
  SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
@@ -44749,6 +45437,47 @@ index 9691a152..7a26133c 100644
 +#define spu__xr_fm_fix(r, ok, a, b) spu__xr_fm_vfix((a), (b))
 +#define spu__xr_fma_fix(r, ok, a, b, c, negp, negc) \
 +    spu__xr_fma_vfix(_mm_xor_si128((a), _mm_set1_epi32((int)(negp))), (b), _mm_xor_si128((c), _mm_set1_epi32((int)(negc))))
++#elif defined(X86_NO_AVX2)
++/* The same in two halves (lanes 0-1, 2-3), and the fused form as a product and a sum: the product of two SPU
++ * singles is exact in double, so the sum truncates once at 53 bits here too. */
++#if defined(_WIN32)
++#define SPU__XR_FIX static __attribute__((noinline, unused, vectorcall))
++#else
++#define SPU__XR_FIX static __attribute__((noinline, unused))
++#endif
++SPU__XR_INLINE __m128d spu__xd2(__m128i x) {                          /* lanes 0-1 as doubles; a zero word is a zero */
++    const __m128i m = _mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), nz = _mm_cmpgt_epi32(m, _mm_set1_epi32(0x007FFFFF));
++    const __m128i mag = _mm_and_si128(_mm_add_epi64(_mm_slli_epi64(_mm_cvtepu32_epi64(m), 29), _mm_set1_epi64x(896ll << 52)),
++                                      _mm_cvtepi32_epi64(nz));
++    return _mm_castsi128_pd(_mm_or_si128(mag, _mm_slli_epi64(_mm_cvtepu32_epi64(_mm_xor_si128(x, m)), 32)));
++}
++SPU__XR_INLINE __m128i spu__xd2_narrow(__m128d d) {                    /* each result in the low half of its 64 bits */
++    const __m128d sb = _mm_set1_pd(-0.0), mag = _mm_andnot_pd(sb, d);
++    const __m128d top = _mm_castsi128_pd(_mm_set1_epi64x(0x47FFFFFFE0000000ll)), low = _mm_castsi128_pd(_mm_set1_epi64x(0x3810000000000000ll));
++    __m128i v = _mm_sub_epi64(_mm_srli_epi64(_mm_castpd_si128(_mm_min_pd(mag, top)), 29), _mm_set1_epi64x(896ll << 23));
++    v = _mm_or_si128(v, _mm_srli_epi64(_mm_castpd_si128(_mm_and_pd(sb, d)), 32));
++    return _mm_andnot_si128(_mm_castpd_si128(_mm_cmplt_pd(mag, low)), v);
++}
++#define SPU__XD2_HI(x) _mm_shuffle_epi32((x), 0xEE)
++#define SPU__XD2_BOTH(lo, hi) _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(spu__xd2_narrow(lo)), \
++                                                             _mm_castsi128_ps(spu__xd2_narrow(hi)), _MM_SHUFFLE(2, 0, 2, 0)))
++SPU__XR_FIX __m128i spu__xr_fa_vfix(__m128i a, __m128i b) {
++    const __m128d lo = _mm_add_pd(spu__xd2(a), spu__xd2(b)), hi = _mm_add_pd(spu__xd2(SPU__XD2_HI(a)), spu__xd2(SPU__XD2_HI(b)));
++    return SPU__XD2_BOTH(lo, hi);
++}
++SPU__XR_FIX __m128i spu__xr_fm_vfix(__m128i a, __m128i b) {
++    const __m128d lo = _mm_mul_pd(spu__xd2(a), spu__xd2(b)), hi = _mm_mul_pd(spu__xd2(SPU__XD2_HI(a)), spu__xd2(SPU__XD2_HI(b)));
++    return SPU__XD2_BOTH(lo, hi);
++}
++SPU__XR_FIX __m128i spu__xr_fma_vfix(__m128i a, __m128i b, __m128i c) {
++    const __m128d lo = _mm_add_pd(_mm_mul_pd(spu__xd2(a), spu__xd2(b)), spu__xd2(c));
++    const __m128d hi = _mm_add_pd(_mm_mul_pd(spu__xd2(SPU__XD2_HI(a)), spu__xd2(SPU__XD2_HI(b))), spu__xd2(SPU__XD2_HI(c)));
++    return SPU__XD2_BOTH(lo, hi);
++}
++#define spu__xr_fa_fix(r, ok, a, b, negb) spu__xr_fa_vfix((a), _mm_xor_si128((b), _mm_set1_epi32((int)(negb))))
++#define spu__xr_fm_fix(r, ok, a, b) spu__xr_fm_vfix((a), (b))
++#define spu__xr_fma_fix(r, ok, a, b, c, negp, negc) \
++    spu__xr_fma_vfix(_mm_xor_si128((a), _mm_set1_epi32((int)(negp))), (b), _mm_xor_si128((c), _mm_set1_epi32((int)(negc))))
 +#else
 +/* The lanes of r not marked in ok, redone one by one. Vectors in and out, not u128, as the
 + * arm64 fix-ups: a u128 returned by a call goes through memory on Win64, and merging it with
@@ -44838,7 +45567,7 @@ index 9691a152..7a26133c 100644
  #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
  /* Four lanes at a time, every lane exact, with no FPCR change. The host rounds to nearest (the
   * thread's default FPCR: RN, no flush-to-zero -- writing FPCR per op serializes, ~17 ns on an
-@@ -1105,9 +1381,11 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+@@ -1105,9 +1423,11 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
      ok = _mm_and_si128(ok, pre);
      return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
  }
@@ -44851,7 +45580,7 @@ index 9691a152..7a26133c 100644
      const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
      __m128i ok, zm;
      const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
-@@ -1126,9 +1404,14 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+@@ -1126,9 +1446,14 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
      ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
      return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
  }
@@ -44866,7 +45595,7 @@ index 9691a152..7a26133c 100644
  #elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS)
  /* The AVX2 form above with SSE4.1 only (the default x86-64 build), each f64x4 step done as two
   * f64x2 halves: lanes 0-1 and lanes 2-3 widened exactly, the same operation, the 29 low
-@@ -1214,9 +1497,11 @@ SPU__X4_INLINE u128 spu__x4_fa(u128 a, u128 b, uint32_t negb) {
+@@ -1214,9 +1539,11 @@ SPU__X4_INLINE u128 spu__x4_fa(u128 a, u128 b, uint32_t negb) {
      ok = _mm_and_si128(ok, pre);
      return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fa_fix(spu__x4_st(r), ok, a, b, negb);
  }
@@ -44879,7 +45608,7 @@ index 9691a152..7a26133c 100644
      const __m128i x = spu__x4_ld(a), y = spu__x4_ld(b);
      __m128d xl, xh, yl, yh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh);
      __m128i ok, zm;
-@@ -1242,9 +1527,14 @@ SPU__X4_INLINE u128 spu__x4_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+@@ -1242,9 +1569,14 @@ SPU__X4_INLINE u128 spu__x4_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
      ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)), spu__x4_plain0(z)));
      return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fma_fix(spu__x4_st(r), ok, a, b, c, negp, negc);
  }
@@ -44894,7 +45623,7 @@ index 9691a152..7a26133c 100644
  #else
  static inline u128 spu_fa(u128 a, u128 b) { return spu__fa_s(a, b); }
  static inline u128 spu_fs(u128 a, u128 b) { return spu__fs_s(a, b); }
-@@ -1275,25 +1565,49 @@ SPU__SF_V2(spu_fcmgt_ref, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+@@ -1275,25 +1607,49 @@ SPU__SF_V2(spu_fcmgt_ref, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
  #if (defined(__SSE2__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
  #include <emmintrin.h>
  /* SSE2 forms (tests/test_spu_helpers.c checks them against the _ref loops,
@@ -44961,7 +45690,7 @@ index 9691a152..7a26133c 100644
  #else
  static inline u128 spu_fceq(u128 a, u128 b)  { return spu_fceq_ref(a, b); }
  static inline u128 spu_fcgt(u128 a, u128 b)  { return spu_fcgt_ref(a, b); }
-@@ -1485,6 +1799,24 @@ static inline void spu__fpcr_put(uint64_t v) { __asm__ volatile("msr fpcr, %0" :
+@@ -1485,6 +1841,24 @@ static inline void spu__fpcr_put(uint64_t v) { __asm__ volatile("msr fpcr, %0" :
      if (__builtin_expect(m == 0, 1)) return f##_h_(a, b, c); \
      spu__fpcr_put(0); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
      __asm__ volatile("" : "+m"(r)); spu__fpcr_put(m); return r; }
@@ -44986,7 +45715,7 @@ index 9691a152..7a26133c 100644
  #else
  #define SPU__DP_RN1(f) static inline u128 f(u128 a) { return f##_h_(a); }
  #define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { return f##_h_(a, b); }
-@@ -1517,14 +1849,25 @@ static inline u128 spu_shl_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){
+@@ -1517,14 +1891,25 @@ static inline u128 spu_shl_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){
  static inline u128 spu_shlh_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); } return r; }
  static inline u128 spu_rot_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&31; r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; } return r; }
  static inline u128 spu_roth_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&15; r._u16[i]= sh ? (uint16_t)((a._u16[i]<<sh)|(a._u16[i]>>(16-sh))) : a._u16[i]; } return r; }
@@ -45014,7 +45743,16 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_shlqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
  #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
  static inline u128 spu_shlqby(u128 a, u128 b) {
-@@ -1833,9 +2176,53 @@ static inline u128 spu_cflts(u128 a, int i8) {
+@@ -1789,6 +2174,8 @@ SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
+     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
+     return spu__xe_st(spu__xe_cxflt(d, _mm_setzero_si128(), nz, i8));
+ }
++#elif defined(X86_NO_AVX2) && !defined(SPU_SCALAR_HELPERS)
++#include "spu_helpers_sse41.h"
+ #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+ #include <arm_neon.h>
+ /* fi and cflts four lanes at a time on ARM64 (the others keep their references).
+@@ -1833,9 +2220,53 @@ static inline u128 spu_cflts(u128 a, int i8) {
      r = vbicq_u32(r, vceqzq_u32(e));
      u128 out; memcpy(&out, &r, 16); return out;
  }
@@ -45071,7 +45809,7 @@ index 9691a152..7a26133c 100644
  #else
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
-@@ -1907,11 +2294,21 @@ static inline u128 spu_fsmb_ref(u128 a) {
+@@ -1907,11 +2338,21 @@ static inline u128 spu_fsmb_ref(u128 a) {
      for(int i=0;i<16;i++) r._u8[SPU_W(i)] = ((v>>(15-i))&1) ? 0xFFu : 0;
      return r;
  }
@@ -45094,7 +45832,7 @@ index 9691a152..7a26133c 100644
  
  /* ---- Phase 3: constant generators (insertion shuffle patterns) ---- */
  /* Generate-controls (cbd/chd/cwd/cdd) — insertion selectors for the (now
-@@ -1950,6 +2347,43 @@ static inline u128 spu_cdd_pos(int pos) {
+@@ -1950,6 +2391,43 @@ static inline u128 spu_cdd_pos(int pos) {
      r._u32[w] = 0x00010203u; r._u32[w + 1] = 0x04050607u;
      return r;
  }
@@ -45138,7 +45876,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
  static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
  static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
-@@ -1972,17 +2406,28 @@ static inline u128 spu_cbx(u128 a, u128 b){ return spu_cbd_pos((int)(a._u32[0]+b
+@@ -1972,17 +2450,28 @@ static inline u128 spu_cbx(u128 a, u128 b){ return spu_cbd_pos((int)(a._u32[0]+b
  static inline u128 spu_chx(u128 a, u128 b){ return spu_chd_pos((int)(a._u32[0]+b._u32[0])); }
  static inline u128 spu_cwx(u128 a, u128 b){ return spu_cwd_pos((int)(a._u32[0]+b._u32[0])); }
  static inline u128 spu_cdx(u128 a, u128 b){ return spu_cdd_pos((int)(a._u32[0]+b._u32[0])); }
@@ -45169,7 +45907,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_rotqmby_ref(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
  #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
  static inline u128 spu_rotqmby(u128 a, u128 b) {
-@@ -2007,10 +2452,15 @@ static inline u128 spu_rotqmbybi(u128 a, u128 b) {
+@@ -2007,10 +2496,15 @@ static inline u128 spu_rotqmbybi(u128 a, u128 b) {
  #else
  static inline u128 spu_rotqmbybi(u128 a, u128 b) { return spu_rotqmbybi_ref(a, b); }
  #endif
@@ -45186,7 +45924,23 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_rotqmbyi_ref(u128 a, int i7)  { int sh=(0-i7)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
  #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
  static inline u128 spu_rotqmbyi(u128 a, int i7) {
-@@ -2349,7 +2799,11 @@ static inline u128 spu_mpyhhu(u128 a, u128 b) {
+@@ -2319,6 +2813,15 @@ static inline u128 spu_rotm(u128 a, u128 b) {
+ static inline u128 spu_rotma(u128 a, u128 b) {
+     return spu__xs(_mm_srav_epi32(spu__xl(a), _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), spu__xl(b)), _mm_set1_epi32(0x3F))));
+ }
++#elif defined(X86_NO_AVX2)
++static inline u128 spu_shl(u128 a, u128 b) { return spu__xs(xna_sllv(spu__xl(a), _mm_and_si128(spu__xl(b), _mm_set1_epi32(0x3F)))); }
++static inline u128 spu_rot(u128 a, u128 b) { return spu__xs(xna_rotlv(spu__xl(a), _mm_and_si128(spu__xl(b), _mm_set1_epi32(31)))); }
++static inline u128 spu_rotm(u128 a, u128 b) {
++    return spu__xs(xna_srlv(spu__xl(a), _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), spu__xl(b)), _mm_set1_epi32(0x3F))));
++}
++static inline u128 spu_rotma(u128 a, u128 b) {
++    return spu__xs(xna_srav(spu__xl(a), _mm_and_si128(_mm_sub_epi32(_mm_setzero_si128(), spu__xl(b)), _mm_set1_epi32(0x3F))));
++}
+ #else
+ static inline u128 spu_shl(u128 a, u128 b) { return spu_shl_ref(a, b); }
+ static inline u128 spu_rot(u128 a, u128 b) { return spu_rot_ref(a, b); }
+@@ -2349,7 +2852,11 @@ static inline u128 spu_mpyhhu(u128 a, u128 b) {
  static inline u128 spu_mpys(u128 a, u128 b) {
      return spu__xs(_mm_srai_epi32(_mm_madd_epi16(spu__xl(a), _mm_and_si128(spu__xl(b), _mm_set1_epi32(0xFFFF))), 16));
  }
@@ -45199,7 +45953,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_ceqbi(u128 a, int32_t imm) {
      return spu__xs(_mm_cmpeq_epi8(spu__xl(a), _mm_set1_epi8((char)imm)));
  }
-@@ -2409,8 +2863,14 @@ static inline u128 spu_addx(u128 a, u128 b, u128 t) {
+@@ -2409,8 +2916,14 @@ static inline u128 spu_addx(u128 a, u128 b, u128 t) {
  static inline u128 spu_sfx(u128 a, u128 b, u128 t) {
      return spu__xs(_mm_add_epi32(_mm_add_epi32(spu__xl(b), _mm_xor_si128(spu__xl(a), _mm_set1_epi32(-1))), _mm_and_si128(spu__xl(t), _mm_set1_epi32(1))));
  }
@@ -45216,7 +45970,7 @@ index 9691a152..7a26133c 100644
  static inline u128 spu_cntb(u128 a) {
      const __m128i lut = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4), m = _mm_set1_epi8(15), x = spu__xl(a);
      return spu__xs(_mm_add_epi8(_mm_shuffle_epi8(lut, _mm_and_si128(x, m)), _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(x, 4), m))));
-@@ -2421,15 +2881,43 @@ static inline u128 spu_xsbh(u128 a) {
+@@ -2421,15 +2934,43 @@ static inline u128 spu_xsbh(u128 a) {
  static inline u128 spu_xshw(u128 a) {
      return spu__xs(_mm_srai_epi32(_mm_slli_epi32(spu__xl(a), 16), 16));
  }
@@ -45269,7 +46023,7 @@ index 9691a152..7a26133c 100644
  #else
  static inline u128 spu_absdb(u128 a, u128 b) { return spu_absdb_ref(a, b); }
  static inline u128 spu_avgb(u128 a, u128 b) { return spu_avgb_ref(a, b); }
-@@ -2493,4 +2981,602 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
+@@ -2493,4 +3034,602 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
  static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  #endif
  
@@ -45872,6 +46626,109 @@ index 9691a152..7a26133c 100644
 +#endif
 +
  #endif /* SPU_HELPERS_H */
+diff --git a/runtime/spu/spu_helpers_sse41.h b/runtime/spu/spu_helpers_sse41.h
+new file mode 100644
+index 00000000..23edd848
+--- /dev/null
++++ b/runtime/spu/spu_helpers_sse41.h
+@@ -0,0 +1,97 @@
++/* spu_helpers_sse41.h -- included by spu_helpers.h in the older-CPU build (SSE4.1, no AVX2): the estimate,
++ * interpolate and conversion instructions of its AVX2 block with 128-bit registers, lane rule for lane rule.
++ * Checked against the scalar references by tests/test_x86_no_avx2.c. */
++#define SPU__XE_INLINE static inline __attribute__((always_inline))
++SPU__XE_INLINE __m128i spu__xe_ld(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
++SPU__XE_INLINE u128 spu__xe_st(__m128i v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, v); return r; }
++/* the low 32 bits of each 64-bit lane, lanes 0-1 from lo and 2-3 from hi */
++SPU__XE_INLINE __m128i spu__xe_narrow(__m128i lo, __m128i hi) {
++    return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), _MM_SHUFFLE(2, 0, 2, 0)));
++}
++SPU__XE_INLINE u128 spu_fi(u128 a, u128 b) {              /* as the AVX2 block's, which is 128-bit already */
++    const __m128i est = spu__xe_ld(b), y = _mm_and_si128(spu__xe_ld(a), _mm_set1_epi32(0x7FFFF));
++    const __m128i exp = _mm_and_si128(_mm_srli_epi32(est, 23), _mm_set1_epi32(0xFF));
++    const __m128i b19 = _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(est, 10), _mm_set1_epi32(0x1FFF)), 19);
++    const __m128i sy = _mm_mullo_epi32(_mm_and_si128(est, _mm_set1_epi32(0x3FF)), y);
++    const __m128i big = _mm_cmpeq_epi32(_mm_max_epu32(b19, sy), b19);           /* magnitude >= 1.0 */
++    const __m128i d = _mm_sub_epi32(b19, sy);
++    const __m128i frac = _mm_and_si128(_mm_blendv_epi8(_mm_srli_epi32(d, 8), _mm_srli_epi32(d, 9), big),
++                                       _mm_set1_epi32(0x7FFFFF));
++    const __m128i e2 = _mm_sub_epi32(exp, _mm_andnot_si128(big, _mm_set1_epi32(1)));
++    const __m128i r = _mm_or_si128(_mm_or_si128(_mm_and_si128(est, _mm_set1_epi32((int)0x80000000u)),
++                                                _mm_slli_epi32(e2, 23)), frac);
++    const __m128i zero = _mm_or_si128(_mm_cmpeq_epi32(exp, _mm_setzero_si128()), _mm_cmpeq_epi32(e2, _mm_setzero_si128()));
++    return spu__xe_st(_mm_andnot_si128(zero, r));
++}
++SPU__XE_INLINE __m128i spu__xe_lut(const uint32_t* tbl, __m128i idx) {
++    const uint64_t lo = (uint64_t)_mm_cvtsi128_si64(idx), hi = (uint64_t)_mm_extract_epi64(idx, 1);
++    __m128i r = _mm_cvtsi32_si128((int)tbl[(uint32_t)lo]);
++    r = _mm_insert_epi32(r, (int)tbl[lo >> 32], 1);
++    r = _mm_insert_epi32(r, (int)tbl[(uint32_t)hi], 2);
++    return _mm_insert_epi32(r, (int)tbl[hi >> 32], 3);
++}
++SPU__XE_INLINE u128 spu_frest(u128 a) {
++    const __m128i x = spu__xe_ld(a);
++    const __m128i exp = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
++    const __m128i idx = _mm_and_si128(_mm_srli_epi32(x, 18), _mm_set1_epi32(0x1F));
++    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frest_fraction_lut, idx), _mm_set1_epi32(0x7FFFFF));
++    __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(253), exp);
++    rexp = _mm_andnot_si128(_mm_cmpgt_epi32(exp, _mm_set1_epi32(252)), rexp);          /* exp >= 253: 0 */
++    rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(255), _mm_cmpeq_epi32(exp, _mm_setzero_si128()));
++    return spu__xe_st(_mm_or_si128(_mm_or_si128(_mm_and_si128(x, _mm_set1_epi32((int)0x80000000u)),
++                                                _mm_slli_epi32(rexp, 23)), frac));
++}
++SPU__XE_INLINE u128 spu_frsqest(u128 a) {
++    const __m128i x = spu__xe_ld(a);
++    const __m128i exp = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
++    const __m128i idx = _mm_and_si128(_mm_srli_epi32(x, 18), _mm_set1_epi32(0x3F));
++    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frsqest_fraction_lut, idx), _mm_set1_epi32(0x7FFFFF));
++    __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190), _mm_srli_epi32(_mm_add_epi32(exp, _mm_set1_epi32(1)), 1));
++    rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(255), _mm_cmpeq_epi32(exp, _mm_setzero_si128()));
++    return spu__xe_st(_mm_or_si128(_mm_slli_epi32(rexp, 23), frac));
++}
++/* cflts: the value times 2^s (s = 173 - i8, exact or out of the integers' range), truncated; what is 2^31 or more
++ * is told from the word itself, so the SPU's extended range and x86's Inf/NaN words saturate by their sign. */
++SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
++    const __m128i w = spu__xe_ld(a);
++    const int s = 173 - (i8 & 0xFF);
++    if (s < 0 || s > 127) return spu__xe_ld(is_unsigned ? spu_cfltu_ref(a, i8) : spu_cflts_ref(a, i8));
++    const __m128i isz = _mm_cmpeq_epi32(_mm_and_si128(w, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
++    const __m128i x = _mm_andnot_si128(isz, w);                                     /* exponent 0 is zero */
++    const __m128 t = _mm_mul_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(_mm_set1_epi32((127 + s) << 23)));
++    const __m128i big = _mm_cmpgt_epi32(x, _mm_set1_epi32(0x4EFFFFFF - (s << 23)));    /* >= 2^31: 0x80000000 + ... */
++    if (!is_unsigned) return _mm_xor_si128(_mm_cvttps_epi32(t), big);               /* ... becomes 0x7FFFFFFF */
++    const __m128i top = _mm_cvttps_epi32(_mm_sub_ps(t, _mm_and_ps(_mm_castsi128_ps(big), _mm_set1_ps(2147483648.0f))));
++    __m128i v = _mm_add_epi32(top, _mm_and_si128(big, _mm_set1_epi32((int)0x80000000u)));
++    v = _mm_or_si128(v, _mm_cmpgt_epi32(x, _mm_set1_epi32(0x4F7FFFFF - (s << 23))));   /* >= 2^32: all ones */
++    return _mm_andnot_si128(_mm_srai_epi32(w, 31), v);                              /* negative: 0 */
++}
++SPU__XE_INLINE u128 spu_cflts(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 0)); }
++SPU__XE_INLINE u128 spu_cfltu(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 1)); }
++/* csflt/cuflt: |v| as an exact double (lanes 0-1 in dl, 2-3 in dh) gives the exponent and the next 23 bits */
++SPU__XE_INLINE __m128i spu__xe_cxflt(__m128d dl, __m128d dh, __m128i sign, __m128i nz, int i8) {
++    const __m128i ul = _mm_castpd_si128(dl), uh = _mm_castpd_si128(dh);
++    const __m128i ef = spu__xe_narrow(_mm_srli_epi64(ul, 29), _mm_srli_epi64(uh, 29));   /* exponent's low 9 bits, 23 fraction bits */
++    const __m128i frac = _mm_and_si128(ef, _mm_set1_epi32(0x7FFFFF));
++    /* the double's exponent is 1023..1054 where nz: its low 9 bits are 511, then 0..30 */
++    const __m128i top = _mm_and_si128(_mm_add_epi32(_mm_srli_epi32(ef, 23), _mm_set1_epi32(1)), _mm_set1_epi32(0x1FF));
++    const __m128i biased = _mm_add_epi32(top, _mm_set1_epi32((i8 & 0xFF) - 28));
++    __m128i r = _mm_or_si128(sign, _mm_or_si128(_mm_slli_epi32(biased, 23), frac));
++    r = _mm_blendv_epi8(r, _mm_or_si128(sign, _mm_set1_epi32(0x7FFFFFFF)), _mm_cmpgt_epi32(biased, _mm_set1_epi32(255)));
++    const __m128i flush = _mm_cmpgt_epi32(_mm_set1_epi32(1), biased);
++    return _mm_and_si128(_mm_andnot_si128(flush, r), nz);
++}
++SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) {
++    const __m128i v = spu__xe_ld(a);
++    const __m128d sb = _mm_set1_pd(-0.0);
++    const __m128d dl = _mm_andnot_pd(sb, _mm_cvtepi32_pd(v)), dh = _mm_andnot_pd(sb, _mm_cvtepi32_pd(_mm_shuffle_epi32(v, 0xEE)));
++    const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
++    return spu__xe_st(spu__xe_cxflt(dl, dh, _mm_and_si128(v, _mm_set1_epi32((int)0x80000000u)), nz, i8));
++}
++SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
++    const __m128i v = spu__xe_ld(a), f = _mm_xor_si128(v, _mm_set1_epi32((int)0x80000000u));
++    const __m128d two31 = _mm_set1_pd(2147483648.0);           /* flip the top bit, convert as signed, add 2^31 back */
++    const __m128d dl = _mm_add_pd(_mm_cvtepi32_pd(f), two31), dh = _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32(f, 0xEE)), two31);
++    const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
++    return spu__xe_st(spu__xe_cxflt(dl, dh, _mm_setzero_si128(), nz, i8));
++}
 diff --git a/runtime/spu/spu_ib_line.h b/runtime/spu/spu_ib_line.h
 new file mode 100644
 index 00000000..c6127ea2
@@ -46680,18 +47537,183 @@ index 3c0610f8..7fac0742 100644
          const int pos = (int)rnd();
          cmp("cbd_pos", spu_cbd_pos(pos), ref_cbd_pos(pos), z, z, z, pos);
          cmp("chd_pos", spu_chd_pos(pos), ref_chd_pos(pos), z, z, z, pos);
+diff --git a/runtime/spu/tests/test_spu_lockline_peer.c b/runtime/spu/tests/test_spu_lockline_peer.c
+index 32f1b479..3105d66d 100644
+--- a/runtime/spu/tests/test_spu_lockline_peer.c
++++ b/runtime/spu/tests/test_spu_lockline_peer.c
+@@ -28,8 +28,8 @@
+  * acknowledge let through.
+  *
+  * Two more, after the PUTLLUC cases, cover the GETLLAR that skips the lock
+- * (spu_coh_reserve_fast): that it really is lock-free for a registered holder
+- * on a marked line and still waits otherwise, and -- raced for real this
++ * (spu_coh_getllar_fast): that a registered holder on a marked line never takes it
++ * but does not read past a holder either, and still takes it otherwise, and -- raced for real this
+  * time, because the point is the memory ordering -- that a write racing it is
+  * either in the copy or ends the reservation with SPU_EVENT_LR, never neither.
+  *
+@@ -318,8 +318,13 @@ static void test_registered_getllar_skips_the_lock(void)
+     spu_atomic(&g_a, LSA_A, LINE_A, MFC_GETLLAR_CMD);   /* registers, marks */
+     g_guest_mem[LINE_A + 5] = 0x77;
+ 
+-    TEST("a registered holder's GETLLAR of a marked line does not wait for the lock");
+-    CHECK(llar_completes_under_held_lock(LINE_A) == 1);
++    TEST("a registered holder's GETLLAR of a marked line does not take the lock");
++    { const uint32_t gen = spu_lockline_generation();
++      spu_atomic(&g_a, LSA_A, LINE_A, MFC_GETLLAR_CMD);
++      CHECK_EQ_U32(spu_lockline_generation(), gen); }
++    /* The holder may be half way through this very line: no copy until it is done. */
++    TEST("...but does not read while somebody holds it");
++    CHECK(llar_completes_under_held_lock(LINE_A) == 0);
+     CHECK(g_a.resv_valid == 1);
+     CHECK_EQ_U32(g_a.resv_ea, LINE_A);
+     CHECK_EQ_U32(g_a.ls[LSA_A + 5], 0x77);
+diff --git a/runtime/spu/tests/test_spu_lockline_unmark.c b/runtime/spu/tests/test_spu_lockline_unmark.c
+new file mode 100644
+index 00000000..31f957cc
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_lockline_unmark.c
+@@ -0,0 +1,127 @@
++/* spu_coh_unreserve_line against the GETLLAR that skips the lock (spu_coh_getllar_fast).
++ *
++ * spu_coh_unreserve_line takes a line's mark away, under the lock-line lock,
++ * unless an SPU holds a reservation on it. A GETLLAR without the lock publishes
++ * its reservation and then looks at the lock's counter and at the mark. With
++ * no full fence between "the lock is taken" and "is there a holder" both can
++ * look past each other: the GETLLAR keeps its copy and the mark is gone. The PPU's
++ * later stores to the line then skip the notify, and that reservation is never
++ * ended.
++ *
++ * Each round starts with a marked line and no reservation; one thread does
++ * the GETLLAR, the other takes the mark away. Whoever is first, a GETLLAR that
++ * reports success must leave the line marked. "bad" counts the others. Without
++ * the fence x86-64 gives thousands of them in three seconds (2026-12-29).
++ *
++ * Like the unregister test it needs racacit_few_cpus() and racacit_spin_count()
++ * from the caller's side where the runtime uses them. SPU_COHERENCY_C names another
++ * file to test, such as a copy without the fence. Argument: milliseconds.
++ *
++ * Exit code: 0 if passed, 1 if not. */
++#undef NDEBUG   /* the threads are started inside asserts */
++#include <assert.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#ifndef SPU_COHERENCY_C
++#define SPU_COHERENCY_C "../spu_coherency.c"
++#endif
++#include SPU_COHERENCY_C
++
++void spu_ch_wake(spu_context* ctx) { (void)ctx; }
++
++#define LINE 0x10000u
++static spu_context* s_ctx;
++static _Alignas(128) uint8_t s_mem[128], s_ls[128];
++static _Alignas(64) atomic_int s_go;            /* the round, or -1: stop */
++static _Alignas(64) atomic_int s_reader_done;
++static _Alignas(64) atomic_int s_unmarker_done;
++static _Alignas(64) int s_took;
++
++/* Spins, because the two must start together; yields now and then for a host with few cores. */
++static int wait_for(atomic_int* word, int round)
++{
++    for (unsigned n = 1;; n++) {
++        const int v = atomic_load(word);
++        if (v == round || v < 0) return v;
++        if (!(n & 0xFFFu)) sched_yield();
++    }
++}
++
++static void skew(unsigned n) { for (volatile unsigned i = n & 63u; i; i--) { } }
++
++static void* reader(void* arg)
++{
++    for (int k = 1; wait_for(&s_go, k) == k; k++) {
++        skew((unsigned)k * 7u);
++        s_took = spu_coh_getllar_fast(s_ctx, LINE, s_mem, s_ls, (uint8_t*)s_ctx->resv_line);
++        atomic_store(&s_reader_done, k);
++    }
++    return arg;
++}
++
++static void* unmarker(void* arg)
++{
++    for (int k = 1; wait_for(&s_go, k) == k; k++) {
++        skew((unsigned)k * 13u);
++        spu_lockline_lock();
++        spu_coh_unreserve_line(LINE);
++        spu_lockline_unlock();
++        atomic_store(&s_unmarker_done, k);
++    }
++    return arg;
++}
++
++int main(int argc, char** argv)
++{
++    const long ms = argc > 1 ? atol(argv[1]) : 3000;
++    s_ctx = (spu_context*)calloc(1, sizeof *s_ctx);
++    assert(s_ctx);
++    spu_context_init(s_ctx, 1);
++    spu_lockline_lock();
++    spu_coh_reserve(s_ctx, LINE);               /* registers the context, marks the line */
++    spu_lockline_unlock();
++
++    pthread_t r, u;
++    assert(pthread_create(&r, NULL, reader, NULL) == 0);
++    assert(pthread_create(&u, NULL, unmarker, NULL) == 0);
++
++    unsigned long kept = 0, refused = 0, unmarked = 0, bad = 0;
++    struct timespec t0, t1;
++    timespec_get(&t0, TIME_UTC);
++    int k = 1;
++    for (;; k++) {
++        spu_lockline_lock();
++        s_ctx->resv_valid = 0;
++        spu_coh_reserve(NULL, LINE);
++        spu_lockline_unlock();
++        assert(spu_coh_is_reserved(LINE));
++        atomic_store(&s_go, k);
++        wait_for(&s_reader_done, k);
++        wait_for(&s_unmarker_done, k);
++        const int marked = spu_coh_is_reserved(LINE) != 0;
++        if (!s_took) refused++; else if (marked) kept++; else bad++;
++        unmarked += !marked;
++        if (!(k & 1023)) {
++            timespec_get(&t1, TIME_UTC);
++            if ((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L >= ms) break;
++        }
++    }
++    atomic_store(&s_go, -1);
++    assert(pthread_join(r, NULL) == 0);
++    assert(pthread_join(u, NULL) == 0);
++
++    printf("unmark race: %d rounds, copy kept with its mark %lu, refused %lu, mark taken away %lu, bad %lu\n",
++           k, kept, refused, unmarked, bad);
++    if (!kept || !unmarked) {                   /* one side always won: that tested nothing */
++        puts("FAIL: the two never raced");
++        return 1;
++    }
++    puts(bad ? "FAIL: a reservation was kept on an unmarked line" : "lock-line unmark race passed");
++    return bad != 0;
++}
 diff --git a/runtime/spu/tests/test_spu_lockline_unregister.c b/runtime/spu/tests/test_spu_lockline_unregister.c
 new file mode 100644
-index 00000000..fd691251
+index 00000000..7a9f5cc8
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_lockline_unregister.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +/* A lock-line wake deferred to the unlock can still be running on another
 + * thread when the context it names unregisters. spu_coh_unregister has to wait
 + * for that wake before the caller frees the context (job contexts live on the
 + * job's stack). Here the wake is slow, notifiers keep breaking the context's
 + * reservation, and each context is poisoned and freed right after unregister:
 + * a wake that outlived it sees the poison, or AddressSanitizer reports it. */
++#undef NDEBUG   /* the threads are started inside asserts: an optimised build that drops them tests nothing and passes */
 +#include <assert.h>
 +#include <pthread.h>
 +#include <sched.h>
@@ -46739,7 +47761,8 @@ index 00000000..fd691251
 +        spu_lockline_lock();
 +        spu_coh_reserve(c, LINE);
 +        spu_lockline_unlock();
-+        assert(spu_coh_reserve_fast(c, LINE));
++        static uint8_t mem[128], ls[128];
++        (void)spu_coh_getllar_fast(c, LINE, mem, ls, c->resv_line);   /* 0 when the notifiers are always in there */
 +        for (int k = 0; k < 100 && __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED); ++k) sched_yield();
 +        spu_coh_unregister(c);
 +        assert(__atomic_load_n(&c->ll_wake_refs, __ATOMIC_ACQUIRE) == 0);
@@ -46889,6 +47912,87 @@ index 11ffd6f7..3775ff13 100644
  void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
      mfc_channel_write(&g_mfc, ctx, channel, value._u32[0]);
  }
+diff --git a/runtime/spu/tests/test_x86_no_avx2.c b/runtime/spu/tests/test_x86_no_avx2.c
+new file mode 100644
+index 00000000..39aa2e38
+--- /dev/null
++++ b/runtime/spu/tests/test_x86_no_avx2.c
+@@ -0,0 +1,75 @@
++/* The older-CPU build's forms (runtime/platform/x86_no_avx2.h, spu_helpers_sse41.h, the X86_NO_AVX2 parts of spu_helpers.h) against
++ * this processor's AVX2/FMA instructions and the scalar references, bit for bit, in both MXCSR modes. Needs a CPU with AVX2 and FMA:
++ *   zig cc -target x86_64-windows-gnu -O2 -msse4.2 -mpopcnt -frounding-math -ffp-contract=off -I../../../include -I.. test_x86_no_avx2.c
++ *   ./test_x86_no_avx2 [rounds in thousands, 2000] [seed]
++ * ppu_vmx.h's forms: runtime/ppu/tests/test_vmx_x86.c, built with -msse4.2. From rac-tod. */
++#include "../spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++#ifndef X86_NO_AVX2
++#error "build with -msse4.2, without AVX2"
++#endif
++#include <immintrin.h>
++#define HW __attribute__((target("avx2,fma"), noinline)) static
++HW __m128 hw_fma(__m128 x, __m128 y, __m128 z) { return _mm_fmadd_ps(x, y, z); }
++HW __m128i hw_sllv(__m128i x, __m128i n) { return _mm_sllv_epi32(x, n); }
++HW __m128i hw_srlv(__m128i x, __m128i n) { return _mm_srlv_epi32(x, n); }
++HW __m128i hw_srav(__m128i x, __m128i n) { return _mm_srav_epi32(x, n); }
++static uint64_t s_rng = 0x9E3779B97F4A7C15ull;
++static uint64_t r64(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 7; s_rng ^= s_rng << 17; return s_rng * 0x2545F4914F6CDD1Dull; }
++static uint32_t r32(void) { return (uint32_t)(r64() >> 32); }
++static uint32_t word(uint32_t near_) {
++    static const uint32_t S[] = { 0, 0x80000000u, 1, 0x80000001u, 0x7FFFFF, 0x807FFFFF, 0x800000, 0x80800000u, 0x3F800000, 0xBF800000u, 0x7F7FFFFF,
++        0xFF7FFFFFu, 0x7F800000, 0xFF800000u, 0x7FC00000, 0xFFC00001u, 0x7F800001, 0x7FFFFFFF, 0xFFFFFFFFu, 0x4F000000, 0xCF000000u, 0x4EFFFFFF, 0x4F800000, 31, 32, 33, 63 };
++    switch (r32() % 9) {
++    case 0: return S[r32() % (sizeof S / 4)];
++    case 1: return r32();
++    case 2: return r32() & 0x80FFFFFFu;
++    case 3: return (near_ ^ 0x80000000u) + (r32() % 5) - 2;                    /* cancellation */
++    case 4: return near_ ^ (r32() & 0x8000000Fu);
++    case 5: return r32() & 63;
++    case 6: return (r32() & 0x807FF000u) | (100 + r32() % 60) << 23;           /* short significands: ties */
++    default: return (r32() & 0x807FFFFFu) | (100 + r32() % 60) << 23;
++    }
++}
++static u128 vec(u128 n) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = word(n._u32[i]); return r; }
++static long s_bad; static uint64_t s_n;
++static void ck(const char* what, u128 got, u128 want, u128 a, u128 b, u128 c, int k, int nan_ok) {
++    s_n++;
++    if (nan_ok) for (int i = 0; i < 4; i++) if ((got._u32[i] & 0x7FFFFFFF) > 0x7F800000 && (want._u32[i] & 0x7FFFFFFF) > 0x7F800000) got._u32[i] = want._u32[i];
++    if (!memcmp(&got, &want, 16)) return;
++    if (s_bad++ < 20) for (int i = 0; i < 4; i++) if (got._u32[i] != want._u32[i])
++        printf("%s [%d] mxcsr %04X: %08X %08X %08X -> %08X, not %08X\n", what, k, _mm_getcsr() & 0xFFC0, a._u32[i], b._u32[i], c._u32[i], got._u32[i], want._u32[i]);
++}
++#define F(x) _mm_castsi128_ps(spu__xl(x))
++#define U(x) spu__xs(_mm_castps_si128(x))
++int main(int argc, char** argv) {
++    spu_xr_rz_g = 1;
++    const long rounds = (argc > 1 ? atol(argv[1]) : 2000) * 1000; if (argc > 2) s_rng ^= (uint64_t)atoll(argv[2]) * 0xD1342543DE82EF95ull;
++    u128 a = spu_zero(), b = a, c = a, z = a;
++    for (long n = 0; n < rounds; n++) {
++        const int rz = n & 1, i8 = (n & 6) ? 100 + (int)(r32() % 74) : (int)(r32() & 0xFF);
++        a = vec(b); b = vec(c); c = vec(a);
++        if (r32() & 1) { u128 p = U(_mm_mul_ps(F(a), F(b))); for (int i = 0; i < 4; i++) c._u32[i] = word(p._u32[i]); }    /* a*b + c near 0 */
++        ck("sllv", spu__xs(xna_sllv(spu__xl(a), spu__xl(b))), spu__xs(hw_sllv(spu__xl(a), spu__xl(b))), a, b, z, 0, 0);
++        ck("srlv", spu__xs(xna_srlv(spu__xl(a), spu__xl(b))), spu__xs(hw_srlv(spu__xl(a), spu__xl(b))), a, b, z, 0, 0);
++        ck("srav", spu__xs(xna_srav(spu__xl(a), spu__xl(b))), spu__xs(hw_srav(spu__xl(a), spu__xl(b))), a, b, z, 0, 0);
++        _mm_setcsr(0x1F80);
++        ck("fmadd nearest", U(xna_fmadd_rn(F(a), F(b), F(c))), U(hw_fma(F(a), F(b), F(c))), a, b, c, 0, 1);
++        const u128 ra = spu_fa_ref(a, b), rs = spu_fs_ref(a, b), rm = spu_fm_ref(a, b), rma = spu_fma_ref(a, b, c), rms = spu_fms_ref(a, b, c), rn = spu_fnms_ref(a, b, c);
++        _mm_setcsr(0xFFC0);
++        ck("fmadd truncating", U(xna_fmadd_rz(F(a), F(b), F(c))), U(hw_fma(F(a), F(b), F(c))), a, b, c, 0, 1);
++        ck("fa", spu_fa(a, b), ra, a, b, z, 0, 0); ck("fs", spu_fs(a, b), rs, a, b, z, 0, 0); ck("fm", spu_fm(a, b), rm, a, b, z, 0, 0);
++        ck("fma", spu_fma(a, b, c), rma, a, b, c, 0, 0); ck("fms", spu_fms(a, b, c), rms, a, b, c, 0, 0); ck("fnms", spu_fnms(a, b, c), rn, a, b, c, 0, 0);
++        ck("fa again", spu__xs(spu__xr_fa_vfix(spu__xl(a), spu__xl(b))), ra, a, b, z, 0, 0); ck("fm again", spu__xs(spu__xr_fm_vfix(spu__xl(a), spu__xl(b))), rm, a, b, z, 0, 0);
++        ck("fma again", spu__xs(spu__xr_fma_vfix(spu__xl(a), spu__xl(b), spu__xl(c))), rma, a, b, c, 0, 0);
++        _mm_setcsr(rz ? 0xFFC0 : 0x1F80);
++        ck("fi", spu_fi(a, b), spu_fi_ref(a, b), a, b, z, 0, 0); ck("frest", spu_frest(a), spu_frest_ref(a), a, z, z, 0, 0); ck("frsqest", spu_frsqest(a), spu_frsqest_ref(a), a, z, z, 0, 0);
++        ck("cflts", spu_cflts(a, i8), spu_cflts_ref(a, i8), a, z, z, i8, 0); ck("cfltu", spu_cfltu(a, i8), spu_cfltu_ref(a, i8), a, z, z, i8, 0);
++        ck("csflt", spu_csflt(a, i8), spu_csflt_ref(a, i8), a, z, z, i8, 0); ck("cuflt", spu_cuflt(a, i8), spu_cuflt_ref(a, i8), a, z, z, i8, 0);
++        ck("shl", spu_shl(a, b), spu_shl_ref(a, b), a, b, z, 0, 0); ck("rot", spu_rot(a, b), spu_rot_ref(a, b), a, b, z, 0, 0);
++        ck("rotm", spu_rotm(a, b), spu_rotm_ref(a, b), a, b, z, 0, 0); ck("rotma", spu_rotma(a, b), spu_rotma_ref(a, b), a, b, z, 0, 0);
++        _mm_setcsr(0x1F80);
++    }
++    printf("%llu checks, %ld wrong\n", (unsigned long long)s_n, s_bad); return s_bad != 0;
++}
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index e5be07d6..7d50d42e 100644
 --- a/runtime/syscalls/lv2_register.c

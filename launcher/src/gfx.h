@@ -72,6 +72,14 @@ public:
 
     // Draw one frame offscreen (WIC) and write it as a PNG: the launcher's test shots.
     bool snapshot(const std::wstring& png, void (*draw)());
+#ifdef _WIN32
+    // A square part of an image: centre (cx, cy) and side, all in fractions of the image's height (cx from its left edge).
+    bool image_square(const fs::path& p, float cx, float cy, float side, const Rect& to);
+    // Writes a Windows icon (.ico) with every size in `sizes`. draw(small) fills a kIconSide square; small = for the
+    // sizes up to small_max, where a logo is only a smudge.
+    static constexpr float kIconSide = 512;
+    bool save_icon(const fs::path& ico, const std::vector<int>& sizes, int small_max, const std::function<void(bool small)>& draw);
+#endif
 
 private:
 #ifndef _WIN32

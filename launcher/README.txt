@@ -4,7 +4,8 @@ RACiT Launcher 1.0.2 -- Ratchet & Clank Future: A Crack in Time (PC), Windows
 Everything the game needs comes in this folder: the launcher, the game build
 (builds\vNN) and its shader caches. The only thing you add is your own copy of
 A Crack in Time (USA BCUS98124, or Europe BCES00511):
-  1. the game: its disc image (.iso), or the dumped game's folder (USRDIR)
+  1. the game: its disc image (.iso), the dumped game's folder (USRDIR), or a
+     disc drive with the mounted .iso (the launcher copies the game from it)
   2. EBOOT.elf, the game's main program, unlocked with RPCS3
 
 NEW IN 1.0.2
@@ -118,6 +119,22 @@ its folder): its saves, settings, save backups and shader caches are copied, and
 its game is played from where it is, so keep that folder or import the .iso again.
 The 0.8 folder itself is not changed.
 
+SHORTCUTS (WINDOWS)
+
+Add shortcut, on each game's page, makes a shortcut that starts that game
+directly: on the desktop, in the Start menu, or in a folder you choose.
+
+- It starts the game the way Play does, with the settings, mods and saves you
+  have in the launcher. Change them in the launcher at any time; the shortcut
+  uses the new ones at its next start.
+- To pin it, add it to the Start menu, find it there, and right-click it.
+- In Steam: Add a Non-Steam Game, choose "RaCACiT Launcher.exe", then set the
+  launch options to --play tod, --play qfb, --play racit (A Crack in Time) or
+  --play nexus.
+- If you move or rename this folder, delete the shortcut and add it again.
+- If the game cannot start, the launcher opens and says why.
+  data\shortcut_starts.txt lists what each shortcut start did.
+
 UPDATES
 The launcher looks for a new release on GitHub when it opens (at most every 6
 hours; More > Check for updates looks now, and can turn this off). If there is
@@ -137,6 +154,7 @@ SCREENS
   Settings          display, graphics, performance, controller, keyboard and mouse
   Saves             back up, export to .zip, import, restore, bring over a 0.8
                     launcher or an older release
+  Add shortcut      on the desktop, in the Start menu or in a folder (Windows)
   More              your game, mods, logs (for bug reports), updates, help
 Controls: mouse; keyboard (arrows, Enter, Esc); or a controller (D-pad/stick,
 Cross/A select, Circle/B back, START plays). The controller is released while

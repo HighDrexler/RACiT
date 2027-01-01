@@ -1,4 +1,5 @@
 #include "store.h"
+#include "elf_patch.h"
 #include "iso.h"
 #include "platform.h"
 #include "program_magic.h"
@@ -39,7 +40,7 @@ extern char** environ;
 // older-processor (compat) version:
 //   RaCACiT.exe, RaCACiT_compat.exe                       USA      BCUS98124
 //   RaCACiT_BCES00511.exe, RaCACiT_BCES00511_compat.exe   Europe   BCES00511
-// Into the Nexus (USA BCUS99245): RaCNexus.exe, no older-processor version yet.
+// Into the Nexus (USA BCUS99245): RaCNexus.exe, RaCNexus_compat.exe (Windows).
 #ifdef __APPLE__
 const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank Future: A Crack in Time", "RATCHET & CLANK FUTURE", L"",
     { { "BCUS98124", "USA", RACIT_GAME_EXE, L"RaCACiT_compat.exe", "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592" },
@@ -49,24 +50,24 @@ const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank:
 #else
 const GameProfile kRacitProfile = { "racit", "A Crack in Time", "Ratchet & Clank Future: A Crack in Time", "RATCHET & CLANK FUTURE", L"",
     { { "BCUS98124", "USA", L"RaCACiT.exe", L"RaCACiT_compat.exe", "406bded328d9dbdfa9684ed392554ca34c76f4ed95aa21685f622d3ab2b04592" },
-      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.6.1" };
+      { "BCES00511", "Europe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe", "6debdca0f181f35d98ebe23faabe2531b697c558b4e3384b06630173400674c1" } }, true, { "BCUS98124", "BCES00511" }, "1.7" };
 const GameProfile kNexusProfile = { "nexus", "Into the Nexus", "Ratchet & Clank: Into the Nexus", "RATCHET & CLANK", L"nexus",
-    { { "BCUS99245", "USA", L"RaCNexus.exe", nullptr, "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.3" };
+    { { "BCUS99245", "USA", L"RaCNexus.exe", L"RaCNexus_compat.exe", "ca1a1a293d211095fc834eaaa10cd5fa9248b0e0328919fdeadeed1675c52c3f" } }, false, { "BCUS99245", "NPUA80908" }, "0.7" };
 #endif
 // Tools of Destruction (USA BCUS98127): tod.exe, Tools of Destruction Recompiled (TeRo17,
 // github.com/Re-TeRo17/ratchet-tod-recomp) by way of HighDrexler's fork, retargeted to the USA
-// disc in ../rac-tod. Windows only; no older-processor version, no releases of its own yet.
+// disc in ../rac-tod. Windows only; tod_compat.exe is the version for processors without AVX2.
 const GameProfile kTodProfile = { "tod", "Tools of Destruction", "Ratchet & Clank Future: Tools of Destruction", "RATCHET & CLANK FUTURE", L"tod",
-    { { "BCUS98127", "USA", L"tod.exe", nullptr, "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c" } }, false, { "BCUS98127" }, "0.2" };
+    { { "BCUS98127", "USA", L"tod.exe", L"tod_compat.exe", "0ee9a8414c8fc182bc19fa2a523e6d050d0be76138b3733ae515798d77d2468c", "02.00" } }, false, { "BCUS98127" }, "0.7" };
 // Quest for Booty: RACiT's own port (../rac-qfb; it uses code from ../rac-tod). A static recompile is tied to one
 // EBOOT, so each release has a program of its own, named by its title id (rac-qfb src/qfb_release.h). The USA
 // release first, the main one as for the other games: in America the game came out on the PlayStation Store only
 // (NPUA80145 1.00, a folder with PARAM.SFO and USRDIR, no PS3_GAME: game_dir_of). Then the European disc
 // (BCES00301 1.01), still supported. Windows only.
 const GameProfile kQfbProfile = { "qfb", "Quest for Booty", "Ratchet & Clank Future: Quest for Booty", "RATCHET & CLANK FUTURE", L"qfb",
-    { { "NPUA80145", "USA", L"qfb_NPUA80145.exe", nullptr, "046f83ed462a6e9fb65cc5a40be10f57a596870b36ad63fab87c7b718fde7bde" },
-      { "BCES00301", "Europe", L"qfb_BCES00301.exe", nullptr, "4d35a01d5154d2ca301b813bf293965f96e44e0f964a67a0496b0256c1bf04f1" } },
-    false, { "NPUA80145", "BCES00301" }, "0.1" };
+    { { "NPUA80145", "USA", L"qfb_NPUA80145.exe", L"qfb_NPUA80145_compat.exe", "046f83ed462a6e9fb65cc5a40be10f57a596870b36ad63fab87c7b718fde7bde" },
+      { "BCES00301", "Europe", L"qfb_BCES00301.exe", L"qfb_BCES00301_compat.exe", "4d35a01d5154d2ca301b813bf293965f96e44e0f964a67a0496b0256c1bf04f1" } },
+    false, { "NPUA80145", "BCES00301" }, "0.7" };
 const GameProfile* g_prof = &kRacitProfile;
 
 std::string GameProfile::disc_list() const
@@ -75,6 +76,7 @@ std::string GameProfile::disc_list() const
     for (size_t i = 0; i < discs.size(); i++) s += (i ? (i + 1 == discs.size() ? " or " : ", ") : "") + std::string(discs[i].id);
     return s;
 }
+std::string GameProfile::disc_version() const { return discs.front().version ? discs.front().version : "1.00"; }
 static const GameDisc* disc_of(const std::string& id)
 {
     for (auto& d : g_prof->discs) if (id == d.id) return &d;
@@ -146,6 +148,31 @@ static bool same_layout(const ElfLayout& a, const ElfLayout& b)
         if (a.load[i][0] != b.load[i][0] || a.load[i][1] != b.load[i][1]) return false;
     return true;
 }
+// Another release's program that a build plays by way of its own: a patch in the build's folder turns the player's
+// EBOOT.elf into the one the build is made from (elf_patch.h, Store::playable_elf). Without the patch the message
+// names the program and does not send the player to unlock EBOOT.BIN again (public issue 218).
+static const struct {
+    const char* title_id; const char* name; const char* fix;
+    const char* sha256;      // the only file the patch is for
+    const wchar_t* patch;    // in builds\vNN (scripts/make_elf_patch.py)
+    const wchar_t* made;     // what it makes, in data\cache
+    ElfLayout l;
+} kOtherPrograms[] = {
+    // Tools of Destruction, the first USA disc: PARAM.SFO VERSION 01.00 (APP_VER is 01.00 on both discs). 0x280 bytes
+    // less code and 8 bytes less data than 02.00: 39 functions differ, and the addresses after them.
+    { "BCUS98127", "version 01.00 of the USA disc (BCUS98127)",
+      "Your EBOOT.elf is the right one for your disc, but the first USA disc has a different program, which this build "
+      "does not play yet. It plays version 02.00, the Greatest Hits disc. Unlocking EBOOT.BIN again gives the same file.",
+      "b04e0fb3f50311461316b1609bcf08ae889551a94d4262922fe1b57f3386a23b", L"EBOOT_0100.patch", L"EBOOT_0200.elf",
+      { 0x00859418, 0x008AD4D8, 4, { { 0x00010000, 0x0082C3C8 }, { 0x00840000, 0x0006D4E0 }, { 0x10000000, 0x00056B80 },
+                            { 0x10060000, 0x0082C570 } } } },
+};
+static int other_program(const GameProfile& prof, const ElfLayout& have)   // its place in kOtherPrograms, or -1
+{
+    for (int i = 0; i < (int)(sizeof kOtherPrograms / sizeof *kOtherPrograms); i++)
+        for (auto& d : prof.discs) if (!strcmp(d.id, kOtherPrograms[i].title_id) && same_layout(have, kOtherPrograms[i].l)) return i;
+    return -1;
+}
 static const ElfLayout* layout_of(const GameDisc& d)
 {
     for (auto& k : kElfLayouts) if (!strcmp(k.sha256, d.elf_sha256)) return &k.l;
@@ -154,8 +181,10 @@ static const ElfLayout* layout_of(const GameDisc& d)
 // Can a build of `prof` play the program at p in the disc slot of a `title_id` game folder?
 // No layout of its own to check against, or an ELF whose layout this does not read: yes, as
 // before. When not, what the program is instead ("EBOOT.elf is update 1.20's, not the disc's").
-static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path& p, const std::string& title_id)
+// *other: its place in kOtherPrograms when it is exactly that file, which the patch is for.
+static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path& p, const std::string& title_id, int* other)
 {
+    *other = -1;
     ElfLayout have;
     if (!read_elf_layout(p, &have)) return {};
     const GameDisc* own = nullptr;
@@ -166,6 +195,9 @@ static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path
         if (!want || same_layout(have, *want)) return {};
     }
     const std::string sum = sha256_file(p);
+    const int o = other_program(prof, have);
+    if (o >= 0 && sum == kOtherPrograms[o].sha256) *other = o;
+    if (o >= 0) return "EBOOT.elf is " + std::string(*other < 0 ? "a changed copy of " : "") + kOtherPrograms[o].name + ". This build plays version " + prof.disc_version();
     if (sum == kElf120) return "EBOOT.elf is update 1.20's, not the disc's";
     for (auto& d : prof.discs) {
         const ElfLayout* l = layout_of(d);
@@ -175,25 +207,25 @@ static std::string elf_mismatch_uncached(const GameProfile& prof, const fs::path
     }
     // Quest for Booty: the USA release (1.00) was never a disc, and the European disc is 1.01.
     if (has_store_release(prof)) return "EBOOT.elf is another version's, not the one this build plays (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
-    return "EBOOT.elf is another version's, not the disc's version 1.00 (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
+    return "EBOOT.elf is another version's, not the disc's version " + prof.disc_version() + " (" + (own ? std::string(own->id) : prof.disc_list()) + ")";
 }
 // The same, worked out once per file: the home screen asks each time it is drawn.
-static std::string elf_mismatch(const GameProfile& prof, const fs::path& p, const std::string& title_id)
+static std::string elf_mismatch(const GameProfile& prof, const fs::path& p, const std::string& title_id, int* other)
 {
     std::error_code ec;
     const uintmax_t size = fs::file_size(p, ec);
     const fs::file_time_type time = fs::last_write_time(p, ec);
-    struct Seen { const GameProfile* prof = nullptr; fs::path path; std::string title; uintmax_t size = 0; fs::file_time_type time{}; std::string why; };
+    struct Seen { const GameProfile* prof = nullptr; fs::path path; std::string title; uintmax_t size = 0; fs::file_time_type time{}; std::string why; int other = -1; };
     static std::mutex mu;
     static std::vector<Seen> seen;
     {
         std::lock_guard<std::mutex> lk(mu);
-        for (auto& s : seen) if (s.prof == &prof && s.path == p && s.title == title_id && s.size == size && s.time == time) return s.why;
+        for (auto& s : seen) if (s.prof == &prof && s.path == p && s.title == title_id && s.size == size && s.time == time) { *other = s.other; return s.why; }
     }
-    const std::string why = elf_mismatch_uncached(prof, p, title_id);
+    const std::string why = elf_mismatch_uncached(prof, p, title_id, other);
     std::lock_guard<std::mutex> lk(mu);
-    for (auto& s : seen) if (s.prof == &prof) { s = Seen{ &prof, p, title_id, size, time, why }; return why; }
-    seen.push_back(Seen{ &prof, p, title_id, size, time, why });
+    for (auto& s : seen) if (s.prof == &prof) { s = Seen{ &prof, p, title_id, size, time, why, *other }; return why; }
+    seen.push_back(Seen{ &prof, p, title_id, size, time, why, *other });
     return why;
 }
 static const char* kElfFix = "Play needs the disc's own program. In RPCS3 (Utilities > Decrypt PS3 Binaries), unlock the "
@@ -521,12 +553,15 @@ GameInfo Store::game() const
     // Another version's program in the disc's place starts to a black window (elf_mismatch).
     // Update 1.20, when it plays, runs its own EBOOT.elf: the disc's is not used then.
     if (head.compare(0, 4, "\x7F" "ELF") == 0) {
-        const std::string why = elf_mismatch(*prof, eb, g.title_id);
-        if (!why.empty() && !plays_update(g.title_id)) {
+        int other = -1;
+        const std::string why = elf_mismatch(*prof, eb, g.title_id, &other);
+        const bool patched = other >= 0 && fs::exists(build_for(false, g.title_id).dir / kOtherPrograms[other].patch, ec);   // playable_elf
+        if (!why.empty() && !patched && !plays_update(g.title_id)) {
             g.need_decrypt = true;
             g.wrong_elf = true;
             g.status = why;
-            g.fix = has_store_release(*prof) ? kElfFixStore : kElfFix;
+            g.fix = other >= 0 ? kOtherPrograms[other].fix : has_store_release(*prof) ? kElfFixStore : kElfFix;
+            if (other < 0 && !sfo["VERSION"].empty()) g.status += ". Your copy's PARAM.SFO says version " + sfo["VERSION"];
             return g;
         }
     }
@@ -572,6 +607,30 @@ std::string Store::use_game_in_place(const fs::path& picked)
     return {};
 }
 
+// Room for `need` bytes in the launcher's copy of the game (game_copy()), then the old copy out of the way.
+static std::string make_room(Store* s, uint64_t need)
+{
+    std::error_code ec;
+    fs::create_directories(s->game_copy(), ec);
+#ifdef _WIN32
+    ULARGE_INTEGER free_{};
+    if (GetDiskFreeSpaceExW(s->game_copy().c_str(), &free_, nullptr, nullptr) && free_.QuadPart < need + (512ull << 20))
+        return "Not enough space: the game needs " + format_size(need) + ", " + format_size(free_.QuadPart) + " free on this drive.";
+#else
+    const fs::space_info space = fs::space(s->game_copy(), ec);
+    if (!ec && space.available < need + (512ull << 20))
+        return "Not enough space: the game needs " + format_size(need) + ", " + format_size(space.available) + " free on this drive.";
+    ec.clear();
+#endif
+    // An EBOOT.elf already in the launcher's copy is kept for the new one.
+    const fs::path old_elf = s->game_copy() / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
+    bool k = false;
+    if (fs::exists(old_elf, ec) && !fs::exists(s->pending_elf(), ec) && Store::check_elf(old_elf, &k).empty())
+        fs::rename(old_elf, s->pending_elf(), ec);
+    delete_tree(s->game_copy() / L"PS3_GAME");
+    return {};
+}
+
 std::string Store::import_iso(const fs::path& iso, Progress* p, std::string* summary)
 {
     p->set_line("Reading " + u8(iso.filename()));
@@ -606,23 +665,7 @@ std::string Store::import_iso(const fs::path& iso, Progress* p, std::string* sum
         if (lower(f.path).rfind("ps3_game/", 0) == 0 || lower(f.path) == "ps3_disc.sfb") { want.push_back(&f); need += f.size; }
     p->total = need;
     std::error_code ec;
-    fs::create_directories(game_copy(), ec);
-#ifdef _WIN32
-    ULARGE_INTEGER free_{};
-    if (GetDiskFreeSpaceExW(game_copy().c_str(), &free_, nullptr, nullptr) && free_.QuadPart < need + (512ull << 20))
-        return "Not enough space: the game needs " + format_size(need) + ", " + format_size(free_.QuadPart) + " free on this drive.";
-#else
-    const fs::space_info space = fs::space(game_copy(), ec);
-    if (!ec && space.available < need + (512ull << 20))
-        return "Not enough space: the game needs " + format_size(need) + ", " + format_size(space.available) + " free on this drive.";
-    ec.clear();
-#endif
-    // An EBOOT.elf already in the launcher's copy is kept for the new one.
-    const fs::path old_elf = game_copy() / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
-    bool k = false;
-    if (fs::exists(old_elf, ec) && !fs::exists(pending_elf(), ec) && check_elf(old_elf, &k).empty())
-        fs::rename(old_elf, pending_elf(), ec);
-    delete_tree(game_copy() / L"PS3_GAME");
+    if (!(r = make_room(this, need)).empty()) return r;
     for (const IsoFile* f : want) {
         p->set_line(f->path);
         fs::path out = game_copy();
@@ -649,6 +692,51 @@ std::string Store::import_iso(const fs::path& iso, Progress* p, std::string* sum
     return {};
 }
 
+bool on_disc_drive(const fs::path& p)
+{
+#ifdef _WIN32
+    const fs::path drive = fs::absolute(p).root_path();
+    return GetDriveTypeW(drive.c_str()) == DRIVE_CDROM;
+#else
+    (void)p; return false;
+#endif
+}
+
+std::string Store::import_disc(const fs::path& picked, Progress* p, std::string* summary)
+{
+    std::string r;
+    const fs::path from = game_folder_from_pick(picked, &r);
+    if (from.empty()) return r;
+    const fs::path src = game_dir_of(from);
+    p->set_line("Reading " + u8(src));
+    auto info = read_sfo(src / L"PARAM.SFO");
+    const std::string id = info["TITLE_ID"];
+    if (id.empty()) return u8(src / L"PARAM.SFO") + " cannot be read: is it a PS3 disc, and is its image a decrypted one?";
+    if (!supported_title(id)) return "This is " + id + " (" + info["TITLE"] + "), not " + g_prof->name + " (" + g_prof->disc_list() + ").";
+    if (read_text(src / L"USRDIR" / L"EBOOT.BIN", 4).substr(0, 4) != std::string("SCE\0", 4))
+        return "The disc's files are encrypted (a mounted Redump .iso?). Import the .iso itself, with its .dkey file beside it.";
+    const uint64_t need = tree_size(src);
+    p->total = need;
+    if (!(r = make_room(this, need)).empty()) return r;
+    if (!(r = copy_tree(src, game_copy() / L"PS3_GAME", p)).empty()) { delete_tree(game_copy() / L"PS3_GAME"); return r; }
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(game_copy() / L"PS3_GAME", ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        fs::permissions(it->path(), fs::perms::owner_write, fs::perm_options::add, ec);   // a disc's files are read-only
+    ec.clear();
+    if (fs::exists(from / L"PS3_DISC.SFB", ec)) fs::copy_file(from / L"PS3_DISC.SFB", game_copy() / L"PS3_DISC.SFB", fs::copy_options::overwrite_existing, ec);
+    fs::permissions(game_copy() / L"PS3_DISC.SFB", fs::perms::owner_write, fs::perm_options::add, ec);
+    settings.remove("GAME");   // the launcher's own copy (game\)
+    if (!settings.save()) return "Could not write " + u8(settings.path);
+    refresh_art();
+    std::string elf_note;
+    if (fs::exists(pending_elf(), ec)) {
+        const std::string e = add_elf(pending_elf());
+        elf_note = e.empty() ? " EBOOT.elf is in place." : " EBOOT.elf: " + e;
+    }
+    if (summary) *summary = "Imported " + format_size(need) + " from the disc." + elf_note;
+    return {};
+}
+
 std::string Store::check_elf(const fs::path& elf, bool* known, int* version)
 {
     *known = false;
@@ -661,13 +749,16 @@ std::string Store::check_elf(const fs::path& elf, bool* known, int* version)
     const std::string sum = sha256_file(elf);
     int v = 0;
     for (auto& d : g_prof->discs) if (sum == d.elf_sha256) v = 100;
+    for (auto& o : kOtherPrograms) for (auto& d : g_prof->discs) if (sum == o.sha256 && !strcmp(d.id, o.title_id)) v = 100;   // played with the build's patch
     if (sum == kElf120) v = 120;   // update 1.20 (USA): builds\vNN-u120
     if (!v) {   // a patched copy keeps a disc program's layout; another version's cannot play (elf_mismatch)
         ElfLayout have;
         bool fits = !read_elf_layout(elf, &have);
         for (auto& d : g_prof->discs) { const ElfLayout* l = layout_of(d); if (!l || same_layout(have, *l)) fits = true; }
+        const int other = fits ? -1 : other_program(*g_prof, have);
+        if (other >= 0) return "This is a changed copy of " + std::string(kOtherPrograms[other].name) + ": it has to be the disc's own. " + kElfFix;
         if (!fits && has_store_release(*g_prof)) return "This EBOOT.elf is another version's: this build plays " + g_prof->disc_list() + ". " + kElfFixStore;
-        if (!fits) return "This EBOOT.elf is another version's: this build plays the disc's version 1.00 (" + g_prof->disc_list() +
+        if (!fits) return "This EBOOT.elf is another version's: this build plays the disc's version " + g_prof->disc_version() + " (" + g_prof->disc_list() +
                           "). " + kElfFix;
     }
     *known = v != 0;
@@ -869,7 +960,17 @@ fs::path Store::logo_art() const
 {
     if (icon_is_logo()) return icon();
     std::error_code ec;
-    if (art_disc(game()) && fs::exists(game_logo(), ec)) return game_logo();
+    /* Tools of Destruction's logo, cut out of its boot movie by the game (rac-tod src/ui/tod_logo_cut.h: png_marked). Only
+     * a cut with the mark of 2026-12-30: older ones had letters missing; the title text until the game has made a new
+     * one. Asked every frame: the file is read again only when its time changes. */
+    const fs::file_time_type t = fs::last_write_time(game_logo(), ec);
+    if (ec) return {};
+    if (logo_mark_ < 0 || t != logo_time_) {
+        const std::string h = read_text(game_logo(), 64);
+        logo_time_ = t;
+        logo_mark_ = h.size() >= 57 && h.compare(37, 20, std::string("tEXtRACiT-logo\0cut 2", 20)) == 0;
+    }
+    if (logo_mark_ == 1 && art_disc(game())) return game_logo();
     return {};
 }
 
@@ -880,7 +981,7 @@ std::string Store::refresh_art()
     icon_logo_ = -1;
     const fs::path pg = g.dir.empty() ? g.root / L"PS3_GAME" : g.dir;
     if (!art_disc(g)) {   // another game's disc (or none): its art is not this game's
-        for (const fs::path& p : { icon(), background(), logo(), game_logo(), assets() / L"art_source.txt" }) fs::remove(p, ec);
+        for (const fs::path& p : { icon(), background(), logo(), game_logo(), assets() / L"logo_tries.txt", assets() / L"art_source.txt" }) fs::remove(p, ec);
         art_stamp_cache_.clear();
         return {};
     }
@@ -1246,7 +1347,7 @@ std::string Store::install_build_folder(const fs::path& from, int* version, bool
     delete_tree(tmp);
     fs::create_directories(tmp, ec);
     for (const wchar_t* f : { RACIT_GAME_EXE, L"RaCACiT_compat.exe", L"RaCACiT_BCES00511.exe", L"RaCACiT_BCES00511_compat.exe",
-                              L"RaCNexus.exe", L"SDL2.dll",
+                              L"RaCNexus.exe", L"RaCNexus_compat.exe", L"SDL2.dll",
                               L"README.txt", L"version.txt", L"RaCACiT.map" })
         if (fs::exists(from / f, ec)) {
             fs::copy_file(from / f, tmp / f, fs::copy_options::overwrite_existing, ec);
@@ -2395,6 +2496,11 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
         fs::remove(cache() / L"shaders.progress", ec);
     }
     set[L"RACACIT_LAUNCHER"] = L"1";
+    if (g_prof == &kRacitProfile && _wtoi(set[L"RACACIT_FPS_CAP"].c_str()) > 60 && set[L"RACACIT_VBLANK_HZ"].empty())
+        set[L"RACACIT_VBLANK_HZ"] = set[L"RACACIT_FPS_CAP"];   // above 60 the display beat follows the limit
+    // English is the setting's empty value, and then the game's runtime took the language of Windows (public #229: a German
+    // PC played in German). The other languages go through RACACIT_LANGUAGE, which stands above this.
+    if (g_prof == &kRacitProfile && set[L"PS3_LANG"].empty()) set[L"PS3_LANG"] = L"en";
     if (benchmark) {
         // Each run its own result file, so a second game window never overwrites the
         // one this launch shows.
@@ -2443,6 +2549,8 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
     const fs::path exe = b.dir / game_program(g.title_id, compat);
     if (!compat && !fs::exists(exe, ec))
         return "Build v" + std::to_string(b.version) + " has no program for this disc (" + g.title_id + ": " + prog + ").";
+    if (const GameDisc* gd = disc_of(g.title_id); compat && gd && !gd->compat_exe)
+        return "This PC's processor has no AVX2, and " + std::string(g_prof->name) + " has no version for older processors yet.";
     if (compat && !fs::exists(exe, ec))
         return gb == "compat"
             ? "Build v" + std::to_string(b.version) + " has no older-processor version (" + prog + "). "
@@ -2482,6 +2590,34 @@ std::string Store::launch(void** process, bool prepare, bool benchmark)
 // is data\dev_hdd0 (PS3_HDD0_ROOT; the game's installed data and level streams go there and to
 // data\cache\level_streams), the saves data\dev_hdd0\home\00000001\savedata (PS3_SAVEDATA_ROOT),
 // as for the other games. Its output (stdout and stderr) is data\log.txt.
+static fs::path tod_qfb_program(const BuildInfo& b, const std::string& id, std::string* why);
+std::string Store::playable_elf(const BuildInfo& b, const std::string& title_id, fs::path* elf) const
+{
+    int other = -1;
+    elf_mismatch(*prof, *elf, title_id, &other);
+    const GameDisc* disc = disc_of(title_id);
+    if (other < 0 || !disc) return {};
+    const auto& o = kOtherPrograms[other];
+    const fs::path made = cache() / o.made;
+    if (sha256_file(made) != disc->elf_sha256) {   // checked at every start: about 0.03 s
+        const std::string patch = read_text(b.dir / o.patch);
+        ElfPatch head;
+        std::string out, r;
+        if (!elf_patch_head(patch, &head) || head.from != o.sha256 || head.to != disc->elf_sha256) r = "it is not the one for this disc and build";
+        else r = elf_patch_apply(read_text(*elf), patch, &out);
+        if (!r.empty()) return "Your disc is " + std::string(o.name) + ", and the patch this build plays it with cannot be used (" +
+                               narrow(o.patch) + "): " + r + ". Reinstall the launcher.";
+        std::error_code ec;
+        if (!write_text_atomic(made, out)) return "Could not write " + u8(made) + ". Is the drive full?";
+        if (sha256_file(made) != disc->elf_sha256) {
+            fs::remove(made, ec);
+            return "The program made from your EBOOT.elf (" + std::string(o.name) + ") is not right, so the game was not started. Reinstall the launcher.";
+        }
+    }
+    *elf = made;
+    return {};
+}
+
 std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark)
 {
 #ifndef _WIN32
@@ -2491,8 +2627,12 @@ std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** proc
     if (prepare) return "Tools of Destruction builds its shaders itself, before it plays (shaders\\pipemap.bin in its build).";
     if (benchmark) return "Tools of Destruction has no benchmark mode.";
     std::error_code ec;
-    const fs::path exe = b.dir / kTodProfile.discs.front().exe;
-    if (!fs::exists(exe, ec)) return "Build v" + std::to_string(b.version) + " has no tod.exe.";
+    std::string why;
+    const fs::path exe = tod_qfb_program(b, g.title_id, &why);
+    if (!why.empty()) return why;
+    fs::path eboot = g.root / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
+    const std::string bad = playable_elf(b, g.title_id, &eboot);
+    if (!bad.empty()) return bad;
     for (const fs::path& d : { hdd(), saves(), cache(), tod_mods(), data() / L"log" }) fs::create_directories(d, ec);
     if (!fs::exists(tod_ini(), ec))
         for (const wchar_t* n : { L"tod.default.ini", L"tod.ini" })
@@ -2548,7 +2688,6 @@ std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** proc
     for (auto& kv : set) { env += kv.first + L"=" + kv.second; env += L'\0'; }
     env += L'\0';
 
-    const fs::path eboot = g.root / L"PS3_GAME" / L"USRDIR" / L"EBOOT.elf";
     std::wstring cl = L"\"" + exe.wstring() + L"\" \"" + eboot.wstring() + L"\"";
     // stdout + stderr into data\log.txt: that one handle, and nothing else of the launcher's, is inherited.
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof sa; sa.bInheritHandle = TRUE;
@@ -2594,6 +2733,20 @@ std::string Store::launch_tod(const GameInfo& g, const BuildInfo& b, void** proc
 // the same NAME=value lines the launcher's Settings screen edits. The mods give their "settings" as for the other
 // games (DualSense Plus RACACIT_DUALSENSE_PLUS, Photo Mode RACACIT_PHOTO_MODE). Output (stdout and stderr) is
 // data\log.txt.
+// The program Play starts from a Tools of Destruction or Quest for Booty build: this processor's, by itself (Game
+// build in Settings is A Crack in Time's). Without AVX2 that is the _compat one beside the standard one.
+static fs::path tod_qfb_program(const BuildInfo& b, const std::string& id, std::string* why)
+{
+    std::error_code ec;
+    const bool compat = !cpu_has_avx2();
+    const fs::path exe = b.dir / game_program(id, compat);
+    if (!fs::exists(exe, ec))
+        *why = compat ? "This PC's processor has no AVX2, and build v" + std::to_string(b.version) + " has no version for older "
+                        "processors (" + narrow(game_program(id, true)) + "). Install a release that includes one."
+                      : "Build v" + std::to_string(b.version) + " has no " + narrow(game_program(id)) + " (the program for " + id + ").";
+    return exe;
+}
+
 std::string Store::launch_qfb(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark)
 {
 #ifndef _WIN32
@@ -2603,9 +2756,9 @@ std::string Store::launch_qfb(const GameInfo& g, const BuildInfo& b, void** proc
     if (prepare) return "Quest for Booty builds its shaders as it plays, and keeps them (data\\cache).";
     if (benchmark) return "Quest for Booty has no benchmark mode.";
     std::error_code ec;
-    const fs::path exe = b.dir / game_program(g.title_id);
-    if (!fs::exists(exe, ec))
-        return "Build v" + std::to_string(b.version) + " has no " + narrow(game_program(g.title_id)) + " (the program for " + g.title_id + ").";
+    std::string why;
+    const fs::path exe = tod_qfb_program(b, g.title_id, &why);
+    if (!why.empty()) return why;
     for (const fs::path& d : { hdd(), saves(), cache(), data() / L"log" }) fs::create_directories(d, ec);
     if (ini.get("backup_on_play", "1") != "0") {   // as for the other games: never keeps the game from starting
         const std::string r = backup_saves("play", nullptr);

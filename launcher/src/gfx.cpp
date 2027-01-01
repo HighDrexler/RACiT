@@ -314,3 +314,74 @@ bool Gfx::snapshot(const std::wstring& png, void (*draw)())
     rel(fr); rel(enc); rel(st); rel(wbr); rel(wrt); rel(wb);
     return ok;
 }
+
+bool Gfx::image_square(const fs::path& p, float cx, float cy, float side, const Rect& to)
+{
+    Img* i = load(p);
+    if (!i) return false;
+    const float s = std::min(side * i->h, std::min(i->w, i->h));
+    const float l = std::max(0.0f, std::min(cx * i->h - s / 2, i->w - s)), t = std::max(0.0f, std::min(cy * i->h - s / 2, i->h - s));
+    rt_->DrawBitmap(i->bmp, D2D1::RectF(to.l, to.t, to.r, to.b), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1::RectF(l, t, l + s, t + s));
+    return true;
+}
+
+// Drawn once at kIconSide (twice: with and without the logo) and scaled down with WIC's Fant filter, which averages every
+// pixel; Direct2D's linear filter skips most of them at 16 or 32 pixels. Every size is a PNG inside the .ico.
+bool Gfx::save_icon(const fs::path& ico, const std::vector<int>& sizes, int small_max, const std::function<void(bool small)>& draw)
+{
+    if (!wic_ || !f_ || sizes.empty()) return false;
+    IWICBitmap* master[2] = {};
+    bool ok = true;
+    for (int k = 0; k < 2 && ok; k++) {
+        ID2D1RenderTarget* wrt = nullptr; ID2D1SolidColorBrush* wbr = nullptr;
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        ok = SUCCEEDED(wic_->CreateBitmap((UINT)kIconSide, (UINT)kIconSide, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &master[k])) &&
+             SUCCEEDED(f_->CreateWicBitmapRenderTarget(master[k], props, &wrt)) && SUCCEEDED(wrt->CreateSolidColorBrush(d2c(0xFFFFFFFF), &wbr));
+        if (ok) {
+            forget_images();   // bitmaps belong to one target (snapshot does the same)
+            ID2D1RenderTarget* save_rt = rt_; ID2D1SolidColorBrush* save_br = br_;
+            rt_ = wrt; br_ = wbr;
+            wrt->BeginDraw();
+            draw(k == 1);
+            ok = SUCCEEDED(wrt->EndDraw());
+            forget_images();
+            rt_ = save_rt; br_ = save_br;
+        }
+        rel(wbr); rel(wrt);
+    }
+    std::vector<std::string> png;
+    for (size_t n = 0; n < sizes.size() && ok; n++) {
+        IWICBitmapScaler* sc = nullptr; IWICFormatConverter* cv = nullptr; IWICBitmapEncoder* enc = nullptr;
+        IWICBitmapFrameEncode* fr = nullptr; IStream* st = nullptr;
+        const UINT s = (UINT)sizes[n];
+        HGLOBAL mem = nullptr; STATSTG stat{};
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        ok = SUCCEEDED(wic_->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(master[sizes[n] <= small_max ? 1 : 0], s, s, WICBitmapInterpolationModeFant)) &&
+             SUCCEEDED(wic_->CreateFormatConverter(&cv)) &&
+             SUCCEEDED(cv->Initialize(sc, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+             SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(wic_->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+             SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr)) &&
+             SUCCEEDED(fr->SetSize(s, s)) && SUCCEEDED(fr->SetPixelFormat(&fmt)) && SUCCEEDED(fr->WriteSource(cv, nullptr)) && SUCCEEDED(fr->Commit()) &&
+             SUCCEEDED(enc->Commit()) && SUCCEEDED(st->Stat(&stat, STATFLAG_NONAME)) && SUCCEEDED(GetHGlobalFromStream(st, &mem));
+        if (ok) {
+            const void* d = GlobalLock(mem);
+            png.emplace_back((const char*)d, (size_t)stat.cbSize.QuadPart);
+            GlobalUnlock(mem);
+        }
+        rel(fr); rel(enc); rel(cv); rel(sc); rel(st);
+    }
+    rel(master[0]); rel(master[1]);
+    if (!ok) return false;
+    std::string out;
+    auto put = [&](uint32_t v, int bytes) { for (int k = 0; k < bytes; k++) out += (char)(v >> (8 * k)); };
+    put(0, 2); put(1, 2); put((uint32_t)png.size(), 2);   // ICONDIR
+    uint32_t at = 6 + 16 * (uint32_t)png.size();
+    for (size_t n = 0; n < png.size(); n++) {              // ICONDIRENTRY
+        put(sizes[n] >= 256 ? 0 : (uint32_t)sizes[n], 1); put(sizes[n] >= 256 ? 0 : (uint32_t)sizes[n], 1); put(0, 2);
+        put(1, 2); put(32, 2); put((uint32_t)png[n].size(), 4); put(at, 4);
+        at += (uint32_t)png[n].size();
+    }
+    for (auto& s : png) out += s;
+    return write_text_atomic(ico, out);
+}

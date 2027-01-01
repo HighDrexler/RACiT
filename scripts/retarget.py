@@ -41,13 +41,13 @@ VERSIONS = {
         'code_end': 0xA50000,
         'ranges': [(0xAD0000, 0xC20000, 0x800),    # SPU code, end of the first segment
                    (0xDB0000, 0xFD0000, 0x100)],   # end of the data, bss
-        'pool': {0xD2FAA4: 0xC0, 0xD2F988: 0xC0},  # pointer pool
+        # pointer pool: the TOC base moved by 0xC0 (0xD349C8 -> 0xD34A88), offsets from it did not
+        'pool': {a: 0xC0 for a in (0xD2FAA4, 0xD2F988, 0xD2D6C8, 0xD2D704, 0xD2F65C, 0xD349C8)},
         # Functions whose code is not the same on this disc (checked by hand, the
         # address is right): the check skips them.
         'changed': {0x0004E7B8: 'movie queue: a language lookup is added at its start',
                     0x00051CE4: 'a Lua binding table: larger stack frame',
                     0x004C4C68: 'hero part masks (func_004C46FC) compiled differently; patch-lift #24 is USA-only',
-                    0x0032DCC0: 'loading screen frame: patch-lift #30 (fast loading screens) is USA-only',
                     0x0032DD84: "update 1.20's loading screen frame, named only in a game/stubs.cpp comment"},
     },
 }
@@ -56,12 +56,13 @@ VERSIONS = {
 # versions/required-hooks.txt: on another disc a wrong address must stop the build.
 REQUIRED_HOOKS = '''racacit_armor_look racacit_bink_opened racacit_bonus_grant racacit_bonus_owned
 racacit_caster_box racacit_equip_skin racacit_follow_dist racacit_follow_dist_unscale racacit_follow_fov
-racacit_follow_fov_unscale racacit_force_abort racacit_front_end_cards racacit_gcm_put_moved racacit_jb_pop
+racacit_follow_fov_unscale racacit_force_abort racacit_front_end_cards racacit_clock_tick racacit_frame60_at racacit_frame_limit
+racacit_gcm_put_moved racacit_loading_frame racacit_new60 racacit_u120_space_bits racacit_jb_pop
 racacit_jb_push racacit_level_change racacit_longjmp racacit_lua_exec_hook racacit_lua_throw_hook
 racacit_luac_trace racacit_movie_update_hook racacit_skillpoint_blocked racacit_skin_armor_rows
 racacit_skin_armor_selected racacit_snd_play_hook racacit_snd_start_end racacit_snd_stop_hook
 racacit_stream_pause_hook racacit_wait_begin racacit_wait_end racit_camera_peek
-racit_camera_turn racit_publish_menu_keyboard'''.split() + ['racacit: get re-read', 'racacit: on the disc']
+racit_camera_turn racit_photo_lens racit_photo_view racit_publish_menu_keyboard'''.split() + ['racacit: get re-read', 'racacit: on the disc']
 
 
 class Retarget:

@@ -120,6 +120,12 @@ impl Chunk<'_> {
     fn uses_usa(&self) -> bool {
         self.build_title == "BCUS98124"
     }
+
+    /// A disc 1.00 lift: the USA one or the European copy (scripts/retarget.py moves the
+    /// addresses; the functions hooked behind this have the same code on both discs).
+    fn uses_disc(&self) -> bool {
+        self.uses_usa() || self.build_title == "BCES00511"
+    }
 }
 
 const DECLS: &str = "
@@ -928,7 +934,8 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     const OTHER_DISC: &str = "The function is in this lift but not the code update 1.20's port expects (another disc?): stopping rather than building without the fix.";
 
     // 24. Update 1.20's hero part masks in the disc build (game/stubs.cpp
-    //     racacit_u120_part_masks). USA disc only.
+    //     racacit_u120_part_masks). USA disc only: the European disc has its own, later
+    //     version of func_004C46FC (skin 7 and armor style 3 as in 1.20).
     let sp = if c.uses_usa() {
         c.span("func_004C3C44")?
     } else {
@@ -1004,7 +1011,8 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     }
 
     // 25. Update 1.20's level heap budget in the disc build (game/stubs.cpp
-    //     racacit_u120_level_budget). USA disc only.
+    //     racacit_u120_level_budget). USA disc only: the European disc has 1.20's
+    //     budgets (0x820000 / 0x8A0000) itself.
     let sp = if c.uses_usa() {
         c.span("func_0032C7A4")?
     } else {
@@ -1034,8 +1042,8 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     }
 
     // 26. Update 1.20's space-mission bits resync in the disc build (game/stubs.cpp
-    //     racacit_u120_space_bits), at the disc function's only return. USA disc only.
-    let sp = if c.uses_usa() {
+    //     racacit_u120_space_bits), at the disc function's only return. Both discs.
+    let sp = if c.uses_disc() {
         c.span("func_0047B7E8")?
     } else {
         None
@@ -1067,8 +1075,8 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     }
 
     // 27. Frame-rate unlock, the game clock (game/stubs.cpp racacit_clock_tick): at the head
-    //     of func_0066A424 (Clock_Tick). USA disc only.
-    let sp = if c.uses_usa() {
+    //     of func_0066A424 (Clock_Tick). Both discs.
+    let sp = if c.uses_disc() {
         c.span("func_0066A424")?
     } else {
         None
@@ -1096,14 +1104,14 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
 
     // 28. Frame-rate unlock: code that counts frames as time (game/stubs.cpp
     //     racacit_frame60_at / racacit_new60). Counts are the disc's; another lift whose
-    //     functions differ stops the build. USA disc only.
-    if c.uses_usa() {
+    //     functions differ stops the build. Both discs.
+    if c.uses_disc() {
         frame60(c)?;
     }
 
     // 29. Frame-rate unlock, the CPU frame limiter (game/stubs.cpp racacit_frame_limit): at
-    //     the head of func_005C4C00. USA disc only.
-    let sp = if c.uses_usa() {
+    //     the head of func_005C4C00. Both discs.
+    let sp = if c.uses_disc() {
         c.span("func_005C4C00")?
     } else {
         None
@@ -1137,8 +1145,8 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     //     racacit_loading_frame): in the level loader's screen frame func_0032DCC0, just
     //     around its one call of the frame end func_0052BFE0 (which runs the limiter): marked
     //     just before it and cleared just after, so neither an early return nor a frame end
-    //     that skips the limiter leaves the mark for a later frame. USA disc only.
-    let sp = if c.uses_usa() {
+    //     that skips the limiter leaves the mark for a later frame. Both discs.
+    let sp = if c.uses_disc() {
         c.span("func_0032DCC0")? // one lift chunk holds it, the others don't
     } else {
         None
@@ -1204,7 +1212,7 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
     //     manager's per-frame finish func_004E60E4(mgr = r31), just before it builds the
     //     projection from the lens it copied to mgr+0x2940 (func_004E4EB8 / func_004E4F34) and
     //     just before it builds the view from the rows it copied to mgr+0x28D0..0x290C
-    //     (func_00627BE8). USA disc only: the European lift has other addresses.
+    //     (func_00627BE8). Both discs.
     let hooks31: [(&str, &str); 2] = [
         (
             "racit_photo_lens",
@@ -1217,7 +1225,7 @@ fn patch_chunk(c: &mut Chunk) -> Result<()> {
 ",
         ),
     ];
-    if c.uses_usa() {
+    if c.uses_disc() {
         for (hook, anchor) in hooks31 {
             let Some(sp) = c.span("func_004E60E4")? else {
                 break;
@@ -1959,6 +1967,41 @@ fn fx60_spu(spu_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 32. The Cell's "or r31,r31,r31" in a busy-wait (give the other hardware thread the core for a
+/// moment) lifts to nothing, so the job manager's flag polls (func_00553598 .. func_0055C644,
+/// func_00665A68; 32 hints a pass) read the flag's cache line as fast as they could: 1.7 ms a frame
+/// of the main thread. Each run of the hint becomes one ppu_spin_hint() (runtime ppu_loader.cpp: a
+/// pause, and every 256th time a yield). PPU_SPIN_HINT=0: nothing. scripts/patch_lift.py #17.
+fn spin_hints(src: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
+    const HINTS: [&[u8]; 2] = [
+        b"ctx->gpr[31] = ctx->gpr[31] | ctx->gpr[31];",
+        b"rg_31 = rg_31 | rg_31;",
+    ];
+    if !HINTS.iter().any(|h| contains(src, h)) {
+        return Ok(None);
+    }
+    let (mut out, mut runs, mut prev) = (Vec::with_capacity(src.len()), 0, false);
+    for line in src.split_inclusive(|b| *b == b'\n') {
+        let hint = HINTS.contains(&line.trim_ascii());
+        if hint && !prev {
+            let indent = line.len() - line.trim_ascii_start().len();
+            out.extend_from_slice(&line[..indent]);
+            out.extend_from_slice(b"ppu_spin_hint();   /* racacit: spin hint */\n");
+            runs += 1;
+        } else if !hint {
+            out.extend_from_slice(line);
+        }
+        prev = hint;
+    }
+    if runs == 0 {
+        return Ok(None);
+    }
+    if !contains(&out, b"void ppu_spin_hint") {
+        out = insert_after_include(&out, b"extern \"C\" void ppu_spin_hint(void);\n")?;
+    }
+    Ok(Some((out, runs)))
+}
+
 // ---- the command line ------------------------------------------------------------------------
 
 fn check_game_profile(
@@ -2029,6 +2072,13 @@ fn patch_disc(root: &Path, recomp: &Path, profile_id: &str) -> Result<()> {
     // 11. Vector instructions (src/vmx.rs). Its errors did not stop a disc build before.
     if let Err(e) = vmx::run(recomp, false) {
         eprintln!("{e}");
+    }
+    for path in lifted_sources(recomp) {
+        let src = racit_lift::read(&path)?;
+        if let Some((out, n)) = spin_hints(&src)? {
+            racit_lift::write(&path, &out)?;
+            println!("{} {n} spin hints", base(&path));
+        }
     }
     required_hooks(root, recomp)
 }
@@ -2178,6 +2228,21 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_hint_tests {
+    use super::*;
+
+    #[test]
+    fn one_call_for_each_run() {
+        let h = "    ctx->gpr[31] = ctx->gpr[31] | ctx->gpr[31];\n";
+        let src = format!("#include \"a.h\"\nvoid f() {{\n{h}{h}{h}    x;\n{h}}}\n");
+        let (out, n) = spin_hints(src.as_bytes()).unwrap().unwrap();
+        let want = "#include \"a.h\"\nextern \"C\" void ppu_spin_hint(void);\nvoid f() {\n    ppu_spin_hint();   /* racacit: spin hint */\n    x;\n    ppu_spin_hint();   /* racacit: spin hint */\n}\n";
+        assert_eq!((String::from_utf8(out.clone()).unwrap().as_str(), n), (want, 2));
+        assert!(spin_hints(&out).unwrap().is_none(), "a second run changes nothing");
     }
 }
 

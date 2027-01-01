@@ -167,10 +167,10 @@ Changes made in the launcher or in the game are saved to the same `settings.txt`
 | Setting | Name in settings.txt | Default | What it does |
 | --- | --- | --- | --- |
 | Frame pacing | `RACACIT_PRESENT_PACE` | On on Windows, off elsewhere | Holds each finished frame for a moment so frames reach the screen evenly at 60 Hz, which helps when the frame rate is steady but motion looks jumpy. On Windows it's on by default: without it, frames at a steady 60 fps arrive unevenly and motion judders, and it costs no measurable frame rate there. On macOS, Linux and Android it's off by default, because it can cost frame rate when the GPU side is busy (update 1.20 on some Macs drops from about 60 to about 34 with it on); if motion stutters at a steady frame rate there, try turning it on. A notice points at it once if the frame rate stays uneven with it off. `0` is off, `1` is on. |
-| Frame rate | `RACACIT_FPS_CAP` | 60 fps | The game's frame limiter. 60 is the normal game. `30` is a steady 30 fps for PCs that can't hold 60 (USA disc and update 1.20), with game speed and sound unchanged. See Advanced below for going above 60. |
+| Frame rate | `RACACIT_FPS_CAP` | 60 fps | The game's frame limiter. 60 is the normal game. `30` is a steady 30 fps for PCs that can't hold 60 (both discs and update 1.20), with game speed and sound unchanged. `120` is for displays of 120 Hz or more: it needs about twice the power, and game speed stays right. If it stays between 60 and 100, turn Frame pacing off. Quest for Booty has the same setting (60 or 120). |
 | CPU usage | `RACACIT_CPU_MODE` | Efficient | Maximum keeps worker threads spinning on every core instead of sleeping. Can help on some CPUs, uses more power and heat. |
 | Game build | `RACACIT_GAME_BUILD` | Automatic | Windows only. Which program Play starts: the standard one (AVX2 processors) or the one for older processors. Automatic picks by your CPU. |
-| Frame rate (Into the Nexus) | `NEXUS_FPS` | 60 fps | Into the Nexus only. `30` is the game's own 30 fps mode, as on the PS3. |
+| Frame rate (Into the Nexus) | `NEXUS_FPS` | 60 fps | Into the Nexus only. `30` is the game's own 30 fps mode, as on the PS3. `120` as above; it is the heaviest of the four games on the processor. |
 
 ### Controller
 
@@ -209,7 +209,9 @@ These are on the in-game menu's Game page too. The game reads most of them when 
 
 | Setting | Name in settings.txt | Default | What it does |
 | --- | --- | --- | --- |
-| Language | `RACACIT_LANGUAGE` | English | The disc's own translations: `fr`, `es`, `de`, `it`, `nl`. |
+| Language | `RACACIT_LANGUAGE` | English | The disc's own translations: `fr`, `es`, `de`, `it`, `nl`. Into the Nexus also has `pt`, `ru`, `pl`, `sv`, `no`, `da` and `fi`. |
+| Language (Quest for Booty) | `PS3_LANG` | English | Quest for Booty only. The voices and texts your copy has: `french` and `spanish`; the European disc also has `german`, `italian`, `dutch`, `portuguese`, `swedish`, `norwegian`, `danish` and `finnish`. |
+| Language (Tools of Destruction) | `PS3_LANG` in tod.ini | English | Tools of Destruction only. The languages on the disc, also in its F1 menu. |
 | Logos and notices at boot | `RACACIT_SKIP_INTRO` | Show | Skips the startup logos and notices. |
 | PRESS START screen | `RACACIT_SKIP_PRESS_START` | Show | Skips the title screen (with logos skipped). |
 | Continue at start | `RACACIT_AUTO_CONTINUE` | Off | Goes straight from launch into your latest save, past the logos and menus. Touch any control before it loads to stay on the main menu. With no save yet it stops at the main menu. |
@@ -231,9 +233,9 @@ These aren't in the menus and are still experimental.
 
 | Name | What it does |
 | --- | --- |
-| `RACACIT_FPS_CAP` above 60 | Lets the game run past 60 fps with game speed kept at real time, for example `RACACIT_FPS_CAP=120`. Use it with `RACACIT_VBLANK_HZ` and frame pacing off. Some things may still be tied to 60. |
+| `RACACIT_FPS_CAP` above 60 | Lets the game run past 60 fps with game speed kept at real time, for example `RACACIT_FPS_CAP=120` (Frame rate in the launcher, which sets `RACACIT_VBLANK_HZ` too). Some things may still be tied to 60. |
 | `RACACIT_VBLANK_HZ` | The console's refresh rate the game sees, 60 by default. Set it to match a frame cap above 60. |
-| `RACACIT_FAST_LOAD` | On by default for the North American disc 1.00 and update 1.20. While a level loads, the loading screen draws as fast as it can (up to 500 times a second) instead of at the frame cap, which made the Zolar Forest load on update 1.20 about 4 s shorter on a Mac. `0` turns it off. |
+| `RACACIT_FAST_LOAD` | On by default for both discs and update 1.20. While a level loads, the loading screen draws as fast as it can (up to 500 times a second) instead of at the frame cap, which made the Zolar Forest load on update 1.20 about 4 s shorter on a Mac. `0` turns it off. |
 | `RACACIT_ASYNC_PIPELINES` | How draws wait for a graphics pipeline that is still being built. By default a draw waits for it (up to `RACACIT_PIPE_WAIT_MS`, 250 ms by default); past that, new pipelines skip their draws for half a second. `skip` skips every draw until its pipeline is ready (as in 1.3; things can flash), `wait` always waits. |
 | `RACACIT_PIPE_BUILDERS` | How many threads build new graphics pipelines at once, 1 to 8 (default 3). |
 | `RACACIT_PIPE_AHEAD` | On by default. While a new graphics pipeline is being built, the game looks through the drawing queued behind it and has the pipelines it will need built side by side, instead of finding them one after another. `0` turns it off. |

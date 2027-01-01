@@ -46,6 +46,7 @@ struct GameInfo {
 // The folder with a game's PARAM.SFO and USRDIR: a disc's PS3_GAME, or, for a PlayStation Store game (Quest for
 // Booty USA, NPUA80145; RPCS3 installs one to dev_hdd0/game/<id>), the game's folder itself.
 fs::path game_dir_of(const fs::path& root);
+bool on_disc_drive(const fs::path& p);   // a disc drive, or an .iso Windows has mounted
 
 // One game the launcher plays. RACiT (A Crack in Time) lives in the launcher folder itself,
 // as it always has; another game lives in a folder of its own beside it (nexus\, tod\) with the
@@ -61,7 +62,8 @@ struct GameDisc {
     const char* region;          // "USA"
     const wchar_t* exe;          // its program in builds\vNN
     const wchar_t* compat_exe;   // the older-processor one, or nullptr
-    const char* elf_sha256;      // the 1.00 EBOOT.elf the build is made from
+    const char* elf_sha256;      // the EBOOT.elf the build is made from
+    const char* version;         // that disc's PARAM.SFO VERSION, or nullptr = "1.00" (disc_version)
 };
 struct GameProfile {
     const char* key;             // "racit", "nexus", "tod", "qfb"
@@ -74,6 +76,7 @@ struct GameProfile {
     std::vector<const char*> save_ids;   // save folder name prefixes (Into the Nexus saves as NPUA80908)
     const char* version;         // the game's version on screen: RACiT "1.0.2", Into the Nexus "0.1.1"
     std::string disc_list() const;   // "BCUS98124 or BCES00511"
+    std::string disc_version() const;   // the version the builds are made from: "1.00", Tools of Destruction "02.00"
 };
 extern const GameProfile kRacitProfile, kNexusProfile, kTodProfile, kQfbProfile;
 extern const GameProfile* g_prof;   // the game on screen: what the Store helpers check against
@@ -146,6 +149,8 @@ public:
     // The disc image: PS3_GAME and PS3_DISC.SFB out of the .iso into game\ (a Redump
     // .iso unlocked with the .dkey beside it). The game is then played from there.
     std::string import_iso(const fs::path& iso, Progress* p, std::string* summary);
+    // The same from a disc in a drive or a mounted .iso (on_disc_drive): copied, as the disc is read-only and goes away.
+    std::string import_disc(const fs::path& picked, Progress* p, std::string* summary);
     // EBOOT.elf, the game's main program unlocked with RPCS3: checked, then put in
     // PS3_GAME\USRDIR -- or kept in data\ until the game is imported.
     // check_elf: "" = a PS3 program; *known = one a build is made from: the USA disc's
@@ -177,6 +182,8 @@ public:
     // header and the game bar then draw the title in the launcher's own lettering.
     bool icon_is_logo() const;
     mutable int icon_logo_ = -1;            // icon_is_logo, read once per art refresh
+    mutable int logo_mark_ = -1;            // game_logo() has the mark of a good cut (logo_art), with the file's time
+    mutable std::filesystem::file_time_type logo_time_{};
     // Tools of Destruction: tod.exe cuts the title logo out of the intro movie the first time it plays
     // (tod src/ui/tod_logo.cpp) and saves it here; nothing of the game ships with the launcher.
     fs::path game_logo() const { return assets() / L"logo_game.png"; }
@@ -268,6 +275,9 @@ public:
     fs::path launched_dir;
 private:
     fs::path bench_result_;   // set by launch() for a benchmark run
+    // *elf: the player's EBOOT.elf on the way in, the program to start on the way out: itself, or, for a disc whose
+    // program the build has a patch for (Tools of Destruction 01.00), the one made from it in data\cache. "" = fine.
+    std::string playable_elf(const BuildInfo& b, const std::string& title_id, fs::path* elf) const;
     std::string launch_tod(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark);
     std::string launch_qfb(const GameInfo& g, const BuildInfo& b, void** process, bool prepare, bool benchmark);
     bool plays_update(const std::string& title_id) const;
