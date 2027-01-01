@@ -6,7 +6,7 @@
 
 <h3 align="center">
   <a href="https://github.com/HighDrexler/RACiT/releases/latest">Windows</a> &nbsp;·&nbsp;
-  <a href="https://github.com/HighDrexler/RACiT/releases/tag/android-v0.6.1">Android</a> &nbsp;·&nbsp;
+  <a href="https://github.com/HighDrexler/RACiT/releases/tag/android-v0.7">Android</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/wP5GAqymNG">Discord</a> &nbsp;·&nbsp;
   <a href="https://github.com/HighDrexler/RACiT/issues">Report a problem</a>
 </h3>
@@ -25,42 +25,42 @@ RACiT is an unofficial project and is not affiliated with Sony, Insomniac Games,
 
 ## Status
 
-**All four games can be played from start to finish on Windows and Android.** RACiT is still a work in progress, so expect some problems. As of Windows 1.6.1 and Android 0.6.1:
+**All four games can be played from start to finish on Windows and Android.** RACiT is still a work in progress, so expect some problems. As of Windows 1.7 and Android 0.7:
 
 | Game | Copy you need | Windows | Android |
 | --- | --- | --- | --- |
 | **A Crack in Time** | USA disc `BCUS98124`<br>Europe disc `BCES00511` (Windows only) | ✅&nbsp;Playable | ✅&nbsp;Playable, slow in heavy scenes |
 | **Into the Nexus** | USA disc `BCUS99245` | ✅&nbsp;Playable | ✅&nbsp;Playable, the slowest of the four |
-| **Tools of Destruction** | USA disc `BCUS98127` | ✅&nbsp;Playable | ✅&nbsp;Playable, but the first import can fail ([workaround](#known-problems)) |
-| **Quest for Booty** | USA PlayStation Store `NPUA80145`<br>Europe disc `BCES00301` (Windows only) | ✅&nbsp;Playable | ✅&nbsp;Playable, but the first import can fail ([workaround](#known-problems)) |
+| **Tools of Destruction** | USA disc `BCUS98127` | ✅&nbsp;Playable | ✅&nbsp;Playable |
+| **Quest for Booty** | USA PlayStation Store `NPUA80145`<br>Europe disc `BCES00301` (Windows only) | ✅&nbsp;Playable | ✅&nbsp;Playable |
 
 - **macOS** (Apple Silicon): A Crack in Time only, and not updated recently. The newest Mac version is in [release 1.2](https://github.com/HighDrexler/RACiT/releases/tag/v1.2) from November 2026, for macOS 27 or newer. It plays the USA disc, with or without update 1.20. The source here has newer Mac work, for speed and faster loading screens, that hasn't been released yet.
 - **Linux and Steam Deck:** there is no Linux release yet. Some players run the Windows version through Proton, which we don't test. One of them reports sound problems on a Steam Deck ([#186](https://github.com/HighDrexler/RACiT/issues/186)).
 
 ### Known problems
 
+**Windows, all games**
+- 120 fps is new, and was only checked for about a minute in each game. If something runs at the wrong speed at 120 and not at 60, please report it.
+- The version for processors without AVX2 has not been tried on such a processor yet.
+
 **Android, all games**
 - RACiT has only been tested on an AYN Thor. On phones with a Mali graphics chip, players report crashes ([#81](https://github.com/HighDrexler/RACiT/issues/81), [#209](https://github.com/HighDrexler/RACiT/issues/209)) or low frame rates ([#225](https://github.com/HighDrexler/RACiT/issues/225)).
-- Speed on the AYN Thor, measured with 0.5: Tools of Destruction about 56 fps in Metropolis, Quest for Booty about 44 in its first level, A Crack in Time about 32 in its heaviest city view.
+- Speed on the AYN Thor, one run each: Tools of Destruction about 58 fps in Cobalia, Into the Nexus about 49, Quest for Booty about 47, A Crack in Time about 32 in its heaviest city view.
 
 **A Crack in Time**
 - Windows: the heaviest fights can still drop below 60 fps.
-- Ratchet's and Clank's shadows disappear while they jump ([#223](https://github.com/HighDrexler/RACiT/issues/223)).
-- The European version has hardly been tested.
+- The European version: only the start of the game and Zolar Forest have been checked.
 
 **Into the Nexus**
-- Windows, newer AMD graphics: bright green and pink lighting. Players fixed it by adding the line `RSX_VK_INF_NAN=1` to `nexus\data\settings.txt` ([#224](https://github.com/HighDrexler/RACiT/issues/224)).
+- Windows, AMD graphics: the fix for bright green and pink lighting is on by default since 1.7 ([#224](https://github.com/HighDrexler/RACiT/issues/224)). One player still sees flicker with it.
 
 **Tools of Destruction**
-- Windows: some players' `EBOOT.elf` is refused as another version's ([#218](https://github.com/HighDrexler/RACiT/issues/218)). RACiT was made from version 02.00 of the USA disc. Version 01.00 is meant to work too, but that isn't confirmed yet. The disc's `PARAM.SFO` says which one you have.
 - Windows: the frame rate dips in one stretch of Metropolis on four-core processors.
-- Android: the first import stops with "Not enough free space", however much there is ([#228](https://github.com/HighDrexler/RACiT/issues/228)). Until that is fixed, try **Use where it is** with an unpacked game folder.
-- Android: one player reports a black screen when Clank slows down time on Fastoon, and weapon upgrade bars that stay empty in the shop ([#227](https://github.com/HighDrexler/RACiT/issues/227)).
+- Android: one player reports a black screen when Clank slows down time on Fastoon, and weapon upgrade bars that stay empty in the shop ([#227](https://github.com/HighDrexler/RACiT/issues/227)). 0.7 has a fix for the black screen that hasn't been tried on a phone yet.
 
 **Quest for Booty**
 - Windows: freezes of 2 to 3 seconds on some four-core setups, and some objects still pop in and out in later levels.
 - Windows: on the European version, only the start of the game has been checked.
-- Android: **Copy into the app** fails the first time, for the same reason as in Tools of Destruction. Try **Use where it is**.
 
 ## What you need
 
@@ -71,7 +71,7 @@ RACiT is an unofficial project and is not affiliated with Sony, Insomniac Games,
 | --- | --- | --- |
 | **System** | Windows 10 or 11, 64-bit | Android 10 or newer, 64-bit ARM |
 | **Graphics** | Vulkan for A Crack in Time and Into the Nexus, Direct3D 12 for the other two | Vulkan |
-| **Processor** | One with AVX2: Intel from 2013 on, or AMD Ryzen. Only A Crack in Time also runs on older ones. | |
+| **Processor** | Best with AVX2: Intel from 2013 on, or AMD Ryzen. Older ones with SSE4.2 get a slower version by themselves. | |
 | **Free space** | About 27 GB for A Crack in Time, 25 GB for Tools of Destruction, 9 GB for Into the Nexus, 2.5 GB for Quest for Booty (USA) | About 25 GB each for A Crack in Time and Tools of Destruction, and the same as on Windows for the other two |
 
 ## Install on Windows
@@ -86,7 +86,7 @@ RACiT is an unofficial project and is not affiliated with Sony, Insomniac Games,
 
 ## Install on Android
 
-1. Download the `.apk` from the [Android release](https://github.com/HighDrexler/RACiT/releases/tag/android-v0.6.1) and open it on your device. Android asks you to allow the install.
+1. Download the `.apk` from the [Android release](https://github.com/HighDrexler/RACiT/releases/tag/android-v0.7) and open it on your device. Android asks you to allow the install.
 2. Copy your game folder or `.iso` to the device.
 3. Open RACiT, pick a game, and import it under **Game files**. Then use **Add EBOOT.elf**.
 4. Pick a graphics preset (start with **Low** on an unknown device). Run **Shaders > Prepare shaders** once if the game has it, and play.
