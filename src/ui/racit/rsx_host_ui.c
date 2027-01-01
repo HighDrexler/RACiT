@@ -562,11 +562,13 @@ static void update_cursor(void)
     SDL_ShowCursor((s_open || rsx_photo_active() || o.display_mode == RSX_UI_DISPLAY_WINDOWED) ? SDL_ENABLE : SDL_DISABLE);
 }
 
+static int s_attached; /* attached to a window; QfB passes none (s_win stays NULL) and draws the UI on its D3D12 window */
 static int s_win_up;   /* rsx_host_ui_pumps_events: read by cellPad.c on guest threads */
 void rsx_host_ui_attach(SDL_Window* win, float max_aniso, float res_scale_active)
 {
     rsx_host_ui_load_options();
     s_win = win;
+    __atomic_store_n(&s_attached, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s_win_up, win != NULL, __ATOMIC_RELEASE);
     s_max_aniso = max_aniso;
     s_rs_active = res_scale_active;
@@ -2522,7 +2524,7 @@ int rsx_host_ui_save_pick(int is_save, rsx_save_entry* entries, int n, int allow
                           int (*del)(const char* dir))
 {
     { rsx_host_ui_load_options(); LOCK(); const int on = s_opt.save_ui; UNLOCK(); if (!on) return RSX_SAVE_PICK_UNAVAILABLE; }
-    if (!s_win || !entries || n < 0) return RSX_SAVE_PICK_UNAVAILABLE;
+    if (!__atomic_load_n(&s_attached, __ATOMIC_ACQUIRE) || !entries || n < 0) return RSX_SAVE_PICK_UNAVAILABLE;   /* not s_win: the list never came up in QfB (2026-12-30) */
     if (n > SV_MAX) n = SV_MAX;
     LOCK();
     memset(&s_sv, 0, sizeof s_sv);

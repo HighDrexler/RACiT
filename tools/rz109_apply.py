@@ -46,6 +46,25 @@ HEAD = r'''
 #include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(SPU_XR_ALWAYS) && SPU_XR_ALWAYS && !@@CHECKING@@
+/* 2026-12-27: every SPU run is in the truncating mode from spu_run_with_halt on (spu_helpers.h), so there is nothing to switch:
+ * the brackets are empty and the ops are the header's own, which are the host's instructions with the same out-of-range redo. */
+#define RZ109_ENTER(K) ((void)0)
+#define RZ109_ENTERS(K) ((void)0)
+#define RZ109_LEAVE(K) ((void)0)
+static inline __attribute__((always_inline)) u128 rz109_o_fa(u128 a, u128 b) { return spu_fa(a, b); }
+static inline __attribute__((always_inline)) u128 rz109_o_fs(u128 a, u128 b) { return spu_fs(a, b); }
+static inline __attribute__((always_inline)) u128 rz109_o_fm(u128 a, u128 b) { return spu_fm(a, b); }
+static inline __attribute__((always_inline)) u128 rz109_o_fma(u128 a, u128 b, u128 c) { return spu_fma(a, b, c); }
+static inline __attribute__((always_inline)) u128 rz109_o_fms(u128 a, u128 b, u128 c) { return spu_fms(a, b, c); }
+static inline __attribute__((always_inline)) u128 rz109_o_fnms(u128 a, u128 b, u128 c) { return spu_fnms(a, b, c); }
+#define RZ109_FA(a, b)      rz109_o_fa((a), (b))
+#define RZ109_FS(a, b)      rz109_o_fs((a), (b))
+#define RZ109_FM(a, b)      rz109_o_fm((a), (b))
+#define RZ109_FMA(a, b, c)  rz109_o_fma((a), (b), (c))
+#define RZ109_FMS(a, b, c)  rz109_o_fms((a), (b), (c))
+#define RZ109_FNMS(a, b, c) rz109_o_fnms((a), (b), (c))
+#else
 extern SPU_THREAD_LOCAL int g_spu_rz;
 void spu_rz_slow_note(void);
 static int g_rz109_on = -1, g_rz109_seg = 1;
@@ -102,6 +121,7 @@ static inline __attribute__((always_inline)) u128 rz109_fin(__m128 rf, int op, u
 #define RZ109_FMA(a, b, c)  (__builtin_expect(g_spu_rz, 1) ? RZ109_FIN(_mm_fmadd_ps(rz109_ld(a), rz109_ld(b), rz109_ld(c)), 3, (a), (b), (c)) : rz109_o_fma((a), (b), (c)))
 #define RZ109_FMS(a, b, c)  (__builtin_expect(g_spu_rz, 1) ? RZ109_FIN(_mm_fmsub_ps(rz109_ld(a), rz109_ld(b), rz109_ld(c)), 4, (a), (b), (c)) : rz109_o_fms((a), (b), (c)))
 #define RZ109_FNMS(a, b, c) (__builtin_expect(g_spu_rz, 1) ? RZ109_FIN(_mm_fnmadd_ps(rz109_ld(a), rz109_ld(b), rz109_ld(c)), 5, (a), (b), (c)) : rz109_o_fnms((a), (b), (c)))
+#endif
 '''
 
 USE_BLOCK = '''#define spu_fa(a, b)      RZ109_FA(a, b)
@@ -386,7 +406,7 @@ def main():
     text = nl.join(out)
     m = re.search(r'#include "spu_helpers.h"\r?\n', text)
     assert m, 'include spu_helpers.h non trovato'
-    pre = HEAD.replace('@@CHECK@@', CHECK if check else '').replace('__MODID__', modid).replace(chr(10), nl)
+    pre = HEAD.replace('@@CHECK@@', CHECK if check else '').replace('@@CHECKING@@', '1' if check else '0').replace('__MODID__', modid).replace(chr(10), nl)
     text = text[:m.end()] + pre + text[m.end():]
     open(args[1], 'w', encoding='latin1', newline='').write(text)
     print('ok: scritto', args[1], '(%d bracket)' % K)

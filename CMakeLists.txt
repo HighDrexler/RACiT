@@ -86,14 +86,53 @@ endif()
 if(WIN32)
     set(PS3RECOMP_PAD_SDL2 ON CACHE BOOL "Windows: read controllers through SDL2 instead of XInput" FORCE)
 endif()
+# TOD_CPU_COMPAT=ON: the version for processors without AVX2/FMA/BMI2 (Sandy/Ivy Bridge, AMD FX and older): everything for
+# x86-64-v2, qfb_compat.exe. ps3recomp/runtime/platform/x86_no_avx2.h has the missing instructions' replacements, same bits.
+option(TOD_CPU_COMPAT "Build for x86-64 CPUs without AVX2 (qfb_compat.exe)" OFF)
+if(TOD_CPU_COMPAT)
+    foreach(_l IN ITEMS PS3RECOMP_X86_LEVEL TOD_SPU_X86_LEVEL TOD_X86_LEVEL)
+        set(${_l} "x86-64-v2" CACHE STRING "TOD_CPU_COMPAT" FORCE)
+    endforeach()
+endif()
 set(PS3RECOMP_X86_LEVEL "x86-64-v3" CACHE STRING "-march for the ps3recomp runtime (main.cpp checks the CPU)")
 # Keep the build machine's paths (and so the user name) out of the binary: __FILE__ becomes
 # relative to the source tree. Must come before add_subdirectory so it covers the runtime too.
 if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     if(MSVC)
         add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/clang:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+        # 2026-12-27: no on-demand guard at every access to another file's thread-local (the lifted PPU code had this already).
+        # A program's own threads get their thread-locals set up when they start; the guard only matters in a DLL. It doubled
+        # the thread-local lookups in the SPU code: 8 to 21 % of a job module's time.
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/Zc:tlsGuards->")
     else()
         add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+    endif()
+endif()
+# ---- profile-guided build of the whole program (2026-12-27; as in A Crack in Time and Into the Nexus) ----
+# PS3_PGO_GEN=ON: a training build. It counts how often each block runs and writes the counts every TOD_PGO_DUMP_S seconds
+# to LLVM_PROFILE_FILE (src/main.cpp); llvm-profdata merge makes a .profdata of them. Slower, writes files: never shipped.
+# PS3_PGO_PROFILE=<.profdata>: the profile a normal build is laid out by: function names, block hashes and counts only. A
+# function whose code changed since is built without it. pgso off: code the training runs never reached is still built for
+# speed. (TOD_PGO_* below is the older switch for two lifted files only: no gain.)
+option(PS3_PGO_GEN "Training build: count the blocks that run" OFF)
+set(PS3_PGO_PROFILE "" CACHE FILEPATH "Profile for the whole program (empty: none)")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    if(MSVC)
+        set(_pc "/clang:")
+    else()
+        set(_pc "")
+    endif()
+    if(PS3_PGO_GEN)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_pc}-fprofile-generate>" "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm -disable-vp=true>")
+    elseif(PS3_PGO_PROFILE)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_pc}-fprofile-use=${PS3_PGO_PROFILE}>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm -pgso=false>" "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-unprofiled>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-out-of-date>" "$<$<COMPILE_LANGUAGE:C,CXX>:-Wno-backend-plugin>")
+        # The profile is no file ninja knows of: its hash on the command line rebuilds what depends on it.
+        file(MD5 "${PS3_PGO_PROFILE}" _prof_id)
+        add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:PS3_PGO_ID=${_prof_id}>")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS3_PGO_PROFILE}")
+        message(STATUS "Profile:         ${PS3_PGO_PROFILE}")
     endif()
 endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk" EXCLUDE_FROM_ALL)
@@ -258,9 +297,11 @@ if(SPU_SOURCES)
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
     # Quest for Booty: no ToD per-image RZ defines here (checked on ToD's builds only); the job modules use rz109 above.
+    # -frounding-math: the code runs truncating (spu_helpers.h); without it the compiler works out constant expressions in
+    # round to nearest and drops "times 1.0", one bit off or an uncleared word in a few places.
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
-            set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-march=${TOD_SPU_X86_LEVEL};/clang:-fno-math-errno")
+            set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-march=${TOD_SPU_X86_LEVEL};/clang:-fno-math-errno;/clang:-frounding-math")
         else()
             set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
         endif()
@@ -381,6 +422,11 @@ if(MSVC)
             if(TOD_X86_LEVEL)
                 list(APPEND _recomp_opts "-march=${TOD_X86_LEVEL}"
                      "/clang:-ffp-contract=off" "/clang:-fno-math-errno")
+                if(TOD_CPU_COMPAT)      # fma() inline and exact, not the C library's (x86_no_avx2.h)
+                    list(APPEND _recomp_opts "/FI${PS3RECOMP_DIR}/runtime/platform/x86_no_avx2.h")
+                    set_property(SOURCE src/qfb_main.cpp APPEND PROPERTY COMPILE_DEFINITIONS TOD_X86_V2)
+                    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME qfb_compat)
+                endif()
                 if(TOD_X86_LEVEL MATCHES "v3|v4|haswell|skylake|znver")
                     set_property(SOURCE src/qfb_main.cpp APPEND PROPERTY COMPILE_DEFINITIONS TOD_X86_V3)
                 endif()
@@ -400,5 +446,16 @@ if(TOD_INLINE_VM)
     set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_INLINE_VM)
 endif()
 set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/ppu")
+
+if(PS3_PGO_GEN AND MSVC)
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir OUTPUT_VARIABLE _clang_res OUTPUT_STRIP_TRAILING_WHITESPACE)
+    file(TO_CMAKE_PATH "${_clang_res}/lib/windows/clang_rt.profile-x86_64.lib" _pgo_rt)
+    if(NOT EXISTS "${_pgo_rt}")
+        message(FATAL_ERROR "PS3_PGO_GEN: ${_pgo_rt} not found")
+    endif()
+    target_link_libraries(${PROJECT_NAME} PRIVATE "${_pgo_rt}")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE TOD_PGO_GEN=1)
+    message(STATUS "Training build:  counters in every file, runtime ${_pgo_rt}")
+endif()
 
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)

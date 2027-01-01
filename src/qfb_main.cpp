@@ -30,7 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include "settings.h"                    /* qfb.ini (the shared .ini loader of the ToD port) */
-#define QFB_VERSION "0.1.10"
+#define QFB_VERSION "0.7.0"
 
 #ifdef _WIN32
 #include <timeapi.h>                     /* timeBeginPeriod */
@@ -671,7 +671,8 @@ extern "C" void cellSaveData_flush_async(void);   /* hitch116: PS3_SAVEDATA_ASYN
 #endif
 }
 
-/* Frame pacing state (frame_clock). QfB: the game paces itself; no TOD_FPS / guest timer patches yet. */
+/* Frame pacing state (frame_clock). RACACIT_FPS_CAP=120 (2026-12-31, the launcher's Frame rate): fps_setup below. */
+#include "frame60.inc"   /* code that counts frames as time, above 60 (tools/frame60.py) */
 static int g_target_fps = 0;           /* 0 = the game's own pacing */
 static volatile long long s_vblank_period = 0;   /* QPC ticks per host vblank (frame_clock) */
 static long long s_qpf = 0;
@@ -731,6 +732,22 @@ static void set_default_env(const char* name, const char* value)
 #else
     setenv(name, value, 0);
 #endif
+}
+
+/* RACACIT_FPS_CAP above 60 (at most 120): the engine measures its steps, but none shorter than its Timer's +4 (1/75 s, set at
+ * the start), which is also its own limiter (0.9 of it). That step is written each frame (f60_tick), and the vblank beat and the
+ * flip pace follow the limit. VSync stays the player's: with it on, a 60 Hz display shows 60. */
+static void fps_setup(void)
+{
+    const char* e = getenv("RACACIT_FPS_CAP");
+    int n = e ? atoi(e) : 0;
+    if (n <= 60) return;
+    if (n > 120) n = 120;
+    g_target_fps = n;
+    f60_set_cap(n, 1.0f / (float)n);
+    char hz[16]; snprintf(hz, sizeof hz, "%d", n);
+    set_default_env("GCM_FLIP_PACE_HZ", hz);
+    fprintf(stderr, "[fps] limit %d (RACACIT_FPS_CAP)\n", n);
 }
 
 /* Frame clock: vblank/flip ticks on QueryPerformanceCounter, sleeping on a
@@ -925,6 +942,14 @@ __attribute__((target("xsave"))) static bool x86_v3_cpu(void)
     const bool os_avx = (r1[2] & (1 << 27)) && ((_xgetbv(0) & 6) == 6);
     return os_avx && (r1[2] & (1 << 12)) /* FMA */ && (r1[2] & (1 << 22)) /* MOVBE */ &&
            (r7[1] & (1 << 5)) /* AVX2 */ && (r7[1] & (1 << 3)) && (r7[1] & (1 << 8)) /* BMI1, BMI2 */;
+}
+#elif defined(TOD_X86_V2) && defined(_WIN32)
+/* The version for older processors (CMakeLists.txt, TOD_CPU_COMPAT): x86-64-v2, Intel since 2008, AMD since 2011. */
+static bool x86_v2_cpu(void)
+{
+    int r[4]; __cpuidex(r, 1, 0);
+    const int want = (1 << 9) /* SSSE3 */ | (1 << 13) /* CMPXCHG16B */ | (1 << 19) | (1 << 20) /* SSE4.1, 4.2 */ | (1 << 23) /* POPCNT */;
+    return (r[2] & want) == want;
 }
 #endif
 
@@ -1315,15 +1340,36 @@ static void qfb_disc_install_skip(void)
 }
 #endif
 
+#ifdef _WIN32
+#include "preload_image.h"
+/* preload_image.h, on a thread of its own from the first moment. RACACIT_PRELOAD=0: off. */
+static DWORD WINAPI preload_thread(LPVOID)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    const size_t n = racacit_preload_image((const unsigned char*)GetModuleHandleA(NULL));
+    fprintf(stderr, "[preload] program: %.0f MB read ahead in %llu ms\n", (double)n / 1048576.0,
+            (unsigned long long)(GetTickCount64() - t0));
+    return 0;
+}
+#endif
 int main(int argc, char** argv)
 {
+#if defined(TOD_PGO_GEN) && defined(_WIN32)
+    { HANDLE h = CreateThread(NULL, 0, tod_pgo_dump_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
+#endif
 #ifdef _WIN32
     tod_crash_install();   /* before any thread is created */
     SetThreadDescription(GetCurrentThread(), L"ppu main");   /* the guest's main PPU thread runs here */
 #endif
 #if defined(TOD_X86_V3) && defined(_WIN32)
     if (!x86_v3_cpu()) {
-        startup_fail("This build needs a CPU with AVX2, FMA and BMI2 (Intel 4th generation / AMD Ryzen or newer).");
+        startup_fail("This build needs a CPU with AVX2, FMA and BMI2 (Intel 4th generation / AMD Ryzen or newer). "
+                     "The version for older processors is the program with _compat in its name.");
+        return 1;
+    }
+#elif defined(TOD_X86_V2) && defined(_WIN32)
+    if (!x86_v2_cpu()) {
+        startup_fail("This game needs a processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011).");
         return 1;
     }
 #endif
@@ -1334,9 +1380,12 @@ int main(int argc, char** argv)
     /* RACiT's Settings menu (src/ui/qfb_ui.cpp): its options (saved to qfb.ini unless RACACIT_SETTINGS_FILE says
      * otherwise) set the engine's RSX_* environment before anything reads it, and its overlay hooks go in. */
     qfb_ui_env_init(tod_settings_path());
+    fps_setup();                  /* RACACIT_FPS_CAP above 60 */
     qfb_discord_hook_install();   /* Discord: the level comes from the level archive the game opens */
     tod_discord_start();          /* Discord Rich Presence: own background thread (RACACIT_DISCORD=0 off, live) */
 #ifdef _WIN32
+    if (const char* e = getenv("RACACIT_PRELOAD"); !e || *e != '0')
+        if (HANDLE h = CreateThread(NULL, 0, preload_thread, NULL, 0, NULL)) CloseHandle(h);
     pcores_setup();       /* TOD_PCORES: hybrid Intel CPUs run on the P-cores only */
     tod_crash_config();   /* TOD_MINIDUMP / TOD_CRASH_TEST */
 #endif

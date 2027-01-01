@@ -93,5 +93,8 @@ if ($Jobs -gt 0) { $liftArgs += @("--jobs", "$Jobs") }
 Write-Host "lifting -> $Recomp (takes minutes, writes hundreds of MB)"
 & $py @liftArgs
 if ($LASTEXITCODE -ne 0) { throw "ppu_lifter.py failed" }
+# The code that counts frames as time, for the 120 fps choice; at 60 fps it changes nothing.
+& $py tools\frame60.py $Elf $Recomp $(if ($Release -eq "NPUA80145") { "qfb" } else { "qfb_eu" }) --write
+if ($LASTEXITCODE -ne 0) { throw "frame60.py failed" }
 Write-Host "done. Next: tools\lift_spu.ps1, then tools\build_win.bat"
 

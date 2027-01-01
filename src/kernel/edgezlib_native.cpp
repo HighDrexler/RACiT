@@ -39,15 +39,18 @@
 #include "ppu_recomp.h"
 #include "qfb_release.h"   /* this release's addresses */
 #include "ps3emu/nid.h"
+#include "racacit_inflate.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <memory>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 #include <zlib.h>
@@ -107,10 +110,50 @@ bool enabled()
     return on;
 }
 
+/* A whole raw deflate block at once, in a buffer of this thread's own, then into guest memory
+ * (racacit_inflate.h, from A Crack in Time: 1.6 to 1.7 times zlib's speed; the game's loader thread waits
+ * for this work). -1 = not a plain, complete block that fits: zlib then decides, from the start, and nothing has been
+ * written. TOD_INFLATE=0 = zlib only; =2 = both, compared, with a line in the log (slower). */
+int inflate_mode_env()
+{
+    static const int on = [] { const char* e = getenv("TOD_INFLATE"); return e && *e ? atoi(e) : 1; }();
+    return on;
+}
+long inflate_fast(const uint8_t* in, uint32_t in_size, uint8_t* out, uint32_t cap)
+{
+    struct mem { ri_state st; uint8_t in[0x10000 + RI_IN_SLACK]; uint8_t out[0x10080 + RI_OUT_SLACK]; };
+    static thread_local std::unique_ptr<mem> m;
+    const int on = inflate_mode_env();
+    if (!on || !in_size || !cap || in_size > 0x10000 || cap > 0x10080) return -1;
+    if (!m) { m.reset(new (std::nothrow) mem()); if (!m) return -1; }
+    memcpy(m->in, in, in_size);                    /* the input may end where guest memory does; the decoder reads a little past it */
+    memset(m->in + in_size, 0, RI_IN_SLACK);
+    const int got = ri_inflate(&m->st, m->in, in_size, m->out, cap);
+    if (on == 2) {
+        static std::atomic<unsigned long long> n_all, n_left, n_bad;
+        static thread_local std::vector<uint8_t> chk(0x10080);
+        z_stream z; memset(&z, 0, sizeof z);
+        int rc = -1; long zn = 0;
+        if (inflateInit2(&z, -15) == Z_OK) {
+            z.next_in = m->in; z.avail_in = in_size; z.next_out = chk.data(); z.avail_out = cap;
+            rc = inflate(&z, Z_FINISH); zn = (long)z.total_out; inflateEnd(&z);
+        }
+        if (got < 0) { if (rc == Z_STREAM_END) n_left++; }
+        else if (rc != Z_STREAM_END || zn != got || memcmp(chk.data(), m->out, (size_t)got)) n_bad++;
+        if ((++n_all & 1023) == 0)
+            fprintf(stderr, "[edgezlib] check: %llu blocks, %llu left to zlib, %llu DIFFERENT\n", n_all.load(), n_left.load(), n_bad.load());
+    }
+    if (got < 0) return -1;
+    memcpy(out, m->out, (size_t)got);
+    return got;
+}
+
 /* Inflate `in` into `out` (capacity `cap`); returns bytes produced or -1. Raw
  * deflate first (what the caller passes), then a zlib-wrapped stream. */
 long inflate_any(const uint8_t* in, uint32_t in_size, uint8_t* out, uint32_t cap)
 {
+    const long f = inflate_fast(in, in_size, out, cap);
+    if (f >= 0) return f;
     for (int wbits = -15; ; wbits = 15) {
         z_stream z;
         memset(&z, 0, sizeof z);
